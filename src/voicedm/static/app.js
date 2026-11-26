@@ -75,8 +75,8 @@ const state = {
   warming: null, // { since, pending: [...] } while upstreams warm up
   warmTimer: null,
   // Compaction: the server folds older messages into the summary while the call goes
-  // on. A reply asked for meanwhile waits for it, and the reply that waited and the
-  // first one after the switch are slow, as the model reads the conversation again.
+  // on. A reply asked for meanwhile waits for it, and the first reply after the switch
+  // is slow, as the model reads the conversation again from its changed beginning.
   compacting: false, // a fold is running
   rereading: false, // the reply being waited for is slow because of a fold
   rereadNext: false, // the next reply asked for will be
@@ -980,8 +980,8 @@ function onCompaction(call, data) {
     case "done":
     case "failed":
       state.compacting = false;
-      // A reply that waited for the fold now reads the whole conversation again.
-      if (awaitingReply()) state.rereading = true;
+      // A reply that waited for the fold is not marked: its prompt is unchanged, and
+      // Ollama was seen to answer it from what it had already read.
       if (data.state === "done") showSummary(call, data.summary, data.summary_upto);
       break;
     case "switched":

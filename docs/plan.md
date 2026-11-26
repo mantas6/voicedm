@@ -376,9 +376,10 @@ prompt, so the prompt layout is designed to keep that start stable:
   "state": "failed"}`, and `{"type": "compaction", "state": "switched"}` once the LLM
   service uses the new summary (a refused switch sends nothing). A fold cancelled
   with the call sends nothing more. These explain the slow turns around a fold: a turn
-  waits behind the summary request, and the turn that waited and the first turn after
-  the switch are slow because Ollama reads the conversation from the start again (the
-  summary request displaced its cache, then the start of the prompt changed).
+  waits behind the summary request, and the first turn after the switch is slow
+  because the start of the prompt changed, so Ollama reads the conversation from the
+  start again. The turn that waited is not read again: its prompt is unchanged, and
+  Ollama was seen to keep what it had read of it across the summary request.
 - **Failures** (Ollama down, timeout after `VOICEDM_SUMMARY_TIMEOUT`, empty summary)
   are logged and change nothing, neither the context nor the database; the fold is
   tried again after the next reply. The call carries on regardless; the page hears
@@ -479,10 +480,10 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   state dot keeps showing the state: while a fold runs, "Listening (compacting)",
   "Thinking… (compacting)" and "Speaking (compacting)". "Thinking… (re-reading)"
   marks a reply that is slow because the model reads the conversation again: it is
-  set when a fold ends (`done` or `failed`) while a reply is awaited (thinking, none
-  of its text yet), and for the first reply request (`bot-llm-started`) after
-  `switched`, or the one awaited when `switched` arrives if its request has started
-  without text (the switch waits for a request under way, so that one came after it).
+  set for the first reply request (`bot-llm-started`) after `switched`, or the one
+  awaited when `switched` arrives if its request has started without text (the switch
+  waits for a request under way, so that one came after it). A reply that waited
+  through the fold goes back to plain "Thinking…" when the fold ends.
   It ends with the first text of that reply, the end of the request, or any change of
   state. On a phone the addition goes on a second, smaller line. A hang-up, a
   server-side end, a drop and a new call forget a running fold; a reconnected call
