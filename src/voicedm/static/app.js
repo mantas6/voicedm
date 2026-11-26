@@ -1393,6 +1393,12 @@ async function init() {
   }
 }
 
+// Safari zooms on a pinch even with zooming limited in the viewport and by
+// touch-action; its own gesture events are the way to stop that.
+for (const type of ["gesturestart", "gesturechange"]) {
+  document.addEventListener(type, (event) => event.preventDefault(), { passive: false });
+}
+
 // Check the upstreams again when the page comes back into view.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && !inCall()) refreshHealth();

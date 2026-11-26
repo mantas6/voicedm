@@ -37,6 +37,17 @@ body {
   margin: 0;
 }
 
+/* The page is one app-like screen: an accidental pinch or double tap during a call
+   would zoom it out of shape. Panning is all a touch may do, so the transcript, the
+   session list, the Settings panel and text fields still scroll, and text can still
+   be selected. iOS Safari ignores the viewport's zoom limits, hence this (and the
+   gesture handler in app.js). */
+html {
+  touch-action: pan-x pan-y;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
 body {
   background: var(--bg);
   color: var(--text);

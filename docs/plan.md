@@ -401,7 +401,11 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   follows "bot stopped speaking" only after a short delay, because Pipecat reports a
   stop between sentences whenever synthesis is slower than playback.
 - Mute toggle.
-- Works on a phone-width screen.
+- Works on a phone-width screen. Pinch and double-tap zoom are off, as an accidental
+  zoom during a call breaks the single-screen layout: the viewport limits zooming,
+  `touch-action: pan-x pan-y` on the page covers iOS Safari (which ignores those
+  limits), and Safari's `gesturestart` / `gesturechange` events are cancelled.
+  Scrolling lists and fields and selecting text still work.
 - Notices above the call controls for upstream problems and call errors: the page
   checks `/api/health` on load, every 30 s (10 s while the session's Ollama server is
   down) and when it regains focus, and disables Call while that server is unreachable; it warns when Chatterbox
