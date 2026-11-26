@@ -12,12 +12,13 @@ const els = {
   newSession: $("new-session"),
   title: $("title"),
   settings: $("settings"),
+  openSettings: $("open-settings"),
+  closeSettings: $("close-settings"),
   settingsSummary: $("settings-summary"),
   model: $("model"),
   voice: $("voice"),
   expressions: $("expressions"),
   prompt: $("system-prompt"),
-  savePrompt: $("save-prompt"),
   settingsNote: $("settings-note"),
   transcript: $("transcript"),
   status: $("status"),
@@ -65,6 +66,12 @@ const state = {
   health: null, // last /api/health answer
   healthTimer: null,
   notices: new Map(), // key -> { kind, text }
+  // What became of the last settings change, shown in the panel: { text, error }.
+  settingsNote: null,
+  // System prompt text typed but not stored yet: { sessionId, text }. It is kept in
+  // the field even when the session is shown again, so a failed save loses nothing.
+  promptDraft: null,
+  promptSaving: null, // the prompt text being sent to the server
 };
 
 // -- helpers --
@@ -368,17 +375,38 @@ function renderSettings() {
   renderModels(s);
   fillSelect(els.voice, state.voices, s.voice, shortVoice);
   els.expressions.checked = s.expressions;
-  if (document.activeElement !== els.prompt) els.prompt.value = s.system_prompt;
-  els.savePrompt.disabled = els.prompt.value === s.system_prompt;
+  if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   const model = manyServers()
     ? `${shortModel(s.model)} on ${sessionServer(s)}`
     : shortModel(s.model);
   els.settingsSummary.textContent = `${model} · ${shortVoice(s.voice)}`;
-  els.settingsNote.textContent = inCall() ? "Changes apply from the next turn." : "";
+  els.openSettings.title = `Settings: ${els.settingsSummary.textContent}`;
+  renderSettingsNote();
   renderSettingsNotice();
   // The session's Ollama server decides whether a call can start; it changes with
   // the session, the model picked, and once the model lists are known.
   renderAvailability();
+}
+
+// The text for the prompt field: what was typed and not stored yet, else the session's.
+function promptText(session) {
+  const draft = state.promptDraft;
+  return draft?.sessionId === session.id ? draft.text : session.system_prompt;
+}
+
+// The outcome of the last change if there is one, else a reminder during a call.
+function renderSettingsNote() {
+  const note = state.settingsNote ?? {
+    text: inCall() ? "Changes apply from the next turn." : "",
+    error: false,
+  };
+  els.settingsNote.textContent = note.text;
+  els.settingsNote.classList.toggle("error", note.error);
+}
+
+function setSettingsNote(text, error = false) {
+  state.settingsNote = text ? { text, error } : null;
+  renderSettingsNote();
 }
 
 // The session's model or voice is no longer offered (only known while the lists load).
@@ -429,26 +457,58 @@ async function showSaved(call) {
   }
 }
 
+// Store changed settings of the session shown; true if they were stored.
 async function patchSession(changes) {
   const id = state.session.id;
   try {
     const updated = await api("PATCH", `/api/sessions/${id}`, changes);
-    if (state.session.id !== id) return;
+    if (state.session.id !== id) return true;
     // Keep the live transcript; take the settings from the server.
     const { messages, ...fields } = updated;
     Object.assign(state.session, fields);
     if (!inCall()) state.session.messages = messages;
+    setSettingsNote(inCall() ? "Saved; applies from the next turn." : "Saved.");
     renderSettings();
-    await loadSessions();
-    const settings = ["model", "ollama_server", "voice", "system_prompt", "expressions"];
-    if (inCall() && settings.some((name) => name in changes)) {
-      els.settingsNote.textContent = "Saved; applies from the next turn.";
-    }
+    await loadSessions().catch(() => {});
+    return true;
   } catch (err) {
-    if (sessionGone(err)) return;
-    els.settingsNote.textContent = `Not saved: ${err.message}`;
+    if (sessionGone(err)) return false;
+    setSettingsNote(`Not saved: ${err.message}`, true);
     renderSettings();
+    return false;
   }
+}
+
+// Store the system prompt as typed, if it differs from the session's. Called when the
+// field loses focus and when the panel closes; both can happen at once.
+async function savePrompt() {
+  const session = state.session;
+  const text = els.prompt.value;
+  if (!session || text === state.promptSaving) return;
+  if (text === session.system_prompt) {
+    if (state.promptDraft?.sessionId === session.id) state.promptDraft = null;
+    return;
+  }
+  state.promptDraft = { sessionId: session.id, text };
+  state.promptSaving = text;
+  const saved = await patchSession({ system_prompt: text });
+  state.promptSaving = null;
+  if (saved && state.promptDraft?.text === text) {
+    state.promptDraft = null;
+  } else if (!saved && state.promptDraft?.text === text) {
+    setSettingsNote(
+      `${els.settingsNote.textContent.replace(/[.\s]*$/, ".")} Your text is kept and saved when you leave the field or close Settings.`,
+      true,
+    );
+  }
+}
+
+function openSettings() {
+  closeDrawer();
+  // An outcome from the last time the panel was open is old news, unless the
+  // prompt typed then is still not stored.
+  if (state.promptDraft?.sessionId !== state.session?.id) setSettingsNote(null);
+  els.settings.showModal();
 }
 
 // -- transcript --
@@ -1109,14 +1169,26 @@ els.expressions.addEventListener("change", () =>
   patchSession({ expressions: els.expressions.checked }),
 );
 els.prompt.addEventListener("input", () => {
-  els.savePrompt.disabled = els.prompt.value === state.session?.system_prompt;
+  if (state.session) state.promptDraft = { sessionId: state.session.id, text: els.prompt.value };
 });
+els.prompt.addEventListener("blur", savePrompt);
 els.prompt.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) els.savePrompt.click();
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) savePrompt();
 });
-els.savePrompt.addEventListener("click", () =>
-  patchSession({ system_prompt: els.prompt.value }),
-);
+
+els.openSettings.addEventListener("click", openSettings);
+els.closeSettings.addEventListener("click", () => els.settings.close());
+els.settings.addEventListener("close", savePrompt);
+// A tap on the backdrop lands on the dialog itself (its content fills it); a press
+// that starts inside, such as selecting text, and ends outside does not count.
+let pressedOutside = false;
+els.settings.addEventListener("pointerdown", (event) => {
+  pressedOutside = event.target === els.settings;
+});
+els.settings.addEventListener("click", (event) => {
+  if (pressedOutside && event.target === els.settings) els.settings.close();
+  pressedOutside = false;
+});
 
 window.addEventListener("hashchange", () => {
   const id = Number(location.hash.slice(1));

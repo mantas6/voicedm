@@ -28,35 +28,18 @@
             </svg>
           </button>
           <h1 id="title" class="title"></h1>
+          <button id="open-settings" type="button" class="settings-button"
+                  aria-haspopup="dialog" aria-controls="settings" aria-label="Settings">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+              <path d="M4 7h10M18 7h2M4 17h2M10 17h10" stroke="currentColor"
+                    stroke-width="2" stroke-linecap="round"/>
+              <circle cx="16" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/>
+              <circle cx="8" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/>
+            </svg>
+            <span class="settings-label">Settings</span>
+            <span id="settings-summary" class="settings-summary"></span>
+          </button>
         </header>
-
-        <details id="settings" class="settings">
-          <summary><span class="summary-label">Settings</span>
-            <span id="settings-summary" class="muted"></span></summary>
-          <div class="settings-body">
-            <label>Model
-              <select id="model"></select>
-            </label>
-            <label>Voice
-              <select id="voice"></select>
-            </label>
-            <label class="wide check">
-              <input id="expressions" type="checkbox">
-              <span>Voice actions as sounds
-                <small>An action the model writes, like *laughs* or *sighs*, is heard as
-                  the sound instead of being read out. Needs Chatterbox's Turbo
-                  model.</small>
-              </span>
-            </label>
-            <label class="wide">System prompt
-              <textarea id="system-prompt" rows="4" maxlength="20000"></textarea>
-            </label>
-            <div class="wide prompt-actions">
-              <span id="settings-note" class="muted"></span>
-              <button id="save-prompt" type="button" class="button small" disabled>Save prompt</button>
-            </div>
-          </div>
-        </details>
 
         <ol id="transcript" class="transcript" aria-live="polite"></ol>
 
@@ -72,6 +55,35 @@
         </footer>
       </main>
     </div>
+
+    <dialog id="settings" class="settings" aria-labelledby="settings-heading">
+      <div class="settings-frame">
+        <header class="settings-head">
+          <h2 id="settings-heading">Settings</h2>
+          <button id="close-settings" type="button" class="button" autofocus>Done</button>
+        </header>
+        <p id="settings-note" class="settings-note" role="status"></p>
+        <div class="settings-body">
+          <label>Model
+            <select id="model"></select>
+          </label>
+          <label>Voice
+            <select id="voice"></select>
+          </label>
+          <label class="wide check">
+            <input id="expressions" type="checkbox">
+            <span>Voice actions as sounds
+              <small>An action the model writes, like *laughs* or *sighs*, is heard as
+                the sound instead of being read out. Needs Chatterbox's Turbo
+                model.</small>
+            </span>
+          </label>
+          <label class="wide">System prompt
+            <textarea id="system-prompt" rows="6" maxlength="20000"></textarea>
+          </label>
+        </div>
+      </div>
+    </dialog>
     <audio id="remote" autoplay></audio>
     <script src="app.js"></script>
   </body>

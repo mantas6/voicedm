@@ -357,8 +357,15 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   server sends `{"type": "saved"}` after storing each message, and the page reloads the
   session list and the title from it.
 - Model, voice, system prompt and "voice actions as sounds" controls for the current
-  session. With several Ollama servers the model list is grouped by server (a server
-  that is down shows as a disabled group), and the settings summary names the server.
+  session, in a Settings panel over the chat (a modal `<dialog>`): a button in the top
+  bar opens it (with the model and voice as its summary on wider screens), and Done,
+  Escape or a tap beside it closes it. On a phone it is a sheet from the bottom; on a
+  wider screen a centred dialog. It is closed when the page loads and can be used
+  during a call. Every control applies at once; the system prompt is stored when the
+  field loses focus or the panel closes, if it changed. Text that could not be stored
+  stays in the field, with the reason, and is tried again the next time. With several
+  Ollama servers the model list is grouped by server (a server that is down shows as a
+  disabled group), and the settings summary names the server.
 - Call / Hang up button with state: connecting, warming up, listening, thinking,
   speaking.
 - Live transcript, plus history loaded from the API. The bot's reply shows as the LLM
