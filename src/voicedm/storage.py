@@ -76,10 +76,13 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions ADD COLUMN silent_actions INTEGER NOT NULL DEFAULT 0;
     """,
+    # That setting was removed again.
+    """
+    ALTER TABLE sessions DROP COLUMN silent_actions;
+    """,
 ]
 
-SESSION_FIELDS = ("title", "model", "voice", "system_prompt", "expressions", "silent_actions")
-FLAGS = ("expressions", "silent_actions")
+SESSION_FIELDS = ("title", "model", "voice", "system_prompt", "expressions")
 
 
 def now() -> str:
@@ -96,7 +99,7 @@ def auto_title(text: str) -> str:
 
 
 def session_from(row: sqlite3.Row) -> dict:
-    return {**dict(row), **{flag: bool(row[flag]) for flag in FLAGS}}
+    return {**dict(row), "expressions": bool(row["expressions"])}
 
 
 def migrate(conn: sqlite3.Connection) -> int:
@@ -155,13 +158,14 @@ class Storage:
         return session_from(row) if row else None
 
     def _create_session(
-        self, model: str, voice: str, system_prompt: str, expressions: bool, silent_actions: bool
+        self, model: str, voice: str, system_prompt: str, expressions: bool
     ) -> dict:
         stamp = now()
         cursor = self._conn.execute(
-            "INSERT INTO sessions (created_at, updated_at, model, voice, system_prompt,"
-            " expressions, silent_actions) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (stamp, stamp, model, voice, system_prompt, int(expressions), int(silent_actions)),
+            "INSERT INTO sessions"
+            " (created_at, updated_at, model, voice, system_prompt, expressions)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (stamp, stamp, model, voice, system_prompt, int(expressions)),
         )
         return self._get_session(cursor.lastrowid)
 
@@ -206,21 +210,13 @@ class Storage:
         return await self._run(latest)
 
     async def create_session(
-        self,
-        model: str,
-        voice: str,
-        system_prompt: str,
-        *,
-        expressions: bool = False,
-        silent_actions: bool = False,
+        self, model: str, voice: str, system_prompt: str, *, expressions: bool = False
     ) -> dict:
-        return await self._run(
-            self._create_session, model, voice, system_prompt, expressions, silent_actions
-        )
+        return await self._run(self._create_session, model, voice, system_prompt, expressions)
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
-        """Change some of title, model, voice, system prompt and the two action flags.
-        None if no such session."""
+        """Change some of title, model, voice, system prompt and expressions. None if no
+        such session."""
         return await self._run(self._update_session, session_id, changes)
 
     async def delete_session(self, session_id: int) -> bool:
