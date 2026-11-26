@@ -36,6 +36,9 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   (`VOICEDM_OLLAMA_URL=http://gpu.example.lan:11434,http://localhost:11434`). The model
   picker then groups the models by server (named by host and port), and each session
   uses its model on the server it was picked from.
+- Each session picks the context size Ollama loads its model with (4k to 128k
+  tokens) in Settings; older parts of a conversation are summarised to stay within
+  it. Larger sizes need more memory on the Ollama host and are slower.
 - To run it as a service instead, use the NixOS module below.
 
 ## Development
@@ -113,7 +116,7 @@ Add the flake as an input of your system flake and import the module:
             openFirewall = true;
             # whisperModel = "small.en";
             # sessionMaxAgeDays = 30;
-            # environment.VOICEDM_MEMORY_BUDGET = 8000;
+            # environment.VOICEDM_SUMMARY_TIMEOUT = 600;
           };
         }
       ];

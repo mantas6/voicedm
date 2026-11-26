@@ -16,6 +16,7 @@ const els = {
   closeSettings: $("close-settings"),
   settingsSummary: $("settings-summary"),
   model: $("model"),
+  contextSize: $("context-size"),
   voice: $("voice"),
   expressions: $("expressions"),
   prompt: $("system-prompt"),
@@ -389,6 +390,7 @@ function renderSettings() {
   const s = state.session;
   renderModels(s);
   fillSelect(els.voice, state.voices, s.voice, shortVoice);
+  els.contextSize.value = String(s.context_size);
   els.expressions.checked = s.expressions;
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   renderSavedPrompts();
@@ -921,6 +923,11 @@ function onAppMessage(call, data) {
     case "saved":
       showSaved(call);
       break;
+    case "notice":
+      // Something about the call worth knowing, such as a model that got less
+      // context than asked for; a notice without a message is withdrawn.
+      setNotice(`call-${data.key}`, "warn", data.message ?? null);
+      break;
     case "call-ended":
       call.ended = true;
       if (data.retry) {
@@ -1337,6 +1344,9 @@ els.model.addEventListener("change", () => {
   patchSession({ model, ollama_server: server });
 });
 els.voice.addEventListener("change", () => patchSession({ voice: els.voice.value }));
+els.contextSize.addEventListener("change", () =>
+  patchSession({ context_size: Number(els.contextSize.value) }),
+);
 els.expressions.addEventListener("change", () =>
   patchSession({ expressions: els.expressions.checked }),
 );

@@ -436,8 +436,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   bar as plain text, "Untitled session" while it has no messages. During a call the
   server sends `{"type": "saved"}` after storing each message, and the page reloads the
   session list and the title from it.
-- Model, voice, system prompt and "voice actions as sounds" controls for the current
-  session, in a Settings panel over the chat (a modal `<dialog>`): a button in the top
+- Model, voice, context size, system prompt and "voice actions as sounds" controls for
+  the current session, in a Settings panel over the chat (a modal `<dialog>`): a button in the top
   bar opens it (with the model and voice as its summary on wider screens), and Done,
   Escape or a tap beside it closes it. On a phone it is a sheet from the bottom; on a
   wider screen a centred dialog. It is closed when the page loads and can be used
@@ -445,7 +445,10 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   field loses focus or the panel closes, if it changed. Text that could not be stored
   stays in the field, with the reason, and is tried again the next time. With several
   Ollama servers the model list is grouped by server (a server that is down shows as a
-  disabled group), and the settings summary names the server.
+  disabled group), and the settings summary names the server. The context size is a
+  select (4k to 128k) under the model and voice, with a hint that larger sizes need
+  more memory and are slower and that a change reloads the model; on a wider screen
+  the hint sits beside the select.
 - Saved prompts, above the system prompt field: a picker that shows the saved prompt
   whose text is in the field ("Custom text (not saved)" if none; "(changed)" after
   the picked one's text was edited). Picking one copies its text into the session
@@ -470,7 +473,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   checks `/api/health` on load, every 30 s (10 s while the session's Ollama server is
   down) and when it regains focus, and disables Call while that server is unreachable; it warns when Chatterbox
   is not answering, when the session's model or voice is not installed, when a call
-  runs elsewhere (another tab or device), and explains a missing or denied microphone.
+  runs elsewhere (another tab or device), explains a missing or denied microphone, and
+  says when the model got less context than the session asks for.
 
 The browser's echo cancellation and noise suppression are requested on the mic track,
 which is what makes barge-in work on a phone speaker.

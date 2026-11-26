@@ -70,6 +70,21 @@
           <label>Voice
             <select id="voice"></select>
           </label>
+          <div class="wide size-field">
+            <label for="context-size">Context size</label>
+            <div class="size-row">
+              <select id="context-size" aria-describedby="context-hint">
+                <option value="4096">4k</option>
+                <option value="8192">8k</option>
+                <option value="16384">16k</option>
+                <option value="32768">32k</option>
+                <option value="65536">64k</option>
+                <option value="131072">128k</option>
+              </select>
+              <small id="context-hint">How much of the conversation the model reads. Larger
+                sizes need more memory and are slower; a change reloads the model.</small>
+            </div>
+          </div>
           <label class="wide check">
             <input id="expressions" type="checkbox">
             <span>Voice actions as sounds
