@@ -336,6 +336,30 @@ function sessionServer(session) {
   return listing?.server ?? names[0] ?? session.ollama_server ?? null;
 }
 
+// A server name ("host:port", "[::1]:11434" or a bare host) split into host and port.
+// IPv6 hosts keep their brackets, so a label still reads as an address.
+function splitServer(name) {
+  const match = /^(\[[^\]]*\]|[^:]*)(?::(.*))?$/.exec(name);
+  return match ? { host: match[1], port: match[2] ?? "" } : { host: name, port: "" };
+}
+
+// The short name a server is shown under next to its models: its host, as the port
+// is the same on most setups and only takes room. Servers on the same host keep
+// their port so the labels stay apart. With one server there is nothing to tell
+// apart, so there is no label.
+function serverLabel(name) {
+  if (!manyServers() || !name) return null;
+  const host = splitServer(name).host;
+  const same = (other) => splitServer(other).host.toLowerCase() === host.toLowerCase();
+  return servers().filter(same).length > 1 ? name : host;
+}
+
+// A model as the page names it, with its server's label ahead of it when there are several.
+function modelLabel(server, model) {
+  const label = serverLabel(server);
+  return label ? `${label} · ${shortModel(model)}` : shortModel(model);
+}
+
 // A model option's value: its server and name, as the same model can be on several.
 function modelKey(server, model) {
   return JSON.stringify([server, model]);
@@ -355,7 +379,8 @@ function fillSelect(select, values, current, label) {
 
 // The model picker. With one Ollama server it is a plain list of its models; with
 // several, the models are grouped by server, and a server that cannot be asked shows
-// as a disabled group.
+// as a disabled group. Each option also starts with its server's label, as a closed
+// select shows only the option and not its group.
 function renderModels(s) {
   const server = sessionServer(s);
   if (!manyServers()) {
@@ -367,11 +392,12 @@ function renderModels(s) {
   els.model.replaceChildren();
   for (const { server: name, models, error } of state.models) {
     const group = el("optgroup");
-    group.label = error ? `${name} (not reachable)` : name;
+    const label = serverLabel(name);
+    group.label = error ? `${label} (not reachable)` : label;
     group.disabled = Boolean(error);
     const own = name === server && !models.includes(s.model);
     for (const model of own ? [s.model, ...models] : models) {
-      const option = el("option", "", shortModel(model));
+      const option = el("option", "", modelLabel(name, model));
       option.value = modelKey(name, model);
       if (own && model === s.model && !error) option.textContent += " (not available)";
       group.append(option);
@@ -394,9 +420,7 @@ function renderSettings() {
   els.expressions.checked = s.expressions;
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   renderSavedPrompts();
-  const model = manyServers()
-    ? `${shortModel(s.model)} on ${sessionServer(s)}`
-    : shortModel(s.model);
+  const model = modelLabel(sessionServer(s), s.model);
   els.settingsSummary.textContent = `${model} · ${shortVoice(s.voice)}`;
   els.openSettings.title = `Settings: ${els.settingsSummary.textContent}`;
   renderSettingsNote();

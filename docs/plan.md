@@ -445,7 +445,12 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   field loses focus or the panel closes, if it changed. Text that could not be stored
   stays in the field, with the reason, and is tried again the next time. With several
   Ollama servers the model list is grouped by server (a server that is down shows as a
-  disabled group), and the settings summary names the server. The context size is a
+  disabled group), and the server comes first wherever the session's model is named:
+  each option and the settings summary read `server · model` (the summary then adds
+  `· voice`), so the closed picker shows the server too. The server is shown by its
+  host without the port (`gpu.example.lan`), or as host and port for servers that
+  share a host; group headings use the same label, while warnings use the full name.
+  With one server there is no label. The context size is a
   select (4k to 128k) under the model and voice, with a hint that larger sizes need
   more memory and are slower and that a change reloads the model; on a wider screen
   the hint sits beside the select.
