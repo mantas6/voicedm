@@ -219,7 +219,7 @@ function renderSessions() {
     button.disabled = inCall() && !current;
     button.addEventListener("click", () => {
       closeDrawer();
-      if (!current) selectSession(session.id);
+      if (!current) selectSession(session.id).catch(showLoadError);
     });
     const item = el("li");
     item.append(button);
@@ -246,10 +246,39 @@ async function selectSession(id) {
   renderSessions();
 }
 
+// Show session `wanted` if it still exists, else the most recently used one, else a
+// new one: on first start, and when sessions were deleted for not being used.
+async function openSession(wanted) {
+  await loadSessions();
+  if (!state.sessions.length) {
+    await api("POST", "/api/sessions");
+    await loadSessions();
+  }
+  const id = state.sessions.some((s) => s.id === wanted) ? wanted : state.sessions[0].id;
+  await selectSession(id);
+}
+
+// The server answered "not found" for the session shown: it was deleted for not being
+// used. Say so and move on to another one.
+function sessionGone(err) {
+  if (err.status !== 404) return false;
+  setNotice("sessions", "info", "That session was deleted because it was not used for a while.");
+  openSession().catch((e) => setNotice("sessions", "error", `Cannot load sessions: ${e.message}`));
+  return true;
+}
+
+function showLoadError(err) {
+  if (!sessionGone(err)) setCallState("error", err.message);
+}
+
 async function newSession() {
   try {
     const body = state.session ? { copy_from: state.session.id } : {};
-    const session = await api("POST", "/api/sessions", body);
+    // The session shown may have been deleted meanwhile: then the latest one is copied.
+    const session = await api("POST", "/api/sessions", body).catch((err) => {
+      if (err.status === 404) return api("POST", "/api/sessions");
+      throw err;
+    });
     await loadSessions();
     await selectSession(session.id);
     closeDrawer();
@@ -346,6 +375,7 @@ async function patchSession(changes) {
       els.settingsNote.textContent = "Saved; applies from the next turn.";
     }
   } catch (err) {
+    if (sessionGone(err)) return;
     els.settingsNote.textContent = `Not saved: ${err.message}`;
     renderSettings();
   }
@@ -674,6 +704,9 @@ async function call() {
       endCall("Busy", "error");
       setNotice("call", "error", err.message);
       refreshHealth();
+    } else if (err.status === 404) {
+      endCall("Idle");
+      sessionGone(err);
     } else {
       endCall("Call failed", "error");
       setNotice("call", "error", `The call could not be started: ${err.message}`);
@@ -995,23 +1028,14 @@ els.savePrompt.addEventListener("click", () =>
 
 window.addEventListener("hashchange", () => {
   const id = Number(location.hash.slice(1));
-  if (id && id !== state.session?.id && !inCall()) {
-    selectSession(id).catch((err) => setCallState("error", err.message));
-  }
+  if (id && id !== state.session?.id && !inCall()) openSession(id).catch(showLoadError);
 });
 
 async function init() {
   renderAvailability();
   await Promise.all([loadModels(), loadVoices(), refreshHealth()]);
   try {
-    await loadSessions();
-    if (!state.sessions.length) {
-      await api("POST", "/api/sessions");
-      await loadSessions();
-    }
-    const wanted = Number(location.hash.slice(1));
-    const id = state.sessions.some((s) => s.id === wanted) ? wanted : state.sessions[0].id;
-    await selectSession(id);
+    await openSession(Number(location.hash.slice(1)));
     renderAvailability();
   } catch (err) {
     setCallState("error", "Cannot load sessions");

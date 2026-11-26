@@ -210,8 +210,14 @@ messages (
 - Schema changes go through numbered migrations, applied at startup. The applied
   version is SQLite's `user_version`; each migration runs in its own transaction.
 - "New session" never deletes anything, and there is no way to delete a session from
-  the page or the API. Session ids are never reused, so a page still open on a session
-  that is gone gets "not found" instead of another session.
+  the page or the API. Instead, a session whose last use (`updated_at`: a stored
+  message or a settings change) is more than `VOICEDM_SESSION_MAX_AGE_DAYS` ago
+  (default 14; 0 turns this off) is deleted with its messages: once at startup, then
+  hourly from a background task that ends with the app. The session a call is running
+  on is never deleted. The count is logged when any went.
+- Session ids are never reused, so a page still open on a session that is gone gets
+  "not found" instead of another session. The page then reloads the list and shows the
+  most recent session, or a new one if none is left, as it does on first start.
 
 ## Memory
 
@@ -368,6 +374,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_MEMORY_BUDGET` | `6000` | Characters of recent messages before the older half is folded into the summary |
 | `VOICEDM_SUMMARY_PROMPT` | built in | Instructions for writing the summary |
 | `VOICEDM_SUMMARY_TIMEOUT` | `300` | Seconds for one summarisation request |
+| `VOICEDM_SESSION_MAX_AGE_DAYS` | `14` | Sessions not used for this many days are deleted; `0` keeps them all |
 | `VOICEDM_LOG_LEVEL` | `INFO` | Log level; `DEBUG` adds Pipecat's per-frame detail, including conversation text |
 
 The memory settings have no dedicated NixOS module options; set them through the

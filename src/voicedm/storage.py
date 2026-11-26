@@ -96,9 +96,13 @@ SESSION_COLUMNS = (
 )
 
 
+def timestamp(moment: datetime) -> str:
+    """A UTC timestamp in a fixed-width ISO 8601 form, so text order is time order."""
+    return moment.astimezone(UTC).isoformat(timespec="milliseconds")
+
+
 def now() -> str:
-    """UTC timestamp in a fixed-width ISO 8601 form, so text order is time order."""
-    return datetime.now(UTC).isoformat(timespec="milliseconds")
+    return timestamp(datetime.now(UTC))
 
 
 def auto_title(text: str) -> str:
@@ -239,6 +243,17 @@ class Storage:
     async def delete_session(self, session_id: int) -> bool:
         """Delete a session and its messages for good. False if no such session."""
         return await self._run(self._delete_session, session_id)
+
+    async def unused_sessions(self, since: datetime) -> list[int]:
+        """The ids of the sessions last used before ``since``."""
+
+        def unused() -> list[int]:
+            rows = self._conn.execute(
+                "SELECT id FROM sessions WHERE updated_at < ? ORDER BY id", (timestamp(since),)
+            )
+            return [row[0] for row in rows]
+
+        return await self._run(unused)
 
     async def list_sessions(self) -> list[dict]:
         """All sessions, most recently used first, with their message counts."""

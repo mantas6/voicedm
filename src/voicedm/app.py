@@ -6,7 +6,8 @@ import asyncio
 import hashlib
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -67,6 +68,32 @@ EndHandler = Callable[[str, str | None, bool], Awaitable[None]]
 # Seconds a call has to end once asked to (shutdown, replaced by a reconnect) before
 # its task is cancelled outright.
 END_TIMEOUT = 5.0
+# Seconds between looks for sessions that have not been used for too long, after the
+# first look at startup.
+PRUNE_INTERVAL = 3600.0
+
+
+async def prune_sessions(
+    store: Storage,
+    max_age_days: int,
+    in_call: Callable[[], int | None],
+    now: datetime | None = None,
+) -> int:
+    """Delete the sessions not used for ``max_age_days``, with their messages; return
+    how many went.
+
+    ``in_call`` gives the session a call is running on, which is kept however old it
+    is: a call can go on for a while before its first message is saved. It is asked
+    again for each session, as a call can start meanwhile.
+    """
+    since = (now or datetime.now(UTC)) - timedelta(days=max_age_days)
+    deleted = 0
+    for session_id in await store.unused_sessions(since):
+        if session_id != in_call() and await store.delete_session(session_id):
+            deleted += 1
+    if deleted:
+        logger.info(f"Deleted {deleted} session(s) not used for {max_age_days} days")
+    return deleted
 
 
 class ActiveCall:
@@ -209,11 +236,29 @@ def create_app(
     webrtc = SmallWebRTCRequestHandler(ice_servers=ice_servers)
     slot = CallSlot()
 
+    def in_call() -> int | None:
+        return slot.call.session_id if slot.call else None
+
+    async def prune(store: Storage) -> None:
+        try:
+            await prune_sessions(store, config.session_max_age_days, in_call)
+        except Exception:
+            logger.exception("Deleting unused sessions failed")
+
+    async def prune_now_and_then(store: Storage) -> None:
+        while True:
+            await asyncio.sleep(PRUNE_INTERVAL)
+            await prune(store)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.store = Storage.in_dir(config.data_dir)
+        pruning: asyncio.Task | None = None
         await bot.load()
         try:
+            if config.session_max_age_days:  # 0 keeps every session
+                await prune(app.state.store)
+                pruning = asyncio.create_task(prune_now_and_then(app.state.store))
             async with httpx.AsyncClient(transport=transport) as client:
                 app.state.upstreams = Upstreams(
                     config.ollama_url, config.chatterbox_url, client, tts_timeout=config.tts_timeout
@@ -225,6 +270,10 @@ def create_app(
                     await slot.call.end("shutdown", "The server is restarting.", retry=True)
                 await webrtc.close()
         finally:
+            if pruning:
+                pruning.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pruning
             app.state.store.close()
 
     app = FastAPI(title="voicedm", version=__version__, lifespan=lifespan)

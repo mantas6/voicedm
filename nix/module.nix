@@ -23,6 +23,7 @@ let
     VOICEDM_DATA_DIR = "/var/lib/voicedm";
     VOICEDM_OLLAMA_URL = cfg.ollamaUrl;
     VOICEDM_CHATTERBOX_URL = cfg.chatterboxUrl;
+    VOICEDM_SESSION_MAX_AGE_DAYS = toString cfg.sessionMaxAgeDays;
     VOICEDM_WHISPER_MODEL =
       if cfg.whisperModelPath != null then "${cfg.whisperModelPath}" else cfg.whisperModel;
     # DynamicUser has no writable home: anything the libraries cache goes to the
@@ -113,6 +114,17 @@ in
         `tokenizer.json`, `vocabulary.txt`, as in the Systran/faster-whisper-*
         repositories). When set, it replaces `whisperModel`, and the service never
         contacts Hugging Face (`HF_HUB_OFFLINE=1`), e.g. for offline hosts.
+      '';
+    };
+
+    sessionMaxAgeDays = mkOption {
+      type = types.ints.unsigned;
+      default = 14;
+      example = 0;
+      description = ''
+        Sessions not used for this many days are deleted with their messages, at
+        start and then hourly; the session a call is running on is kept. 0 keeps
+        every session.
       '';
     };
 

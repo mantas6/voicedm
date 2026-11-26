@@ -65,7 +65,9 @@ uv run python scripts/call_client.py --url http://localhost:8780 --session 1 \
     --say question.wav --barge-in interrupt.wav --record reply.wav --duration 60
 ```
 
-Sessions and their messages are kept in `voicedm.db` in `VOICEDM_DATA_DIR`.
+Sessions and their messages are kept in `voicedm.db` in `VOICEDM_DATA_DIR`. A session
+not used for two weeks is deleted with its messages (`VOICEDM_SESSION_MAX_AGE_DAYS`, `0`
+keeps them all).
 
 Test and lint:
 
@@ -104,6 +106,7 @@ Add the flake as an input of your system flake and import the module:
             chatterboxUrl = "http://tts.example.lan:8004";
             openFirewall = true;
             # whisperModel = "small.en";
+            # sessionMaxAgeDays = 30;
             # environment.VOICEDM_MEMORY_BUDGET = 8000;
           };
         }

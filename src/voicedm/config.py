@@ -43,6 +43,9 @@ class Config:
     memory_budget: int = 6000
     summary_prompt: str = DEFAULT_SUMMARY_PROMPT
     summary_timeout: float = 300.0
+    # Sessions not used for this many days are deleted with their messages; 0 keeps
+    # them all.
+    session_max_age_days: int = 14
     # Loguru level for the service's log; DEBUG adds Pipecat's per-frame detail
     # (including conversation text).
     log_level: str = "INFO"
@@ -59,6 +62,9 @@ class Config:
         budget = int(get("MEMORY_BUDGET") or defaults.memory_budget)
         if budget < 1:
             raise ValueError("VOICEDM_MEMORY_BUDGET must be a positive number of characters")
+        max_age = int(get("SESSION_MAX_AGE_DAYS") or defaults.session_max_age_days)
+        if max_age < 0:
+            raise ValueError("VOICEDM_SESSION_MAX_AGE_DAYS must be a number of days, or 0")
         return cls(
             host=get("HOST") or defaults.host,
             port=int(get("PORT") or defaults.port),
@@ -73,5 +79,6 @@ class Config:
             memory_budget=budget,
             summary_prompt=get("SUMMARY_PROMPT") or defaults.summary_prompt,
             summary_timeout=float(get("SUMMARY_TIMEOUT") or defaults.summary_timeout),
+            session_max_age_days=max_age,
             log_level=(get("LOG_LEVEL") or defaults.log_level).upper(),
         )
