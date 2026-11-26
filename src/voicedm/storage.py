@@ -1,4 +1,4 @@
-"""SQLite storage for sessions and messages.
+"""SQLite storage for sessions, their messages, and saved system prompts.
 
 One connection, used from worker threads via ``asyncio.to_thread`` so queries never
 block the event loop; a lock serialises access to it. Schema changes are numbered
@@ -90,6 +90,17 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions ADD COLUMN ollama_server TEXT;
     """,
+    # Named system prompts to pick from. A session copies the text it uses, so these
+    # outlive the sessions and are never pruned. Names differ in more than letter case.
+    """
+    CREATE TABLE prompts (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      name       TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (name <> ''),
+      text       TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    """,
 ]
 
 SESSION_FIELDS = ("model", "ollama_server", "voice", "system_prompt", "expressions")
@@ -100,6 +111,19 @@ SESSION_COLUMNS = (
     "s.*, (SELECT m.content FROM messages m WHERE m.session_id = s.id"
     " ORDER BY m.id DESC LIMIT 1) AS last_message"
 )
+
+
+class NameTaken(Exception):
+    """Another saved prompt already has this name."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"a saved prompt is already called {name!r}")
+        self.name = name
+
+
+def name_taken(error: sqlite3.IntegrityError, name: str) -> Exception:
+    """NameTaken for a clash of prompt names; any other broken rule as it was."""
+    return NameTaken(name) if "UNIQUE" in str(error) else error
 
 
 def timestamp(moment: datetime) -> str:
@@ -147,7 +171,7 @@ def migrate(conn: sqlite3.Connection) -> int:
 
 
 class Storage:
-    """Sessions and their messages in one SQLite file."""
+    """Sessions, their messages and saved prompts in one SQLite file."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -337,3 +361,64 @@ class Storage:
         """Append a message and mark the session as used; it is now the session's
         title."""
         return await self._run(self._add_message, session_id, role, content, model, interrupted)
+
+    # -- saved prompts --
+
+    def _get_prompt(self, prompt_id: int) -> dict | None:
+        row = self._conn.execute("SELECT * FROM prompts WHERE id = ?", (prompt_id,)).fetchone()
+        return dict(row) if row else None
+
+    def _create_prompt(self, name: str, text: str) -> dict:
+        stamp = now()
+        try:
+            cursor = self._conn.execute(
+                "INSERT INTO prompts (name, text, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (name, text, stamp, stamp),
+            )
+        except sqlite3.IntegrityError as e:
+            raise name_taken(e, name) from e
+        return self._get_prompt(cursor.lastrowid)
+
+    def _update_prompt(self, prompt_id: int, changes: dict[str, str]) -> dict | None:
+        unknown = set(changes) - {"name", "text"}
+        if unknown:
+            raise ValueError(f"unknown prompt fields: {sorted(unknown)}")
+        if changes:
+            assignments = ", ".join(f"{name} = ?" for name in changes)
+            try:
+                self._conn.execute(
+                    f"UPDATE prompts SET {assignments}, updated_at = ? WHERE id = ?",
+                    (*changes.values(), now(), prompt_id),
+                )
+            except sqlite3.IntegrityError as e:
+                raise name_taken(e, changes.get("name", "")) from e
+        return self._get_prompt(prompt_id)
+
+    async def list_prompts(self) -> list[dict]:
+        """All saved prompts, by name regardless of letter case."""
+
+        def listing() -> list[dict]:
+            rows = self._conn.execute("SELECT * FROM prompts ORDER BY name COLLATE NOCASE, id")
+            return [dict(row) for row in rows]
+
+        return await self._run(listing)
+
+    async def get_prompt(self, prompt_id: int) -> dict | None:
+        return await self._run(self._get_prompt, prompt_id)
+
+    async def create_prompt(self, name: str, text: str) -> dict:
+        """Save a prompt under a new name; NameTaken if the name is in use."""
+        return await self._run(self._create_prompt, name, text)
+
+    async def update_prompt(self, prompt_id: int, **changes: str) -> dict | None:
+        """Change a saved prompt's name and/or text. None if there is no such prompt;
+        NameTaken if another one has the name."""
+        return await self._run(self._update_prompt, prompt_id, changes)
+
+    async def delete_prompt(self, prompt_id: int) -> bool:
+        """Delete a saved prompt. False if there is no such prompt."""
+
+        def delete() -> bool:
+            return self._conn.execute("DELETE FROM prompts WHERE id = ?", (prompt_id,)).rowcount > 0
+
+        return await self._run(delete)

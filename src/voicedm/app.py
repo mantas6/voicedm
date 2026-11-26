@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Annotated, Any, Protocol
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -20,7 +20,7 @@ from pipecat.transports.smallwebrtc.request_handler import (
     SmallWebRTCRequest,
     SmallWebRTCRequestHandler,
 )
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 from starlette.datastructures import Headers
 from starlette.responses import FileResponse, Response
 from starlette.staticfiles import NotModifiedResponse
@@ -28,7 +28,7 @@ from starlette.types import Scope
 
 from voicedm import __version__
 from voicedm.config import DEFAULT_SYSTEM_PROMPT, Config
-from voicedm.storage import Storage
+from voicedm.storage import NameTaken, Storage
 from voicedm.upstream import CHATTERBOX, UpstreamError, Upstreams, explain
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -196,6 +196,28 @@ class Offer(BaseModel):
     replaces: str | None = None
 
 
+# Characters of a system prompt, for a session's and a saved one alike.
+PROMPT_LENGTH = 20000
+# A saved prompt's name: spaces around it are dropped, and something must be left.
+PromptName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+class NewPrompt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: PromptName
+    text: str = Field(max_length=PROMPT_LENGTH)
+
+
+class PromptPatch(BaseModel):
+    """Fields to change; as for sessions, an explicit null is rejected."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: PromptName = Field(default=None)
+    text: str = Field(default=None, max_length=PROMPT_LENGTH)
+
+
 class NewSession(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -214,7 +236,7 @@ class SessionPatch(BaseModel):
     # without one is looked for on every server when it is used.
     ollama_server: str = Field(default=None, min_length=1, max_length=200)
     voice: str = Field(default=None, min_length=1, max_length=200)
-    system_prompt: str = Field(default=None, max_length=20000)
+    system_prompt: str = Field(default=None, max_length=PROMPT_LENGTH)
     # Voice actions such as *laughs* as sounds instead of reading them out.
     expressions: StrictBool = Field(default=None)
 
@@ -416,6 +438,49 @@ def create_app(
             return changes
         server = await upstreams.resolve_server(session["model"], session["ollama_server"])
         return {**changes, "model": session["model"], "ollama_server": server}
+
+    def name_taken(e: NameTaken) -> HTTPException:
+        return HTTPException(
+            status_code=409, detail=f"A saved prompt is already called “{e.name}”."
+        )
+
+    async def existing_prompt(request: Request, prompt_id: int) -> dict:
+        prompt = await store_of(request).get_prompt(prompt_id)
+        if prompt is None:
+            raise HTTPException(status_code=404, detail=f"No saved prompt {prompt_id}")
+        return prompt
+
+    @app.get("/api/prompts")
+    async def list_prompts(request: Request) -> list[dict]:
+        """The saved system prompts, by name. A session keeps its own copy of the text
+        it uses, so changing these never changes a session."""
+        return await store_of(request).list_prompts()
+
+    @app.post("/api/prompts", status_code=201)
+    async def new_prompt(request: Request, body: NewPrompt) -> dict:
+        try:
+            return await store_of(request).create_prompt(body.name, body.text)
+        except NameTaken as e:
+            raise name_taken(e) from None
+
+    @app.patch("/api/prompts/{prompt_id}")
+    async def patch_prompt(request: Request, prompt_id: int, body: PromptPatch) -> dict:
+        await existing_prompt(request, prompt_id)
+        try:
+            prompt = await store_of(request).update_prompt(
+                prompt_id, **body.model_dump(exclude_unset=True)
+            )
+        except NameTaken as e:
+            raise name_taken(e) from None
+        if prompt is None:  # deleted meanwhile
+            raise HTTPException(status_code=404, detail=f"No saved prompt {prompt_id}")
+        return prompt
+
+    @app.delete("/api/prompts/{prompt_id}", status_code=204)
+    async def delete_prompt(request: Request, prompt_id: int) -> Response:
+        if not await store_of(request).delete_prompt(prompt_id):
+            raise HTTPException(status_code=404, detail=f"No saved prompt {prompt_id}")
+        return Response(status_code=204)
 
     @app.post("/api/offer")
     async def offer(request: Request, body: Offer) -> dict[str, Any]:

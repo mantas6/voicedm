@@ -71,7 +71,9 @@ uv run python scripts/call_client.py --url http://localhost:8780 --session 1 \
 
 Sessions and their messages are kept in `voicedm.db` in `VOICEDM_DATA_DIR`. A session
 not used for two weeks is deleted with its messages (`VOICEDM_SESSION_MAX_AGE_DAYS`, `0`
-keeps them all).
+keeps them all). System prompts worth keeping can be saved by name in Settings; saved
+prompts are never deleted automatically, and picking one copies its text into the
+session.
 
 Test and lint:
 

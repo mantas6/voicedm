@@ -39,7 +39,7 @@ voicedm server (Python, FastAPI + Pipecat)
    ├─ faster-whisper (CPU) ─ speech-to-text
    ├─ Ollama (HTTP, one or more servers) ─ LLM, streamed
    ├─ Chatterbox TTS server (HTTP) ─ speech, per sentence
-   └─ SQLite ─ sessions, messages, summaries
+   └─ SQLite ─ sessions, messages, summaries, saved prompts
 ```
 
 External services, all reached over HTTP and configured by URL:
@@ -223,6 +223,14 @@ messages (
   interrupted INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL
 )
+
+prompts (                        -- saved system prompts, never pruned
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (name <> ''),
+  text       TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)
 ```
 
 - Messages are saved when the context aggregators finish a turn (the user aggregator's
@@ -245,6 +253,11 @@ messages (
   (default 14; 0 turns this off) is deleted with its messages: once at startup, then
   hourly from a background task that ends with the app. The session a call is running
   on is never deleted. The count is logged when any went.
+- Saved prompts are a library of named system prompts that outlives the sessions. A
+  session keeps its own copy of the prompt text: picking a saved prompt copies its
+  text into the session, and changing or deleting a saved prompt later changes no
+  session. Names are trimmed, at most 100 characters, and unique regardless of
+  letter case.
 - Session ids are never reused, so a page still open on a session that is gone gets
   "not found" instead of another session. The page then reloads the list and shows the
   most recent session, or a new one if none is left, as it does on first start.
@@ -322,6 +335,10 @@ The budget and the summary prompt are config values, so they can be tuned per mo
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), voice, system prompt or `expressions` |
+| `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
+| `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
+| `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
+| `DELETE` | `/api/prompts/{id}` | Delete a saved prompt (204) |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
 | `GET` | `/api/health` | Liveness, plus reachability of Ollama and Chatterbox, and of each Ollama server |
 
@@ -341,7 +358,10 @@ the change); a PATCH to the session in a call also queues update-settings frames
 that call's pipeline, with the model's server resolved. Upstream failures in
 `/api/voices` (502) and the first `POST /api/sessions` (503) carry a plain-words
 `detail`; `/api/models` answers 200 even with every server down, with a plain-words
-`error` for each server that failed.
+`error` for each server that failed. The saved-prompt routes reject unknown fields,
+nulls, an empty name and a text over 20000 characters (the session prompt's limit)
+with 422, answer 404 for an unknown id, and refuse a name in use with 409 and
+`{"detail": "A saved prompt is already called “…”."}`.
 
 On SIGTERM the server ends a running call (telling the page to call again), waits at
 most a few seconds for it, and exits.
@@ -366,6 +386,12 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   stays in the field, with the reason, and is tried again the next time. With several
   Ollama servers the model list is grouped by server (a server that is down shows as a
   disabled group), and the settings summary names the server.
+- Saved prompts, above the system prompt field: a picker that shows the saved prompt
+  whose text is in the field ("Custom text (not saved)" if none; "(changed)" after
+  the picked one's text was edited). Picking one copies its text into the session
+  (asking first if the text in the field is not saved anywhere). Buttons: Save as new
+  (asks for a name in place), Update "name" (only when the text differs), Rename, and
+  Delete (after a confirmation).
 - Call / Hang up button with state: connecting, warming up, listening, thinking,
   speaking.
 - Live transcript, plus history loaded from the API. The bot's reply shows as the LLM

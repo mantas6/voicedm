@@ -19,6 +19,16 @@ const els = {
   voice: $("voice"),
   expressions: $("expressions"),
   prompt: $("system-prompt"),
+  savedPrompt: $("saved-prompt"),
+  promptActions: $("prompt-actions"),
+  updatePrompt: $("update-prompt"),
+  saveNewPrompt: $("save-new-prompt"),
+  renamePrompt: $("rename-prompt"),
+  deletePrompt: $("delete-prompt"),
+  nameForm: $("name-form"),
+  promptName: $("prompt-name"),
+  cancelName: $("cancel-name"),
+  promptNote: $("prompt-note"),
   settingsNote: $("settings-note"),
   transcript: $("transcript"),
   status: $("status"),
@@ -72,6 +82,11 @@ const state = {
   // the field even when the session is shown again, so a failed save loses nothing.
   promptDraft: null,
   promptSaving: null, // the prompt text being sent to the server
+  prompts: [], // the saved prompts, by name: [{ id, name, text, ... }]
+  // The saved prompt last picked or saved for a session: { sessionId, id }. It stays
+  // selected while its text is edited, so it can be updated with the new text.
+  promptChoice: null,
+  naming: null, // "new" or "rename" while the name field is shown
 };
 
 // -- helpers --
@@ -376,6 +391,7 @@ function renderSettings() {
   fillSelect(els.voice, state.voices, s.voice, shortVoice);
   els.expressions.checked = s.expressions;
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
+  renderSavedPrompts();
   const model = manyServers()
     ? `${shortModel(s.model)} on ${sessionServer(s)}`
     : shortModel(s.model);
@@ -503,11 +519,167 @@ async function savePrompt() {
   }
 }
 
+// -- saved prompts --
+
+// The saved prompt to show as selected: one whose text is the text in the field
+// (the one picked last if several are), else the one picked last, if any.
+function chosenPrompt() {
+  const text = els.prompt.value;
+  const choice = state.promptChoice;
+  const picked =
+    choice && choice.sessionId === state.session?.id
+      ? state.prompts.find((p) => p.id === choice.id)
+      : null;
+  if (picked?.text === text) return picked;
+  return state.prompts.find((p) => p.text === text) ?? picked ?? null;
+}
+
+function renderSavedPrompts() {
+  const chosen = chosenPrompt();
+  const changed = chosen !== null && chosen.text !== els.prompt.value;
+  els.savedPrompt.replaceChildren();
+  if (!chosen) {
+    const label = state.prompts.length ? "Custom text (not saved)" : "No saved prompts yet";
+    els.savedPrompt.append(el("option", "", label));
+    els.savedPrompt.firstChild.value = "";
+  }
+  for (const p of state.prompts) {
+    const option = el("option", "", p === chosen && changed ? `${p.name} (changed)` : p.name);
+    option.value = String(p.id);
+    els.savedPrompt.append(option);
+  }
+  els.savedPrompt.value = chosen ? String(chosen.id) : "";
+  els.savedPrompt.disabled = !state.prompts.length;
+  els.updatePrompt.hidden = !changed;
+  if (changed) els.updatePrompt.textContent = `Update “${chosen.name}”`;
+  els.renamePrompt.hidden = els.deletePrompt.hidden = !chosen;
+  els.promptActions.hidden = state.naming !== null;
+  els.nameForm.hidden = state.naming === null;
+}
+
+async function loadPrompts() {
+  try {
+    state.prompts = await api("GET", "/api/prompts");
+  } catch (err) {
+    setSettingsNote(`Cannot load the saved prompts: ${err.message}`, true);
+  }
+  if (state.session) renderSavedPrompts();
+}
+
+// How the last change to the saved prompts went, next to their buttons.
+function setPromptNote(text, error = false) {
+  els.promptNote.textContent = text ?? "";
+  els.promptNote.classList.toggle("error", error);
+}
+
+function choosePrompt(id) {
+  state.promptChoice = id === null ? null : { sessionId: state.session.id, id };
+}
+
+// Picking a saved prompt copies its text into the session's prompt.
+function pickPrompt() {
+  const prompt = state.prompts.find((p) => String(p.id) === els.savedPrompt.value);
+  if (!prompt) return;
+  const text = els.prompt.value;
+  const unsaved = text.trim() && !state.prompts.some((p) => p.text === text);
+  if (unsaved && !confirm("Replace the current text? It is not saved as a prompt.")) {
+    renderSavedPrompts();
+    return;
+  }
+  choosePrompt(prompt.id);
+  els.prompt.value = prompt.text;
+  state.promptDraft = { sessionId: state.session.id, text: prompt.text };
+  renderSavedPrompts();
+  savePrompt();
+}
+
+function startNaming(kind) {
+  state.naming = kind;
+  setPromptNote(null);
+  els.promptName.value = kind === "rename" ? (chosenPrompt()?.name ?? "") : "";
+  renderSavedPrompts();
+  els.promptName.focus();
+}
+
+function stopNaming() {
+  state.naming = null;
+  renderSavedPrompts();
+}
+
+// Run a change to the saved prompts and show how it went; true if it worked.
+async function changePrompts(request, done) {
+  try {
+    const result = await request();
+    await loadPrompts();
+    setPromptNote(done(result));
+    return true;
+  } catch (err) {
+    // A taken name says enough by itself.
+    setPromptNote(err.status === 409 ? err.message : `Not saved: ${err.message}`, true);
+    await loadPrompts();
+    return false;
+  }
+}
+
+// The name field's Save: the text in the field under a new name, or a new name for
+// the selected prompt. The field stays open when the name is refused.
+async function submitName(event) {
+  event.preventDefault();
+  const name = els.promptName.value.trim();
+  if (!name) return;
+  const chosen = chosenPrompt();
+  let ok;
+  if (state.naming === "rename" && chosen) {
+    ok = await changePrompts(
+      () => api("PATCH", `/api/prompts/${chosen.id}`, { name }),
+      (p) => `Renamed to “${p.name}”.`,
+    );
+  } else {
+    const text = els.prompt.value;
+    ok = await changePrompts(
+      () => api("POST", "/api/prompts", { name, text }),
+      (p) => {
+        choosePrompt(p.id);
+        return `Saved as “${p.name}”.`;
+      },
+    );
+  }
+  if (ok) stopNaming();
+}
+
+async function updateChosenPrompt() {
+  const chosen = chosenPrompt();
+  if (!chosen) return;
+  const text = els.prompt.value;
+  await changePrompts(
+    () => api("PATCH", `/api/prompts/${chosen.id}`, { text }),
+    (p) => `Updated “${p.name}”.`,
+  );
+}
+
+async function deleteChosenPrompt() {
+  const chosen = chosenPrompt();
+  if (!chosen) return;
+  const question = `Delete the saved prompt “${chosen.name}”? Sessions keep their text.`;
+  if (!confirm(question)) return;
+  await changePrompts(
+    () => api("DELETE", `/api/prompts/${chosen.id}`),
+    () => {
+      choosePrompt(null);
+      return `Deleted “${chosen.name}”.`;
+    },
+  );
+}
+
 function openSettings() {
   closeDrawer();
+  loadPrompts(); // they may have been changed on another device
   // An outcome from the last time the panel was open is old news, unless the
   // prompt typed then is still not stored.
   if (state.promptDraft?.sessionId !== state.session?.id) setSettingsNote(null);
+  state.naming = null;
+  setPromptNote(null);
+  renderSavedPrompts();
   els.settings.showModal();
 }
 
@@ -1170,7 +1342,15 @@ els.expressions.addEventListener("change", () =>
 );
 els.prompt.addEventListener("input", () => {
   if (state.session) state.promptDraft = { sessionId: state.session.id, text: els.prompt.value };
+  renderSavedPrompts();
 });
+els.savedPrompt.addEventListener("change", pickPrompt);
+els.updatePrompt.addEventListener("click", updateChosenPrompt);
+els.saveNewPrompt.addEventListener("click", () => startNaming("new"));
+els.renamePrompt.addEventListener("click", () => startNaming("rename"));
+els.deletePrompt.addEventListener("click", deleteChosenPrompt);
+els.nameForm.addEventListener("submit", submitName);
+els.cancelName.addEventListener("click", stopNaming);
 els.prompt.addEventListener("blur", savePrompt);
 els.prompt.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) savePrompt();
@@ -1179,6 +1359,12 @@ els.prompt.addEventListener("keydown", (event) => {
 els.openSettings.addEventListener("click", openSettings);
 els.closeSettings.addEventListener("click", () => els.settings.close());
 els.settings.addEventListener("close", savePrompt);
+// Escape in the name field closes the field, not the panel.
+els.settings.addEventListener("cancel", (event) => {
+  if (state.naming === null) return;
+  event.preventDefault();
+  stopNaming();
+});
 // A tap on the backdrop lands on the dialog itself (its content fills it); a press
 // that starts inside, such as selecting text, and ends outside does not count.
 let pressedOutside = false;
@@ -1197,7 +1383,7 @@ window.addEventListener("hashchange", () => {
 
 async function init() {
   renderAvailability();
-  await Promise.all([loadModels(), loadVoices(), refreshHealth()]);
+  await Promise.all([loadModels(), loadVoices(), loadPrompts(), refreshHealth()]);
   try {
     await openSession(Number(location.hash.slice(1)));
     renderAvailability();

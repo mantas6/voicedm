@@ -338,6 +338,56 @@ textarea {
   line-height: 1.4;
 }
 
+/* -- system prompt and saved prompts -- */
+
+.prompt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.prompt-field > label {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.prompt-actions,
+.name-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.prompt-actions .button,
+.name-form .button {
+  padding: 0.4rem 0.9rem;
+  font-size: 0.9rem;
+}
+
+.name-form input {
+  flex: 1 1 8rem;
+  width: auto;
+  min-width: 0;
+}
+
+.prompt-note {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.prompt-note:empty {
+  display: none;
+}
+
+.prompt-note.error {
+  color: var(--danger);
+}
+
+.button.danger {
+  color: var(--danger);
+}
+
 /* -- transcript -- */
 
 .transcript {

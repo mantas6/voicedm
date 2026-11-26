@@ -28,6 +28,8 @@ def test_fresh_database_gets_the_schema(tmp_path):
     assert columns == {
         "id", "session_id", "role", "content", "model", "interrupted", "created_at",
     }  # fmt: skip
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
+    assert columns == {"id", "name", "text", "created_at", "updated_at"}
     conn.close()
     s.close()
 
@@ -340,3 +342,84 @@ async def test_a_session_stores_its_ollama_server(store):
     assert (await store.create_session("m", "v", "p"))["ollama_server"] is None
     moved = await store.update_session(session["id"], model="n", ollama_server="cpu.example.lan")
     assert (moved["model"], moved["ollama_server"]) == ("n", "cpu.example.lan")
+
+
+async def test_version_7_database_gets_an_empty_prompt_library(tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:7])
+    assert migrate(conn) == 7
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
+        " system_prompt, summary, summary_upto, expressions)"
+        " VALUES ('c', 'u', 'm', 'gpu.example.lan:11434', 'v', 'Be brief.', 'S', 1, 1)"
+    )
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, created_at) VALUES (1, 'user', 'hi', 't')"
+    )
+    conn.close()
+    monkeypatch.undo()
+
+    s = Storage(path)
+    assert s.version == len(MIGRATIONS)
+    session = await s.get_session(1)
+    assert (session["system_prompt"], session["ollama_server"], session["summary"]) == (
+        "Be brief.",
+        "gpu.example.lan:11434",
+        "S",
+    )
+    assert [m["content"] for m in await s.messages(1)] == ["hi"]
+    assert await s.list_prompts() == []
+    assert (await s.create_prompt("Brief", "Be brief."))["id"] == 1
+    s.close()
+
+
+async def test_saved_prompts_are_listed_by_name(store):
+    pirate = await store.create_prompt("pirate", "Talk like a pirate.")
+    brief = await store.create_prompt("Brief", "Be brief.")
+    empty = await store.create_prompt("No prompt", "")
+    assert pirate["created_at"] == pirate["updated_at"]
+    listed = await store.list_prompts()
+    assert [(p["id"], p["name"], p["text"]) for p in listed] == [
+        (brief["id"], "Brief", "Be brief."),
+        (empty["id"], "No prompt", ""),
+        (pirate["id"], "pirate", "Talk like a pirate."),
+    ]
+    assert await store.get_prompt(pirate["id"]) == pirate
+    assert await store.get_prompt(999) is None
+
+
+async def test_saved_prompt_names_are_unique_whatever_the_case(store):
+    await store.create_prompt("Brief", "Be brief.")
+    other = await store.create_prompt("Long", "Go on at length.")
+    with pytest.raises(storage.NameTaken):
+        await store.create_prompt("brief", "Something else.")
+    with pytest.raises(storage.NameTaken):
+        await store.update_prompt(other["id"], name="BRIEF")
+    with pytest.raises(sqlite3.IntegrityError):  # an empty name is not a clash
+        await store.create_prompt("", "x")
+    assert [p["name"] for p in await store.list_prompts()] == ["Brief", "Long"]
+
+
+async def test_update_and_delete_a_saved_prompt(store):
+    prompt = await store.create_prompt("Brief", "Be brief.")
+    renamed = await store.update_prompt(prompt["id"], name="Short")
+    assert (renamed["name"], renamed["text"]) == ("Short", "Be brief.")
+    changed = await store.update_prompt(prompt["id"], text="Be very brief.")
+    assert (changed["name"], changed["text"]) == ("Short", "Be very brief.")
+    assert changed["updated_at"] >= prompt["updated_at"]
+    assert changed["created_at"] == prompt["created_at"]
+    assert await store.update_prompt(prompt["id"]) == changed  # nothing to change
+    with pytest.raises(ValueError):
+        await store.update_prompt(prompt["id"], created_at="x")
+    assert await store.update_prompt(999, name="x") is None
+    assert await store.delete_prompt(prompt["id"]) is True
+    assert await store.delete_prompt(prompt["id"]) is False
+    assert await store.list_prompts() == []
+
+
+async def test_saved_prompts_outlive_the_sessions(store):
+    session = await store.create_session("m", "v", "Be brief.")
+    prompt = await store.create_prompt("Brief", "Be brief.")
+    await store.delete_session(session["id"])
+    assert await store.get_prompt(prompt["id"]) == prompt

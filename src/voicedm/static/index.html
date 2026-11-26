@@ -78,9 +78,25 @@
                 model.</small>
             </span>
           </label>
-          <label class="wide">System prompt
+          <div class="wide prompt-field">
+            <label for="system-prompt">System prompt</label>
+            <select id="saved-prompt" aria-label="Saved prompts"></select>
             <textarea id="system-prompt" rows="6" maxlength="20000"></textarea>
-          </label>
+            <div id="prompt-actions" class="prompt-actions">
+              <button id="update-prompt" type="button" class="button"></button>
+              <button id="save-new-prompt" type="button" class="button">Save as new</button>
+              <button id="rename-prompt" type="button" class="button">Rename</button>
+              <button id="delete-prompt" type="button" class="button danger">Delete</button>
+            </div>
+            <form id="name-form" class="name-form" hidden>
+              <input id="prompt-name" type="text" maxlength="100" required
+                     placeholder="Name" aria-label="Name of the saved prompt"
+                     enterkeyhint="done" autocomplete="off">
+              <button type="submit" class="button">Save</button>
+              <button id="cancel-name" type="button" class="button">Cancel</button>
+            </form>
+            <p id="prompt-note" class="prompt-note" role="status"></p>
+          </div>
         </div>
       </div>
     </dialog>
