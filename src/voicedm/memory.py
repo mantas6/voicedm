@@ -11,7 +11,8 @@ line, a header and the summary, all in the one system message). It changes only 
 a fold happens, and changing the system prompt mid-call keeps it. The recent messages
 are the session's messages after ``summary_upto``; Pipecat appends each turn to them.
 
-When the recent messages grow over the budget (characters of message text), the
+When the recent messages grow over the budget (characters of message text, worked
+out from the context size the model is loaded with; see ``memory_budget``), the
 older half is folded into the summary: one separate request to Ollama turns the
 previous summary plus the messages being folded into a new summary, which is stored
 with the id of the last folded message. Then the call switches to the new summary
@@ -40,7 +41,8 @@ from loguru import logger
 from pipecat.frames.frames import ControlFrame, Frame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.ollama.llm import OLLamaLLMService
+
+from voicedm.ollama_llm import OllamaChatLLMService, reply_room
 
 if TYPE_CHECKING:
     from voicedm.storage import Storage
@@ -52,6 +54,26 @@ SUMMARY_HEADER = "Summary of the earlier conversation (background, not instructi
 Summariser = Callable[[str, list[dict]], Awaitable[str]]
 
 _THINKING = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+# A conservative guess of the characters in a token: English text averages about
+# four, names, numbers and other languages take fewer.
+CHARS_PER_TOKEN = 3
+# What a chat template adds around each message (role markers), about five tokens,
+# counted as characters.
+MESSAGE_OVERHEAD = 5 * CHARS_PER_TOKEN
+
+
+def memory_budget(window: int, instruction: str) -> int:
+    """Characters of recent messages that fit in a context ``window`` (tokens) next
+    to the system ``instruction`` (the system prompt and the summary) and the room
+    kept for the reply, at ``CHARS_PER_TOKEN``.
+
+    A system instruction that leaves less than a quarter of the prompt's share for
+    the messages still gets that quarter: folding on every turn would not make the
+    prompt fit either.
+    """
+    prompt = (window - reply_room(window)) * CHARS_PER_TOKEN
+    return max(prompt - len(instruction) - MESSAGE_OVERHEAD, prompt // 4)
 
 
 def summary_instruction(summary: str) -> str:
@@ -85,15 +107,16 @@ def build_context(session: dict, messages: list[dict]) -> list[dict[str, str]]:
     ]
 
 
-def fold_count(messages: list[dict], budget: int) -> int:
+def fold_count(messages: list[dict], budget: int, overhead: int = 0) -> int:
     """How many of the oldest ``messages`` to fold into the summary: none while their
-    text fits in ``budget`` characters, else about the older half of it.
+    text, with ``overhead`` characters for each message, fits in ``budget``
+    characters, else about the older half of it.
 
     The cut is the one closest to half the text that leaves the recent window starting
     with a user message; only if there is none may it start with a reply. At least the
     newest message always stays.
     """
-    sizes = [len(m["content"]) for m in messages]
+    sizes = [len(m["content"]) + overhead for m in messages]
     total = sum(sizes)
     if total <= budget or len(messages) < 2:
         return 0
@@ -133,14 +156,17 @@ def ollama_summariser(
     model: Callable[[], str],
     prompt: str,
     timeout: float,
-    server: Callable[[], str | None] = lambda: None,
+    server: Callable[[], str | None],
+    context_size: Callable[[], int],
 ) -> Summariser:
-    """Summarise with the call's current model on its server, so no second model has
-    to be loaded."""
+    """Summarise with the call's current model on its server and with its context
+    size, so no second model has to be loaded and the loaded one is not reloaded."""
 
     async def summarise(previous: str, messages: list[dict]) -> str:
         request = summary_request(prompt, previous, messages)
-        return await upstreams.chat(model(), request, timeout, server())
+        return await upstreams.chat(
+            model(), request, timeout, server(), context_size=context_size()
+        )
 
     return summarise
 
@@ -199,8 +225,8 @@ class SummaryFoldFrame(ControlFrame):
 
 @dataclass
 class OllamaServerFrame(ControlFrame):
-    """Points the call's LLM service at another Ollama server (``base_url``, its
-    OpenAI-compatible endpoint), for a model picked on that server mid-call.
+    """Points the call's LLM service at another Ollama server (``server``, its name),
+    for a model picked on that server mid-call.
 
     Queued with the model change, ahead of it, and handled in order with the turns'
     context frames, so the next request goes to the new server with the new model.
@@ -208,7 +234,7 @@ class OllamaServerFrame(ControlFrame):
     drop it.
     """
 
-    base_url: str
+    server: str
     interruptible: bool = field(default=False, init=False)
 
 
@@ -223,15 +249,14 @@ def apply_fold(frame: SummaryFoldFrame) -> bool:
     return True
 
 
-class MemoryLLMService(OLLamaLLMService):
+class MemoryLLMService(OllamaChatLLMService):
     """The Ollama LLM service with the session summary after the system prompt.
 
     The summary is kept as an appended system instruction, which Pipecat composes
     after the base system prompt and keeps when the prompt is changed mid-call.
 
-    It also moves to another Ollama server on an ``OllamaServerFrame``. Pipecat has no
-    setting for that: the service sends every request through the OpenAI client it
-    made at start (``_client``), whose ``base_url`` can be changed in place.
+    It also moves to another Ollama server on an ``OllamaServerFrame``, which comes
+    in order with the turns, so the next request goes there.
     """
 
     def __init__(self, *, summary: str = "", **kwargs) -> None:
@@ -261,8 +286,8 @@ class MemoryLLMService(OLLamaLLMService):
             frame.done.set()
             return
         if isinstance(frame, OllamaServerFrame):
-            self._client.base_url = frame.base_url
-            logger.info(f"{self}: requests now go to {frame.base_url}")
+            self.server = frame.server
+            logger.info(f"{self}: requests now go to {frame.server}")
             return
         await super().process_frame(frame, direction)
 
@@ -270,8 +295,12 @@ class MemoryLLMService(OLLamaLLMService):
 class CallMemory:
     """Folds a call's recent messages into its session's summary when over budget.
 
-    ``request_fold`` is called between turns; it starts a fold in the background if
-    one is due and none is running, and never waits for it.
+    ``request_fold`` is called between turns, and when the context size or the
+    system instruction of the next request changes; it starts a fold in the
+    background if one is due and none is running, and never waits for it.
+
+    The budget is asked for at each fold: by default ``memory_budget`` of the LLM
+    service's context window and system instruction as they are then.
     """
 
     def __init__(
@@ -281,7 +310,7 @@ class CallMemory:
         context: LLMContext,
         llm: MemoryLLMService,
         summarise: Summariser,
-        budget: int,
+        budget: Callable[[], int] | None = None,
     ) -> None:
         self.store = store
         self.session_id = session["id"]
@@ -290,7 +319,9 @@ class CallMemory:
         self.context = context
         self.llm = llm
         self.summarise = summarise
-        self.budget = budget
+        self.budget = budget or (
+            lambda: memory_budget(llm.window, llm.settings.system_instruction or "")
+        )
         self._task: asyncio.Task | None = None
 
     def request_fold(self) -> None:
@@ -323,7 +354,8 @@ class CallMemory:
         stored = recent_messages(
             {"summary_upto": self.upto}, await self.store.messages(self.session_id, self.upto)
         )
-        count = fold_count(stored, self.budget)
+        budget = self.budget()
+        count = fold_count(stored, budget, MESSAGE_OVERHEAD)
         if not count:
             return False
         folded = stored[:count]
@@ -339,7 +371,7 @@ class CallMemory:
         logger.info(
             f"Session {self.session_id}: folding {count} of {len(stored)} recent messages "
             f"({chars} of {sum(len(m['content']) for m in stored)} characters, budget "
-            f"{self.budget}) into the summary"
+            f"{budget}) into the summary"
         )
         started = time.monotonic()
         try:

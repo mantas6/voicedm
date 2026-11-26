@@ -29,6 +29,7 @@ def test_first_session_uses_first_model_voice_and_default_prompt():
     assert session["model"] == "first-model:latest"
     assert session["voice"] == "Alpha.wav"
     assert session["system_prompt"] == DEFAULT_SYSTEM_PROMPT
+    assert session["context_size"] == 4096
     assert session["title"] is None
     assert session["messages"] == []
     assert session["in_call"] is False
@@ -49,6 +50,7 @@ def test_new_session_copies_the_latest_session_settings():
                 "voice": "Beta.wav",
                 "system_prompt": "Be terse.",
                 "expressions": True,
+                "context_size": 16384,
             },
         )
         second = client.post("/api/sessions").json()
@@ -60,6 +62,7 @@ def test_new_session_copies_the_latest_session_settings():
         "Be terse.",
     )
     assert second["expressions"] is True
+    assert second["context_size"] == 16384
 
 
 def test_new_session_copies_a_named_session():
@@ -68,8 +71,9 @@ def test_new_session_copies_a_named_session():
         client.patch(f"/api/sessions/{a['id']}", json={"system_prompt": "A"})
         b = client.post("/api/sessions").json()
         client.patch(f"/api/sessions/{b['id']}", json={"system_prompt": "B"})
+        client.patch(f"/api/sessions/{a['id']}", json={"context_size": 8192})
         c = client.post("/api/sessions", json={"copy_from": a["id"]}).json()
-        assert c["system_prompt"] == "A"
+        assert (c["system_prompt"], c["context_size"]) == ("A", 8192)
         assert client.post("/api/sessions", json={"copy_from": 999}).status_code == 404
         assert client.post("/api/sessions", json={"nope": 1}).status_code == 422
         # Nothing was deleted along the way.
@@ -139,6 +143,25 @@ def test_patch_switches_expressions():
         assert [s["expressions"] for s in client.get("/api/sessions").json()] == [True]
         off = client.patch(f"/api/sessions/{sid}", json={"expressions": False})
         assert off.json()["expressions"] is False
+
+
+@pytest.mark.parametrize("size", [4096, 8192, 16384, 32768, 65536, 131072])
+def test_patch_takes_each_offered_context_size(size):
+    with client_for() as client:
+        sid = client.post("/api/sessions").json()["id"]
+        response = client.patch(f"/api/sessions/{sid}", json={"context_size": size})
+        assert response.status_code == 200
+        assert response.json()["context_size"] == size
+        assert client.get(f"/api/sessions/{sid}").json()["context_size"] == size
+
+
+@pytest.mark.parametrize("size", [None, 0, 4095, 5000, 262144, -4096, "8192", 8192.0, True])
+def test_patch_rejects_any_other_context_size(size):
+    with client_for() as client:
+        sid = client.post("/api/sessions").json()["id"]
+        response = client.patch(f"/api/sessions/{sid}", json={"context_size": size})
+        assert response.status_code == 422, size
+        assert client.get(f"/api/sessions/{sid}").json()["context_size"] == 4096
 
 
 def test_patch_rejects_bad_fields():
@@ -263,8 +286,10 @@ def test_a_model_picked_mid_call_goes_to_the_call_with_its_server(offer):
         # Without a server, the call gets the one the model is found on.
         client.patch(f"/api/sessions/{sid}", json={"model": "big:70b"})
         client.patch(f"/api/sessions/{sid}", json={"voice": "Beta.wav"})
+        client.patch(f"/api/sessions/{sid}", json={"context_size": 8192})
     assert bot.settings_changes == [
         {"model": "small:1b", "ollama_server": "cpu.test:11434"},
         {"model": "big:70b", "ollama_server": "gpu.test:11434"},
         {"voice": "Beta.wav"},
+        {"context_size": 8192},
     ]

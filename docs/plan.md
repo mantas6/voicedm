@@ -46,7 +46,7 @@ External services, all reached over HTTP and configured by URL:
 
 | Service | API used | Notes |
 |---|---|---|
-| Ollama | `/v1/chat/completions` (streaming), `/api/chat` (summaries), `/api/tags`, `/api/generate` (warm-up) | One or more servers (see Several Ollama servers). May run on CPU only; prompt prefix caching matters a lot (see Memory). |
+| Ollama | `/api/chat` (streamed replies, and summaries), `/api/generate` (warm-up), `/api/ps` (context size loaded), `/api/tags` | Native API only: the OpenAI-compatible one ignores the context size. One or more servers (see Several Ollama servers). May run on CPU only; prompt prefix caching matters a lot (see Memory). |
 | Chatterbox TTS Server | `/v1/audio/speech`, `/v1/audio/voices` | OpenAI-style endpoint, but returns `wav`/`mp3`/`opus`, not raw PCM. May stop when idle, so the first request can take tens of seconds. |
 
 Speech-to-text runs inside the voicedm process.
@@ -74,11 +74,27 @@ transport.input()
 - **STT:** Pipecat `WhisperSTTService` (faster-whisper), English-only model, CPU, `int8`.
   The default model is `base.en`; `small.en` is configurable if the CPU keeps up. The
   model is loaded once at startup.
-- **LLM:** Pipecat `OLLamaLLMService` against the OpenAI-compatible endpoint of the
-  session's Ollama server.
-  Ollama ignores per-request `num_ctx` on that endpoint, so the context length is the
-  Ollama server's setting. If that becomes a problem, replace it with a small service on
-  the native `/api/chat` endpoint.
+- **LLM:** a small Pipecat LLM service of our own (`ollama_llm.py`) that streams from
+  the native `/api/chat` endpoint of the session's Ollama server, over the app's shared
+  `httpx` client. Pipecat's `OLLamaLLMService` uses the OpenAI-compatible endpoint,
+  which ignores a context size. Ollama keeps one loaded copy of a model with one
+  context size and reloads it (seconds to minutes) for a request that asks for another
+  or for none, so every request of a call (turns, warm-up, summaries) sends the
+  session's context size as `options.num_ctx`.
+  The service works like Pipecat's own: each context frame is answered with the
+  streamed text between `LLMFullResponseStartFrame` and `LLMFullResponseEndFrame`; the
+  model, system instruction and context size change through update-settings frames;
+  it reports time to first byte, processing time and token usage, and logs one line
+  per reply (prompt and reply tokens, load time). An interruption cancels the request,
+  which closes the connection, and Ollama stops generating. A failure (unreachable,
+  timeout, an HTTP error, or an error Ollama reports in the middle of a streamed
+  answer) becomes an error frame whose exception is an `UpstreamError`; a missing
+  model writes the service off until the model changes, as before.
+  A model that reasons sends its thinking apart from the answer (`message.thinking`):
+  it is neither spoken nor stored nor kept in the context, as with the
+  OpenAI-compatible endpoint before. The `think` option is not sent, so each model
+  thinks as Ollama does by default (asking a model that cannot think either way is
+  refused by Ollama); the user-visible behaviour is unchanged.
 - **TTS:** a custom `ChatterboxTTSService` (about 50 lines). It requests `wav` for each
   sentence, parses the RIFF header and yields mono PCM frames at the server's rate
   (24 kHz); Pipecat resamples if that differs from the pipeline's output rate. Pipecat's sentence
@@ -88,14 +104,20 @@ transport.input()
   sends user and bot transcription events over the WebRTC data channel, and the page
   shows them live. The page opens the data channel and sends RTVI `client-ready`.
 - **Warm-up:** when a call connects, start a background no-op request to the session's
-  Ollama server (load the selected model) and a one-word synthesis to Chatterbox, so the first real turn
-  does not pay the cold-start cost. The UI shows "warming up" (with what is still
+  Ollama server (load the selected model with the session's context size) and a
+  one-word synthesis to Chatterbox, so the first real turn does not pay the cold-start
+  cost. After the model is loaded, Ollama's list of loaded models (`/api/ps`) says
+  which context size it really got: Ollama gives a model no more than it was made
+  for. If that is less than asked for, it is logged, the memory budget follows the
+  smaller size, and the page shows a notice (`{"type": "notice", "key": "context",
+  "message": ...}`; a `null` message withdraws it). The UI shows "warming up" (with what is still
   loading and for how long) until both answer: the server sends RTVI `server-message`s
   `{"type": "warmup", "state": "warming", "pending": [...]}` as each one finishes and
   then `{"type": "warmup", "state": "done", "ollama": bool, "chatterbox": bool,
   "errors": {name: message}}`. The user can talk meanwhile; the first turn then waits
-  for the model inside Ollama. Changing the model mid-call warms the new model the same
-  way (with only `ollama` in the messages).
+  for the model inside Ollama. Changing the model or the context size mid-call warms
+  the model the same way (with only `ollama` in the messages); a new size reloads it
+  then rather than on the next turn.
 - **Metrics:** enable Pipecat metrics. An observer logs one line per turn
   (`Turn timing (session N): turn=… transcript=… turn_end=… first_text=… first_audio=…
   llm_end=… ttfb_stt=… ttfb_llm=… ttfb_tts=… interrupted=yes|no`): seconds after the
@@ -104,6 +126,8 @@ transport.input()
   (the headline number) and the LLM finished, plus Pipecat's time to first byte of each
   service for that turn. For a model that reasons before answering, `first_text` is the
   real wait; its LLM time to first byte only counts until the first (reasoning) chunk.
+  The LLM service also logs each reply's prompt and reply tokens, the context size,
+  and how long Ollama spent loading the model (which shows any reload).
   A turn's line is written when its reply has played, or when the user talks over it.
 - **Errors:** error frames that reach the pipeline worker become RTVI server messages
   `{"type": "error", "service": "llm" | "tts" | "storage" | "other", "message": ...}`
@@ -125,13 +149,13 @@ transport.input()
 
 ### Settings and mid-call changes
 
-Each session stores its own model, voice, system prompt and whether actions are voiced
-as sounds (below). The UI can change them at any time:
+Each session stores its own model, context size, voice, system prompt and whether
+actions are voiced as sounds (below). The UI can change them at any time:
 
 - Between calls, the new values apply to the next call.
-- During a call, the server pushes Pipecat update-settings frames (LLM model and system
-  instruction, TTS voice) into the running pipeline. These take effect from the next
-  turn. (The system prompt is the LLM service's `system_instruction` setting, not a
+- During a call, the server pushes Pipecat update-settings frames (LLM model, system
+  instruction and context size, TTS voice) into the running pipeline. These take
+  effect from the next turn. (The system prompt is the LLM service's `system_instruction` setting, not a
   message in the context: Pipecat deprecates system messages in `LLMContext`.)
   Voicing actions as sounds switches from the next sentence.
 
@@ -141,7 +165,8 @@ to voicedm.
 
 A new session copies the settings of a session named in the request (the page sends the
 one it shows), else of the most recently used session, including the Ollama server its
-model is on. The very first session gets `VOICEDM_DEFAULT_MODEL` (on the first server
+model is on and its context size. The very first session gets a context size of 4096
+and `VOICEDM_DEFAULT_MODEL` (on the first server
 that lists it) or else the first model of the first server that answers,
 `VOICEDM_DEFAULT_VOICE` or else the first listed voice, and a built-in default system
 prompt. An empty system prompt is a valid value: no system message.
@@ -165,9 +190,8 @@ startup.
 - A call's LLM requests, its warm-up and the summarising for memory all go to the
   session's server. Picking a model on another server mid-call moves the call there
   from the next turn: an `OllamaServerFrame` queued ahead of the model change points
-  the LLM service's OpenAI client (Pipecat's `_client`, built once at start) at the new
-  `base_url`, which the client allows changing in place. Being a frame, it is applied
-  in order with the turns, between two requests, like the model change itself.
+  the LLM service at the new server. Being a frame, it is applied in order with the
+  turns, between two requests, like the model change itself.
 - Messages name the server ("the language model server (Ollama) at
   gpu.example.lan:11434") only when several are configured, so a single-server setup
   reads as before.
@@ -211,7 +235,8 @@ sessions (
   system_prompt TEXT NOT NULL,
   summary       TEXT NOT NULL DEFAULT '',
   summary_upto  INTEGER,         -- last message id folded into the summary
-  expressions   INTEGER NOT NULL DEFAULT 0  -- voice actions such as *laughs* as sounds
+  expressions   INTEGER NOT NULL DEFAULT 0, -- voice actions such as *laughs* as sounds
+  context_size  INTEGER NOT NULL DEFAULT 4096 -- tokens Ollama loads the model with
 )
 
 messages (
@@ -282,10 +307,40 @@ prompt, so the prompt layout is designed to keep that start stable:
   user message). It changes only when a fold happens.
 - **Recent messages** are the session's messages after `summary_upto`; Pipecat appends
   each turn to them, so every turn only processes the new tokens.
-- **Budget:** `VOICEDM_MEMORY_BUDGET` characters of recent message text (default
-  6000, roughly 1500 tokens at about four characters per token; the system prompt and
-  summary come on top). Characters are cheap to count and close enough for a
-  threshold; real token counts depend on the model.
+- **Budget:** characters of recent message text, worked out from the session's context
+  size `W` (tokens), so that the prompt stays inside the window: Ollama drops the
+  start of a prompt that does not fit, without saying so.
+  - A quarter of the window is kept for the reply (and a model's reasoning); the other
+    three quarters are for the prompt, at a conservative 3 characters per token
+    (English averages about 4; names, numbers and other languages take fewer).
+  - The system instruction (system prompt plus summary) comes off that, and each
+    message counts 15 more characters (about 5 tokens of chat template around it):
+    `budget = 3 × (W − W/4) − len(system instruction) − 15`, and the recent messages
+    fold when `Σ (len(message) + 15) > budget`.
+  - A system instruction so long that less than a quarter of the prompt's share would
+    be left still leaves that quarter (folding on every turn would not make it fit).
+  - `W` is what the model really got: the size asked for, or less if Ollama loaded
+    the model with less (see Warm-up).
+
+  | Context size | Prompt share (characters) | Budget with an empty instruction |
+  |---|---|---|
+  | 4k (4096) | 9216 | 9201 |
+  | 8k (8192) | 18432 | 18417 |
+  | 16k (16384) | 36864 | 36849 |
+  | 32k (32768) | 73728 | 73713 |
+  | 64k (65536) | 147456 | 147441 |
+  | 128k (131072) | 294912 | 294897 |
+
+  With the default system prompt (213 characters) 4k gives 8988. The budget is worked
+  out again for each fold, so a context size or system prompt changed mid-call (the
+  LLM service reports that when the change reaches it) or a model that got less than
+  asked for is checked against at once; a session reopened with a smaller size than
+  its history needs is folded right after the call connects. Ollama's real prompt
+  token count of each reply is logged, with a warning when it went past the
+  prompt's three quarters of the window, which would mean the estimate is off for
+  that model or conversation. Measured on a small English chat model, recent text
+  came to about 4.3 characters per token including the template, so at 4k a prompt
+  just under the budget was about 2050 tokens.
 - **Folding:** when the recent messages exceed the budget, the older half is folded
   into the summary in one step: one separate, non-streamed `/api/chat` request (the
   `VOICEDM_SUMMARY_PROMPT` instructions, then the previous summary and the messages
@@ -298,10 +353,14 @@ prompt, so the prompt layout is designed to keep that start stable:
 - **Which half:** the cut closest to half of the recent text that makes the recent
   window start with a user message; only if there is none may it start with a reply.
   The newest message always stays.
-- **Model:** the call's current model summarises, on the call's current server, so
-  no second model has to be loaded. Its inline `<think>` blocks are dropped.
+- **Model:** the call's current model summarises, on the call's current server and
+  with its context size, so no second model has to be loaded and the loaded one is not
+  reloaded. Its thinking comes apart from the summary on the native API; inline
+  `<think>` blocks are dropped too.
 - **When:** a fold is checked after each reply has ended and been saved (between
-  turns), and right after a call connects (a session whose stored tail is over budget
+  turns), when a changed context size or system prompt reaches the LLM service, when
+  the model turns out to have less context than asked for, and right after a call
+  connects (a session whose stored tail is over budget
   starts with the full tail and is folded in the background). The user never waits on
   it: a turn that starts while the summary is being written uses the old context. The
   switch is made by the LLM service itself, between two requests (a frame queued into
@@ -322,7 +381,7 @@ prompt, so the prompt layout is designed to keep that start stable:
 `GET /api/sessions/{id}` returns `summary` and `summary_upto`; the page shows the
 summary as a collapsed "Earlier conversation summary" block above the history.
 
-The budget and the summary prompt are config values, so they can be tuned per model.
+The summary prompt is a config value; the budget follows each session's context size.
 
 ## HTTP API
 
@@ -334,7 +393,7 @@ The budget and the summary prompt are config values, so they can be tuned per mo
 | `GET` | `/api/sessions` | List sessions |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), voice, system prompt or `expressions` |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, voice, system prompt or `expressions` |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -350,8 +409,9 @@ first. Sessions carry `in_call` while a call runs on them, and `/api/health` rep
 `call` (`{"session_id": ...}` or null). `/api/health` also has `upstreams.ollama`,
 true while at least one Ollama server answers, and `ollama_servers` with each server's
 answer by name (the page warns about the one its session uses). `PATCH` validates its
-fields (422 for unknown fields, nulls, an empty model or voice, an `ollama_server` that
-is not configured, and a model or voice that the server or Chatterbox does not list; a
+fields (422 for unknown fields, nulls, an empty model or voice, a `context_size` that
+is not one of 4096, 8192, 16384, 32768, 65536 and 131072, an `ollama_server` that is
+not configured, and a model or voice that the server or Chatterbox does not list; a
 model sent without a server is looked for on all of them, and one sent alone moves the
 current model to that server; a service that cannot be asked right now does not block
 the change); a PATCH to the session in a call also queues update-settings frames into
@@ -445,14 +505,14 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_DEFAULT_VOICE` | first listed voice | Voice for new sessions |
 | `VOICEDM_STUN_URL` | unset | Optional STUN server |
 | `VOICEDM_TTS_TIMEOUT` | `120` | Seconds; allows for a TTS cold start |
-| `VOICEDM_MEMORY_BUDGET` | `6000` | Characters of recent messages before the older half is folded into the summary |
 | `VOICEDM_SUMMARY_PROMPT` | built in | Instructions for writing the summary |
 | `VOICEDM_SUMMARY_TIMEOUT` | `300` | Seconds for one summarisation request |
 | `VOICEDM_SESSION_MAX_AGE_DAYS` | `14` | Sessions not used for this many days are deleted; `0` keeps them all |
 | `VOICEDM_LOG_LEVEL` | `INFO` | Log level; `DEBUG` adds Pipecat's per-frame detail, including conversation text |
 
-The memory settings have no dedicated NixOS module options; set them through the
-module's `environment` option.
+The summary settings have no dedicated NixOS module options; set them through the
+module's `environment` option. The context size is a setting of each session, not of
+the server.
 
 ## Repository layout
 
@@ -468,6 +528,7 @@ src/voicedm/
   config.py
   app.py                   FastAPI routes, static files
   bot.py                   Pipecat pipeline per call
+  ollama_llm.py            the call's LLM service on Ollama's native streaming chat
   tts_chatterbox.py
   expressions.py           actions such as *laughs* to Chatterbox sound tags
   storage.py               SQLite access and migrations
@@ -501,7 +562,7 @@ docs/
   - `whisperModelPath`: a local CTranslate2 Whisper model directory used instead of
     `whisperModel`, with `HF_HUB_OFFLINE=1`, for hosts without Hugging Face access
     (and the VM test). `VOICEDM_WHISPER_MODEL` takes a model name or such a directory.
-  - `environment` for extra variables (the memory settings, default model and voice,
+  - `environment` for extra variables (the summary settings, default model and voice,
     TTS timeout, log level)
   - systemd service with `DynamicUser`, `StateDirectory=voicedm` (database plus the
     Whisper model under `models/`), `CacheDirectory=voicedm` for any other library
@@ -520,11 +581,16 @@ docs/
 - **VM test** (`checks.<system>.vm-test`, `nix/vm-test.nix`): a server with the
   module, its firewall on and `openFirewall`, fake Ollama and Chatterbox
   (`nix/upstream_stub.py`; two Ollama servers with a model each, which refuse any
-  other model, and a third configured one that is down), and a pinned `faster-whisper-tiny.en` model (about 75 MB,
+  other model and any chat or warm-up request without a context size, the second of
+  which loads its model with at most 8192 tokens, and a third configured one that is
+  down), and a pinned `faster-whisper-tiny.en` model (about 75 MB,
   fetched as fixed-output derivations); a client machine checks `/api/health`, the
   model and voice lists, creating and reading a session, moving it to the second
-  server's model, the page, and makes one WebRTC call with `scripts/call_client.py` (a question synthesised with espeak-ng),
-  which must be transcribed, answered (by the second server) and stored. Other checks:
+  server's model with a 16k context size (and a refused size), the page, and makes one
+  WebRTC call with `scripts/call_client.py` (a question synthesised with espeak-ng),
+  which must be transcribed, answered (by the second server, streamed from its native
+  chat API) and stored; every request to that server must carry `num_ctx=16384`, and
+  the server must log that the model got only 8192. Other checks:
   the package, `pytest` and `ruff` from the locked environment, and
   `module-ollama-url`, which evaluates a configuration that sets the old `ollamaUrl`.
 - **Wiring:** the NixOS configuration that hosts the app adds this flake as an input,
@@ -545,8 +611,8 @@ service to a faster host; only the URLs change.
    fully generated, and talking over the bot stops it.
 3. **Sessions and settings.** SQLite storage, sessions API, model/voice/system-prompt
    controls, live transcript and history in the UI, mid-call setting changes.
-4. **Memory.** Summary folding with the cache-friendly prompt layout, configurable
-   budget.
+4. **Memory.** Summary folding with the cache-friendly prompt layout, a budget that
+   follows the session's context size.
 5. **Hardening.** Error states in the UI (Ollama or TTS down, cold start), the
    one-call-at-a-time limit, per-turn latency logging, reconnect after a dropped call.
 6. **Nix.** Package, NixOS module, a NixOS VM test that starts the service and checks

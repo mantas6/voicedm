@@ -2,9 +2,10 @@
 mid-call settings changes and summary folding.
 
 The pipeline is the real one minus the transport and speech-to-text: the real context
-aggregators with the bot's turn recorder, an Ollama LLM service whose completion is
-scripted, and the Chatterbox TTS service against a fake server. User turns are driven
-with the VAD and transcription frames the transport and STT would produce.
+aggregators with the bot's turn recorder, the Ollama LLM service against a fake Ollama
+whose streamed replies are scripted, and the Chatterbox TTS service against a fake
+server. User turns are driven with the VAD and transcription frames the transport and
+STT would produce.
 """
 
 import asyncio
@@ -15,7 +16,6 @@ import wave
 import httpx
 import pytest
 from pipecat.frames.frames import (
-    LLMTextFrame,
     OutputAudioRawFrame,
     StartFrame,
     TranscriptionFrame,
@@ -29,7 +29,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.services.ollama.llm import OLLamaLLMService
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
 from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
@@ -40,8 +39,13 @@ from voicedm.bot import ErrorReporter, TurnRecorder, TurnTimingObserver, setting
 from voicedm.memory import SUMMARY_HEADER, CallMemory, MemoryLLMService, build_context
 from voicedm.storage import Storage
 from voicedm.tts_chatterbox import ChatterboxTTSService
+from voicedm.upstream import Upstreams
 
 TIMEOUT = 5.0
+SERVERS = {
+    "ollama.test": "http://ollama.test",
+    "cpu.example.lan:11434": "http://cpu.example.lan:11434",
+}
 SENTENCE_SECONDS = 0.4  # audio the fake TTS server returns per sentence
 
 
@@ -52,33 +56,78 @@ async def eventually(check) -> None:
             await asyncio.sleep(0.01)
 
 
-class ScriptedLLM(MemoryLLMService):
-    """The call's LLM service, answering from a script instead of the network.
+def ndjson(**piece) -> bytes:
+    return json.dumps(piece).encode() + b"\n"
 
-    Each reply is a list of text chunks; an ``asyncio.Event`` in it holds the reply
-    there until set (or until an interruption cancels it). Records the model, system
-    instruction and messages of every request.
-    """
 
-    def __init__(self, replies: list[list], **kwargs) -> None:
-        super().__init__(base_url="http://ollama.test/v1", **kwargs)
-        self.replies = list(replies)
-        self.requests: list[dict] = []
+class Reply(httpx.AsyncByteStream):
+    """One streamed ``/api/chat`` answer: text chunks; ``("think", text)`` for
+    reasoning; an ``asyncio.Event`` holds the answer there until set; an exception
+    is reported by Ollama in the middle of the answer. Notes whether the client
+    closed it before the end."""
 
-    async def _process_context(self, context: LLMContext) -> None:
-        self.requests.append(
-            {
-                "base_url": str(self._client.base_url),
-                "model": self.settings.model,
-                "system": self.settings.system_instruction,
-                "messages": [dict(m) for m in context.get_messages()],
-            }
-        )
-        for chunk in self.replies.pop(0):
+    def __init__(self, chunks: list) -> None:
+        self.chunks = chunks
+        self.finished = False
+        self.closed_early = False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
             if isinstance(chunk, asyncio.Event):
                 await chunk.wait()
+            elif isinstance(chunk, Exception):
+                yield ndjson(error=str(chunk))
+                return
+            elif isinstance(chunk, tuple):
+                yield ndjson(message={"role": "assistant", "content": "", "thinking": chunk[1]})
             else:
-                await self.push_frame(LLMTextFrame(chunk))
+                yield ndjson(message={"role": "assistant", "content": chunk}, done=False)
+        yield ndjson(
+            message={"role": "assistant", "content": ""},
+            done=True,
+            prompt_eval_count=PROMPT_TOKENS,
+            eval_count=7,
+            load_duration=1000,
+        )
+        self.finished = True
+
+    async def aclose(self) -> None:
+        self.closed_early = not self.finished
+
+
+PROMPT_TOKENS = 120  # what the fake Ollama reports for each prompt
+
+
+class FakeOllama:
+    """Ollama's native chat API, answering each request with the next scripted reply
+    (a list for ``Reply``, or a whole ``httpx.Response`` such as an error). Records
+    the server, model, options, system instruction and messages of every request."""
+
+    def __init__(self, replies: list) -> None:
+        self.replies = list(replies)
+        self.requests: list[dict] = []
+        self.streams: list[Reply] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        messages = body["messages"]
+        system = messages[0]["content"] if messages and messages[0]["role"] == "system" else None
+        self.requests.append(
+            {
+                "server": request.url.netloc.decode(),
+                "model": body["model"],
+                "stream": body["stream"],
+                "options": body["options"],
+                "system": system,
+                "messages": messages[1:] if system is not None else messages,
+            }
+        )
+        reply = self.replies.pop(0)
+        if isinstance(reply, httpx.Response):
+            return reply
+        stream = Reply(reply)
+        self.streams.append(stream)
+        return httpx.Response(200, stream=stream)
 
 
 class PlaybackOutput(BaseOutputTransport):
@@ -122,19 +171,24 @@ class Call:
         replies,
         *,
         summarise=None,
-        budget: int = 6000,
+        budget: int | None = None,
         tts_status: int = 200,
     ) -> None:
         self.tts_status = tts_status
         self.store = store
         self.session_id = session["id"]
         self.tts_requests: list[dict] = []
-        self.http = httpx.AsyncClient(transport=httpx.MockTransport(self._tts))
-        self.llm = ScriptedLLM(
-            replies,
+        self.ollama = FakeOllama(replies)
+        self.http = httpx.AsyncClient(transport=httpx.MockTransport(self._route))
+        upstreams = Upstreams(SERVERS, "http://tts.test", self.http)
+        self.llm = MemoryLLMService(
             summary=session["summary"],
-            settings=OLLamaLLMService.Settings(
-                model=session["model"], system_instruction=session["system_prompt"]
+            upstreams=upstreams,
+            server="ollama.test",
+            settings=MemoryLLMService.Settings(
+                model=session["model"],
+                system_instruction=session["system_prompt"],
+                context_size=session["context_size"],
             ),
         )
         self.tts = ChatterboxTTSService(
@@ -146,9 +200,20 @@ class Call:
         )
         self.context = LLMContext(messages=build_context(session, history))
         self.saved = 0
+        # Without a fixed budget, the one derived from the context size.
         self.memory = CallMemory(
-            store, session, self.context, self.llm, summarise or self._no_summary, budget
+            store,
+            session,
+            self.context,
+            self.llm,
+            summarise or self._no_summary,
+            None if budget is None else lambda: budget,
         )
+
+        @self.llm.event_handler("on_context_changed")
+        async def on_context_changed(llm) -> None:
+            self.memory.request_fold()  # as the bot does
+
         aggregators = LLMContextAggregatorPair(
             self.context,
             user_params=LLMUserAggregatorParams(
@@ -195,6 +260,11 @@ class Call:
     @staticmethod
     async def _no_summary(previous: str, messages: list[dict]) -> str:
         raise AssertionError("no fold expected")
+
+    def _route(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/chat":
+            return self.ollama(request)
+        return self._tts(request)
 
     def _tts(self, request: httpx.Request) -> httpx.Response:
         self.tts_requests.append(json.loads(request.content))
@@ -262,7 +332,7 @@ async def test_turns_are_saved_with_role_and_model(store):
         ("user", "Hi bot", None, False),
         ("assistant", "Hello there. How can I help?", "model-a", False),
     ]
-    assert call.llm.requests[0]["system"] == "Be brief."
+    assert call.ollama.requests[0]["system"] == "Be brief."
     assert {r["voice"] for r in call.tts_requests} == {"Alpha.wav"}
     stored = await store.get_session(session["id"])
     assert stored["title"] == "Hello there. How can I help?"
@@ -280,7 +350,7 @@ async def test_history_continues_across_calls(store):
     async with Call(store, session, history, [["You asked about France."]]) as call:
         await call.say("What did I just ask?")
         messages = await call.wait_for_messages(4)
-    assert call.llm.requests[0]["messages"] == [
+    assert call.ollama.requests[0]["messages"] == [
         {"role": "user", "content": "Capital of France?"},
         {"role": "assistant", "content": "Paris."},
         {"role": "user", "content": "What did I just ask?"},
@@ -326,10 +396,13 @@ async def test_interrupted_reply_keeps_only_what_was_spoken(store):
         ("assistant", "Sure.", "model-a", False),
     ]
     # The next request sees the interrupted reply as far as it was spoken.
-    assert call.llm.requests[1]["messages"][1] == {
+    assert call.ollama.requests[1]["messages"][1] == {
         "role": "assistant",
         "content": "The first sentence.",
     }
+    # The interrupted request was stopped: its connection closed before the end.
+    first, second = call.ollama.streams
+    assert (first.closed_early, second.closed_early) == (True, False)
 
 
 async def test_hang_up_mid_reply_saves_the_spoken_part(store):
@@ -357,7 +430,7 @@ async def test_settings_changes_apply_from_the_next_turn(store):
         await call.say("Second")
         messages = await call.wait_for_messages(4)
     # Pipecat keeps an empty system instruction as None: no system message either way.
-    assert [(r["model"], r["system"] or "") for r in call.llm.requests] == [
+    assert [(r["model"], r["system"] or "") for r in call.ollama.requests] == [
         ("model-a", "Old prompt."),
         ("model-b", ""),
     ]
@@ -375,27 +448,95 @@ async def test_a_model_on_another_server_takes_the_call_there_from_the_next_turn
         await call.say("Second")
 
         async def answering() -> bool:
-            return len(call.llm.requests) == 2
+            return len(call.ollama.requests) == 2
 
         await eventually(answering)
         # Picked while a reply is being written: that reply stays on the old server.
-        changes = {"model": "model-b", "ollama_url": "http://cpu.example.lan:11434"}
+        changes = {"model": "model-b", "ollama_server": "cpu.example.lan:11434"}
         await call.worker.queue_frames(settings_frames(changes))
         await asyncio.sleep(0.1)
         hold.set()
         await call.wait_for_messages(4)
         await call.say("Third")
         messages = await call.wait_for_messages(6)
-    assert [(r["base_url"], r["model"]) for r in call.llm.requests] == [
-        ("http://ollama.test/v1/", "model-a"),
-        ("http://ollama.test/v1/", "model-a"),
-        ("http://cpu.example.lan:11434/v1/", "model-b"),
+    assert [(r["server"], r["model"]) for r in call.ollama.requests] == [
+        ("ollama.test", "model-a"),
+        ("ollama.test", "model-a"),
+        ("cpu.example.lan:11434", "model-b"),
     ]
     assert [m["model"] for m in messages if m["role"] == "assistant"] == [
         "model-a",
         "model-a",
         "model-b",
     ]
+
+
+async def test_requests_carry_the_context_size_and_a_new_one_applies_next_turn(store):
+    session = await store.create_session("model-a", "Alpha.wav", "Be brief.")
+    assert session["context_size"] == 4096
+    async with Call(store, session, [], [["One."], ["Two."]]) as call:
+        await call.say("First")
+        await call.wait_for_messages(2)
+        await call.worker.queue_frames(settings_frames({"context_size": 8192}))
+        await call.say("Second")
+        await call.wait_for_messages(4)
+    assert [(r["stream"], r["options"]) for r in call.ollama.requests] == [
+        (True, {"num_ctx": 4096}),
+        (True, {"num_ctx": 8192}),
+    ]
+    first = call.ollama.requests[0]
+    assert (first["system"], first["messages"]) == (
+        "Be brief.",
+        [{"role": "user", "content": "First"}],
+    )
+
+
+async def test_thinking_is_neither_spoken_nor_stored(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    reply = [("think", "The user greets me."), ("think", " Answer kindly."), "Hello", " there."]
+    async with Call(store, session, [], [reply]) as call:
+        await call.say("Hi")
+        messages = await call.wait_for_messages(2)
+
+        async def logged() -> bool:
+            return len(call.timing.turns) == 1
+
+        await eventually(logged)
+    assert messages[1]["content"] == "Hello there."
+    assert " ".join(r["input"].strip() for r in call.tts_requests) == "Hello there."
+    turn = call.timing.turns[0]
+    # The reasoning ends the LLM's time to first byte; the first text comes after it.
+    assert turn["ttfb_llm"] is not None and turn["first_text"] is not None
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (
+            httpx.Response(404, json={"error": "model 'model-a' not found"}),
+            "The model “model-a” is not available on the language model server (Ollama). "
+            "Pick another in Settings.",
+        ),
+        (
+            ["Half a", RuntimeError("out of memory")],
+            "The language model server (Ollama) reported an error: out of memory",
+        ),
+    ],
+)
+async def test_ollama_failures_are_reported_and_the_call_goes_on(store, reply, expected):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    async with Call(store, session, [], [reply, ["Better now."]]) as call:
+        await call.say("Hello?")
+
+        async def reported() -> bool:
+            return bool(call.reports)
+
+        await eventually(reported)
+        await call.llm.set_usable(True)  # as a model change does after a missing model
+        await call.say("Hello again?")
+        messages = await call.wait_for_messages(3)
+    assert call.reports == [("llm", expected)]
+    assert messages[-1]["content"] == "Better now."
 
 
 ACTED = ["*laughs*", " I can't", " believe it.", " *smiles*", " Well done.", " *sighs*"]
@@ -439,9 +580,12 @@ def test_settings_frames_only_for_changed_services():
     assert len(settings_frames({"model": "m", "system_prompt": "p"})) == 1
     assert len(settings_frames({"model": "m", "voice": "v"})) == 2
     # A new server goes ahead of the model, so no request pairs one with the other's.
-    frames = settings_frames({"model": "m", "ollama_url": "http://cpu.example.lan:11434"})
+    frames = settings_frames({"model": "m", "ollama_server": "cpu.example.lan:11434"})
     assert [type(f).__name__ for f in frames] == ["OllamaServerFrame", "LLMUpdateSettingsFrame"]
-    assert frames[0].base_url == "http://cpu.example.lan:11434/v1"
+    assert frames[0].server == "cpu.example.lan:11434"
+    # The context size goes to the LLM service with its other settings.
+    (frame,) = settings_frames({"context_size": 8192, "system_prompt": "p"})
+    assert (frame.delta.context_size, frame.delta.system_instruction) == (8192, "p")
 
 
 # -- summary memory --
@@ -477,16 +621,21 @@ async def stored_summary(store: Storage, session_id: int) -> str:
     return (await store.get_session(session_id))["summary"]
 
 
+FIRST = ("First question here, with some more words", "Answer one, with some more words.")
+SECOND = ("Second question, also with more words.", "Answer two, with some more words.")
+
+
 async def test_fold_mid_call_between_turns_keeps_the_prefix_stable(store):
     session = await store.create_session("model-a", "Alpha.wav", "Be brief.")
     sid = session["id"]
     summarise = Summariser()
-    replies = [["Answer one."], ["Answer two."], ["Three."], ["Four."]]
-    # 19 + 11 characters fit in the budget; the second exchange takes it to 61.
-    async with Call(store, session, [], replies, summarise=summarise, budget=60) as call:
-        await call.say("First question here")
+    replies = [[FIRST[1]], [SECOND[1]], ["Three."], ["Four."]]
+    # An exchange is 74 characters, 104 with 15 for each message: one fits in the
+    # budget, two do not. After the fold, the next two short ones still fit.
+    async with Call(store, session, [], replies, summarise=summarise, budget=200) as call:
+        await call.say(FIRST[0])
         await call.wait_for_messages(2)
-        await call.say("Second question here")
+        await call.say(SECOND[0])
         await call.wait_for_messages(4)
 
         async def folded() -> bool:
@@ -499,18 +648,14 @@ async def test_fold_mid_call_between_turns_keeps_the_prefix_stable(store):
         await call.say("Fourth?")
         messages = await call.wait_for_messages(8)
 
-    first, second, third, fourth = call.llm.requests
+    first, second, third, fourth = call.ollama.requests
     # No fold between the first two turns: the second request extends the first.
     assert first["system"] == "Be brief."
     assert is_extension(second, first)
     # The older half (the first exchange) was folded into one summarisation request.
-    assert summarise.calls == [("", ["First question here", "Answer one."])]
+    assert summarise.calls == [("", list(FIRST))]
     assert third["system"] == f"Be brief.\n\n{SUMMARY_HEADER}\nS1"
-    assert [m["content"] for m in third["messages"]] == [
-        "Second question here",
-        "Answer two.",
-        "Third?",
-    ]
+    assert [m["content"] for m in third["messages"]] == [*SECOND, "Third?"]
     # And from there on, turns extend the prompt again.
     assert is_extension(fourth, third)
     # Nothing is deleted; the summary covers up to the first reply.
@@ -528,8 +673,9 @@ async def test_fold_finishing_during_a_turn_switches_after_it(store):
     release, hold = asyncio.Event(), asyncio.Event()
     summarise = Summariser(release)
     replies = [["Cats purr."], ["Dogs", hold, " bark."], ["Birds sing."]]
-    # 31 characters at the start fit; the first exchange takes it over 50.
-    async with Call(store, session, history, replies, summarise=summarise, budget=50) as call:
+    # 31 characters (61 with 15 for each message) at the start fit; the first exchange
+    # takes it over 110.
+    async with Call(store, session, history, replies, summarise=summarise, budget=110) as call:
         await call.say("Tell me about cats")
         await call.wait_for_messages(4)
 
@@ -541,7 +687,7 @@ async def test_fold_finishing_during_a_turn_switches_after_it(store):
         await call.say("And dogs?")
 
         async def answering() -> bool:
-            return len(call.llm.requests) == 2
+            return len(call.ollama.requests) == 2
 
         await eventually(answering)
         # ...and the summary is stored while that turn is being answered.
@@ -564,7 +710,7 @@ async def test_fold_finishing_during_a_turn_switches_after_it(store):
     # (The last exchange takes the context over budget again, so a second fold may
     # start as the call ends.)
     assert summarise.calls[0] == ("", ["Earlier question", "Earlier answer."])
-    second, third = call.llm.requests[1:]
+    second, third = call.ollama.requests[1:]
     assert second["system"] is None
     assert [m["content"] for m in second["messages"]] == [
         "Earlier question",
@@ -601,7 +747,7 @@ async def test_call_starts_from_the_summary_and_the_messages_after_it(store):
     async with Call(store, session, history, [["Hello."]]) as call:
         await call.say("What is my cat called?")
         await call.wait_for_messages(5)
-    request = call.llm.requests[0]
+    request = call.ollama.requests[0]
     assert request["system"] == f"Be brief.\n\n{SUMMARY_HEADER}\nThe user's cat is called Tom."
     # Two user messages in a row (a reply that was never spoken) are replayed as they are.
     assert request["messages"] == [
@@ -618,14 +764,14 @@ async def test_over_budget_session_is_folded_after_connect(store):
         await store.add_message(sid, "assistant", f"Answer number {i}.", model="model-a")
     history = await store.messages(sid)
     summarise = Summariser()
-    async with Call(store, session, history, [["Yes."]], summarise=summarise, budget=80) as call:
+    async with Call(store, session, history, [["Yes."]], summarise=summarise, budget=110) as call:
         await call.memory.wait()
         await call.say("Still there?")
         await call.wait_for_messages(8)
     assert summarise.calls == [
         ("", ["Question number 0", "Answer number 0.", "Question number 1", "Answer number 1."])
     ]
-    assert [m["content"] for m in call.llm.requests[0]["messages"]] == [
+    assert [m["content"] for m in call.ollama.requests[0]["messages"]] == [
         "Question number 2",
         "Answer number 2.",
         "Still there?",
@@ -642,10 +788,91 @@ async def test_settings_change_keeps_the_summary(store):
         await call.worker.queue_frames(settings_frames({"system_prompt": "New prompt."}))
         await call.say("Second")
         await call.wait_for_messages(4)
-    assert [r["system"] for r in call.llm.requests] == [
+    assert [r["system"] for r in call.ollama.requests] == [
         f"Old prompt.\n\n{SUMMARY_HEADER}\nEarlier things.",
         f"New prompt.\n\n{SUMMARY_HEADER}\nEarlier things.",
     ]
+
+
+# -- the memory budget follows the context size --
+
+LONG = " ".join(["word"] * 300)  # about 1500 characters
+
+
+async def long_history(store: Storage, sid: int, exchanges: int) -> list[dict]:
+    for i in range(exchanges):
+        await store.add_message(sid, "user", f"Question {i}: {LONG}")
+        await store.add_message(sid, "assistant", f"Answer {i}: {LONG}", model="model-a")
+    return await store.messages(sid)
+
+
+async def test_a_session_reopened_with_a_smaller_context_folds_after_connect(store):
+    # Four exchanges are about 12000 characters: within 8192 tokens, not 4096.
+    session = await store.create_session("model-a", "Alpha.wav", "", context_size=8192)
+    history = await long_history(store, session["id"], 4)
+    summarise = Summariser()
+    async with Call(store, session, history, [], summarise=summarise):
+        await asyncio.sleep(0.2)
+    assert summarise.calls == []
+
+    session = await store.update_session(session["id"], context_size=4096)
+    async with Call(store, session, history, [], summarise=summarise) as call:
+        await call.memory.wait()
+    assert len(summarise.calls) == 1
+    assert len(summarise.calls[0][1]) == 4  # the older half
+
+
+async def test_a_smaller_context_mid_call_folds_before_the_next_turn(store):
+    session = await store.create_session("model-a", "Alpha.wav", "", context_size=8192)
+    history = await long_history(store, session["id"], 4)
+    summarise = Summariser()
+    async with Call(store, session, history, [["Yes."]], summarise=summarise) as call:
+        await call.memory.wait()
+        assert summarise.calls == []
+        await call.worker.queue_frames(settings_frames({"context_size": 4096}))
+
+        async def folded() -> bool:
+            return await stored_summary(store, session["id"]) == "S1"
+
+        await eventually(folded)
+        await call.memory.wait()
+        await call.say("Still there?")
+        await call.wait_for_messages(10)
+    request = call.ollama.requests[0]
+    assert request["options"] == {"num_ctx": 4096}
+    assert request["system"] == f"{SUMMARY_HEADER}\nS1"
+    assert len(request["messages"]) == 5
+
+
+async def test_a_longer_system_prompt_mid_call_folds(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    history = await long_history(store, session["id"], 2)  # about 6000 characters
+    summarise = Summariser()
+    async with Call(store, session, history, [], summarise=summarise) as call:
+        await call.memory.wait()
+        assert summarise.calls == []
+        prompt = "Be kind. " * 500  # 4500 characters leave too little for the history
+        await call.worker.queue_frames(settings_frames({"system_prompt": prompt}))
+
+        async def folded() -> bool:
+            return await stored_summary(store, session["id"]) == "S1"
+
+        await eventually(folded)
+
+
+async def test_a_model_loaded_with_less_context_than_asked_folds_to_fit(store):
+    session = await store.create_session("model-a", "Alpha.wav", "", context_size=8192)
+    history = await long_history(store, session["id"], 4)
+    summarise = Summariser()
+    async with Call(store, session, history, [], summarise=summarise) as call:
+        await call.memory.wait()
+        assert summarise.calls == []
+        # What the bot does when Ollama's list of loaded models says so.
+        call.llm.note_loaded_context("model-a", 8192, 4096)
+        assert call.llm.window == 4096
+        call.memory.request_fold()
+        await call.memory.wait()
+    assert len(summarise.calls) == 1
 
 
 # -- latency logging and errors in a running call --

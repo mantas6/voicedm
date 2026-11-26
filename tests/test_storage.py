@@ -22,7 +22,7 @@ def test_fresh_database_gets_the_schema(tmp_path):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
     assert columns == {
         "id", "created_at", "updated_at", "model", "ollama_server", "voice",
-        "system_prompt", "summary", "summary_upto", "expressions",
+        "system_prompt", "summary", "summary_upto", "expressions", "context_size",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     assert columns == {
@@ -372,6 +372,51 @@ async def test_version_7_database_gets_an_empty_prompt_library(tmp_path, monkeyp
     assert await s.list_prompts() == []
     assert (await s.create_prompt("Brief", "Be brief."))["id"] == 1
     s.close()
+
+
+async def test_version_8_database_gets_the_context_size_it_ran_with(tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:8])
+    assert migrate(conn) == 8
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
+        " system_prompt, summary, summary_upto, expressions)"
+        " VALUES ('c', 'u', 'm', 'gpu.example.lan:11434', 'v', 'Be brief.', 'S', 1, 1)"
+    )
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, created_at) VALUES (1, 'user', 'hi', 't')"
+    )
+    conn.execute(
+        "INSERT INTO prompts (name, text, created_at, updated_at) VALUES ('P', 'T', 'c', 'u')"
+    )
+    conn.close()
+    monkeypatch.undo()
+
+    s = Storage(path)
+    assert s.version == len(MIGRATIONS)
+    session = await s.get_session(1)
+    assert session["context_size"] == 4096
+    assert (session["model"], session["system_prompt"], session["summary"]) == (
+        "m",
+        "Be brief.",
+        "S",
+    )
+    assert session["updated_at"] == "u"  # not counted as a use
+    assert [m["content"] for m in await s.messages(1)] == ["hi"]
+    assert [p["name"] for p in await s.list_prompts()] == ["P"]
+    s.close()
+
+
+async def test_a_session_stores_its_context_size(store):
+    session = await store.create_session("m", "v", "p")
+    assert session["context_size"] == 4096
+    bigger = await store.create_session("m", "v", "p", context_size=16384)
+    assert bigger["context_size"] == 16384
+    changed = await store.update_session(session["id"], context_size=8192)
+    assert changed["context_size"] == 8192
+    assert (await store.get_session(session["id"]))["context_size"] == 8192
+    assert {s["context_size"] for s in await store.list_sessions()} == {8192, 16384}
 
 
 async def test_saved_prompts_are_listed_by_name(store):

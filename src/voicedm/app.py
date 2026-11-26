@@ -20,14 +20,22 @@ from pipecat.transports.smallwebrtc.request_handler import (
     SmallWebRTCRequest,
     SmallWebRTCRequestHandler,
 )
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+)
 from starlette.datastructures import Headers
 from starlette.responses import FileResponse, Response
 from starlette.staticfiles import NotModifiedResponse
 from starlette.types import Scope
 
 from voicedm import __version__
-from voicedm.config import DEFAULT_SYSTEM_PROMPT, Config
+from voicedm.config import CONTEXT_SIZES, DEFAULT_CONTEXT_SIZE, DEFAULT_SYSTEM_PROMPT, Config
 from voicedm.storage import NameTaken, Storage
 from voicedm.upstream import CHATTERBOX, UpstreamError, Upstreams, explain
 
@@ -202,6 +210,15 @@ PROMPT_LENGTH = 20000
 PromptName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 
 
+def offered_context_size(size: int) -> int:
+    if size not in CONTEXT_SIZES:
+        raise ValueError(f"the context size must be one of {', '.join(map(str, CONTEXT_SIZES))}")
+    return size
+
+
+ContextSize = Annotated[StrictInt, AfterValidator(offered_context_size)]
+
+
 class NewPrompt(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -239,6 +256,8 @@ class SessionPatch(BaseModel):
     system_prompt: str = Field(default=None, max_length=PROMPT_LENGTH)
     # Voice actions such as *laughs* as sounds instead of reading them out.
     expressions: StrictBool = Field(default=None)
+    # Tokens of context Ollama loads the model with; one of ``CONTEXT_SIZES``.
+    context_size: ContextSize = Field(default=None)
 
 
 def create_app(
@@ -373,10 +392,11 @@ def create_app(
             source = await existing_session(request, body.copy_from)
         else:
             source = await store.latest_session()
-        expressions = False
+        expressions, context_size = False, DEFAULT_CONTEXT_SIZE
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
             server, expressions = source["ollama_server"], source["expressions"]
+            context_size = source["context_size"]
         else:
             upstreams = upstreams_of(request)
             try:
@@ -389,7 +409,12 @@ def create_app(
                 raise HTTPException(status_code=503, detail=explain(e, CHATTERBOX)) from e
             prompt = DEFAULT_SYSTEM_PROMPT
         session = await store.create_session(
-            model, voice, prompt, expressions=expressions, ollama_server=server
+            model,
+            voice,
+            prompt,
+            expressions=expressions,
+            ollama_server=server,
+            context_size=context_size,
         )
         return {**with_call_state(session), "messages": []}
 

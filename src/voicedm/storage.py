@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
+from voicedm.config import DEFAULT_CONTEXT_SIZE
+
 T = TypeVar("T")
 
 DB_NAME = "voicedm.db"
@@ -101,9 +103,21 @@ MIGRATIONS: list[str] = [
       updated_at TEXT NOT NULL
     );
     """,
+    # The context size (tokens) Ollama loads the session's model with. Sessions from
+    # before ran with 4096, Ollama's default where they were used.
+    """
+    ALTER TABLE sessions ADD COLUMN context_size INTEGER NOT NULL DEFAULT 4096;
+    """,
 ]
 
-SESSION_FIELDS = ("model", "ollama_server", "voice", "system_prompt", "expressions")
+SESSION_FIELDS = (
+    "model",
+    "ollama_server",
+    "voice",
+    "system_prompt",
+    "expressions",
+    "context_size",
+)
 
 # A session's columns (``s``) with its last message, from which its title is made.
 # Worked out on each read rather than stored, so it never goes stale.
@@ -213,12 +227,22 @@ class Storage:
         system_prompt: str,
         expressions: bool,
         ollama_server: str | None,
+        context_size: int,
     ) -> dict:
         stamp = now()
         cursor = self._conn.execute(
             "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
-            " system_prompt, expressions) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (stamp, stamp, model, ollama_server, voice, system_prompt, int(expressions)),
+            " system_prompt, expressions, context_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                stamp,
+                stamp,
+                model,
+                ollama_server,
+                voice,
+                system_prompt,
+                int(expressions),
+                context_size,
+            ),
         )
         return self._get_session(cursor.lastrowid)
 
@@ -272,14 +296,21 @@ class Storage:
         *,
         expressions: bool = False,
         ollama_server: str | None = None,
+        context_size: int = DEFAULT_CONTEXT_SIZE,
     ) -> dict:
         return await self._run(
-            self._create_session, model, voice, system_prompt, expressions, ollama_server
+            self._create_session,
+            model,
+            voice,
+            system_prompt,
+            expressions,
+            ollama_server,
+            context_size,
         )
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
-        """Change some of model, Ollama server, voice, system prompt and expressions.
-        None if no such session."""
+        """Change some of model, Ollama server, voice, system prompt, expressions and
+        context size. None if no such session."""
         return await self._run(self._update_session, session_id, changes)
 
     async def delete_session(self, session_id: int) -> bool:

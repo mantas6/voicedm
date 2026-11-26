@@ -9,6 +9,7 @@ import pytest
 from pipecat.processors.aggregators.llm_context import LLMContext
 
 from voicedm.memory import (
+    MESSAGE_OVERHEAD,
     SUMMARY_HEADER,
     CallMemory,
     MemoryLLMService,
@@ -18,6 +19,7 @@ from voicedm.memory import (
     clean_summary,
     fold_count,
     live_prefix,
+    memory_budget,
     ollama_summariser,
     summary_instruction,
     summary_request,
@@ -61,6 +63,12 @@ def test_reply_may_start_the_window_when_nothing_else_fits():
     assert fold_count(msgs(("u", 10), ("a", 100)), 50) == 1
 
 
+def test_each_message_can_count_extra_characters():
+    history = msgs(("u", 10), ("a", 10), ("u", 10), ("a", 10))
+    assert fold_count(history, 100, overhead=15) == 0  # 40 + 4 * 15
+    assert fold_count(history, 99, overhead=15) == 2
+
+
 def test_newest_message_always_stays():
     assert fold_count(msgs(("u", 500)), 10) == 0
     assert fold_count(msgs(("u", 5), ("a", 5), ("u", 500)), 10) == 2
@@ -70,6 +78,51 @@ def test_adjacent_user_messages_can_be_split():
     # A reply that was never spoken leaves two user messages in a row.
     history = msgs(("u", 20), ("u", 20), ("a", 5), ("u", 10))
     assert fold_count(history, 50) == 1
+
+
+# -- the budget from the context size --
+
+
+@pytest.mark.parametrize(
+    ("window", "budget"),
+    [
+        (4096, 9216),
+        (8192, 18432),
+        (16384, 36864),
+        (32768, 73728),
+        (65536, 147456),
+        (131072, 294912),
+    ],
+)
+def test_budget_is_three_quarters_of_the_window_at_three_characters_a_token(window, budget):
+    assert memory_budget(window, "") == budget - MESSAGE_OVERHEAD
+
+
+def test_the_system_instruction_comes_off_the_budget():
+    assert memory_budget(4096, "x" * 1000) == 9216 - 1000 - MESSAGE_OVERHEAD
+    # An instruction that leaves less than a quarter of the prompt still gets that.
+    assert memory_budget(4096, "x" * 9000) == 9216 // 4
+
+
+def test_the_default_budget_follows_the_llm_service():
+    upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", None)
+    llm = MemoryLLMService(
+        summary="They like tea.",
+        upstreams=upstreams,
+        settings=MemoryLLMService.Settings(
+            model="m", system_instruction="Be brief.", context_size=8192
+        ),
+    )
+    memory = CallMemory(None, {"id": 1, "summary": "", "summary_upto": None}, None, llm, None)
+    instruction = f"Be brief.\n\n{SUMMARY_HEADER}\nThey like tea."
+    assert memory.budget() == memory_budget(8192, instruction)
+    # Ollama loaded the model with less than asked for: the budget follows that.
+    llm.note_loaded_context("m", 8192, 4096)
+    assert llm.window == 4096
+    assert memory.budget() == memory_budget(4096, instruction)
+    # Only for that model and size.
+    llm.note_loaded_context("other", 4096, 2048)
+    assert llm.window == 4096
 
 
 # -- the prompt layout --
@@ -90,7 +143,7 @@ def test_summary_goes_after_the_system_prompt():
     assert summary_instruction("  ") == ""
     llm = MemoryLLMService(
         summary="They like tea.",
-        base_url="http://ollama.test/v1",
+        upstreams=Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", None),
         settings=MemoryLLMService.Settings(model="m", system_instruction="Be brief."),
     )
     assert llm.settings.system_instruction == f"Be brief.\n\n{SUMMARY_HEADER}\nThey like tea."
@@ -201,19 +254,20 @@ async def setup_memory(store, summarise, budget, exchanges=2):
     session = await store.get_session(sid)
     context = LLMContext(messages=build_context(session, await store.messages(sid)))
     llm = FakeLLM()
-    return CallMemory(store, session, context, llm, summarise, budget), context, llm
+    return CallMemory(store, session, context, llm, summarise, lambda: budget), context, llm
 
 
 async def test_under_budget_does_not_summarise(store):
     summarise = Summariser()
-    memory, context, llm = await setup_memory(store, summarise, budget=38)  # 38 characters
+    # 38 characters and 15 for each message
+    memory, context, llm = await setup_memory(store, summarise, budget=98)
     assert not await memory.fold()
     assert summarise.calls == []
 
 
 async def test_fold_stores_summary_and_trims_the_context(store):
     summarise = Summariser("Asked two things.")
-    memory, context, llm = await setup_memory(store, summarise, budget=37)
+    memory, context, llm = await setup_memory(store, summarise, budget=97)
     assert await memory.fold()
     stored = await store.messages(memory.session_id)
     session = await store.get_session(memory.session_id)
@@ -230,12 +284,12 @@ async def test_fold_stores_summary_and_trims_the_context(store):
 
 async def test_repeated_folds_accumulate_into_one_summary(store):
     summarise = Summariser("S1", "S2")
-    memory, context, llm = await setup_memory(store, summarise, budget=37)
+    memory, context, llm = await setup_memory(store, summarise, budget=97)
     assert await memory.fold()
     sid = memory.session_id
     await add(store, sid, "user", "question 2")
     context.add_message({"role": "user", "content": "question 2"})
-    assert not await memory.fold()  # 29 characters: within budget
+    assert not await memory.fold()  # 29 characters, 74 with each message's: within budget
     await add(store, sid, "assistant", "answer 2.")
     context.add_message({"role": "assistant", "content": "answer 2."})
     assert await memory.fold()
@@ -252,7 +306,7 @@ async def test_repeated_folds_accumulate_into_one_summary(store):
 )
 async def test_summariser_failure_leaves_everything_as_it_was(store, failure):
     summarise = Summariser(failure, "Recovered.")
-    memory, context, llm = await setup_memory(store, summarise, budget=37)
+    memory, context, llm = await setup_memory(store, summarise, budget=97)
     before = list(context.messages)
     assert not await memory.fold()
     session = await store.get_session(memory.session_id)
@@ -275,7 +329,7 @@ async def test_interrupted_and_adjacent_messages_are_folded_as_stored(store):
     await add(store, sid, "assistant", "The end.")
     session = await store.get_session(sid)
     context = LLMContext(messages=build_context(session, await store.messages(sid)))
-    memory = CallMemory(store, session, context, FakeLLM(), summarise, budget=40)
+    memory = CallMemory(store, session, context, FakeLLM(), summarise, lambda: 40)
     assert await memory.fold()
     assert summarise.calls[0][1] == [
         ("user", "Tell me a long story", False),
@@ -293,7 +347,7 @@ async def test_only_one_fold_runs_at_a_time(store):
         return "S"
 
     calls: list[str] = []
-    memory, context, llm = await setup_memory(store, summarise, budget=37)
+    memory, context, llm = await setup_memory(store, summarise, budget=97)
     memory.request_fold()
     await asyncio.sleep(0.05)
     memory.request_fold()  # a turn ends while the first fold is still running
@@ -308,28 +362,37 @@ async def test_closing_cancels_a_running_fold(store):
     async def summarise(previous, messages):
         await asyncio.Event().wait()
 
-    memory, context, llm = await setup_memory(store, summarise, budget=37)
+    memory, context, llm = await setup_memory(store, summarise, budget=97)
     memory.request_fold()
     await asyncio.sleep(0.05)
     await memory.close()
     assert (await store.get_session(memory.session_id))["summary"] == ""
 
 
-async def test_summariser_asks_the_call_s_current_model_and_server():
+async def test_summariser_asks_the_call_s_current_model_server_and_context_size():
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen.append((request.url.host, json.loads(request.content)["model"]))
+        body = json.loads(request.content)
+        seen.append((request.url.host, body["model"], body["options"]))
         return httpx.Response(200, json={"message": {"role": "assistant", "content": "S"}})
 
     servers = {"gpu.test": "http://gpu.test", "cpu.test": "http://cpu.test"}
-    current = {"model": "big:70b", "server": "gpu.test"}
+    current = {"model": "big:70b", "server": "gpu.test", "size": 8192}
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         upstreams = Upstreams(servers, "http://tts.test", client)
         summarise = ollama_summariser(
-            upstreams, lambda: current["model"], "Summarise.", 5, lambda: current["server"]
+            upstreams,
+            lambda: current["model"],
+            "Summarise.",
+            5,
+            lambda: current["server"],
+            lambda: current["size"],
         )
         await summarise("", msgs(("u", 3)))
-        current.update(model="small:1b", server="cpu.test")  # picked mid-call
+        current.update(model="small:1b", server="cpu.test", size=4096)  # changed mid-call
         await summarise("S", msgs(("u", 3)))
-    assert seen == [("gpu.test", "big:70b"), ("cpu.test", "small:1b")]
+    assert seen == [
+        ("gpu.test", "big:70b", {"num_ctx": 8192}),
+        ("cpu.test", "small:1b", {"num_ctx": 4096}),
+    ]

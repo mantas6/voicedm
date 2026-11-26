@@ -1,6 +1,7 @@
 # NixOS VM test: the module on a server with its firewall on, fake Ollama and
-# Chatterbox next to it (two Ollama servers with a model each, and a third configured
-# one that is down), and a client machine that checks the API and makes one real
+# Chatterbox next to it (two Ollama servers with a model each, the second of which
+# gives its model at most 8192 tokens of context, and a third configured one that is
+# down), and a client machine that checks the API and makes one real
 # WebRTC call (Silero VAD and Whisper run on the server, so the hardened unit is
 # shown to run inference, not just to start).
 {
@@ -57,7 +58,7 @@ pkgs.testers.runNixOSTest {
       environment.VOICEDM_TTS_TIMEOUT = 30;
     };
     systemd.services.fake-ollama = stub "ollama" 11434 "";
-    systemd.services.fake-ollama-2 = stub "ollama" 11435 "second-model:latest";
+    systemd.services.fake-ollama-2 = stub "ollama" 11435 "second-model:latest 8192";
     systemd.services.fake-chatterbox = stub "chatterbox" 8004 "";
     networking.firewall.enable = true;
     virtualisation.memorySize = 2048;
@@ -113,6 +114,7 @@ pkgs.testers.runNixOSTest {
         assert created["model"] == "stub-model:latest", created
         assert created["ollama_server"] == "127.0.0.1:11434", created
         assert created["voice"] == "stub-voice.wav", created
+        assert created["context_size"] == 4096, created
         assert created["title"] is None, created  # no messages yet
         send("PATCH", f"/api/sessions/{created['id']}", {"system_prompt": "VM test"})
         assert get(f"/api/sessions/{created['id']}")["system_prompt"] == "VM test"
@@ -127,6 +129,14 @@ pkgs.testers.runNixOSTest {
         assert (moved["model"], moved["ollama_server"]) == (
             "second-model:latest", "127.0.0.1:11435"
         ), moved
+
+    with subtest("a context size is picked"):
+        resized = send("PATCH", f"/api/sessions/{created['id']}", {"context_size": 16384})
+        assert resized["context_size"] == 16384, resized
+        client.fail(
+            "curl -sf -X PATCH -H 'content-type: application/json' "
+            f"-d '{{\"context_size\": 5000}}' http://server:8780/api/sessions/{created['id']}"
+        )
 
     with subtest("the page is served"):
         page = client.succeed("curl -sf http://server:8780/")
@@ -149,6 +159,17 @@ pkgs.testers.runNixOSTest {
         # the second one.
         server.succeed(
             "journalctl -u voicedm | grep -q 'model second-model:latest on 127.0.0.1:11435'"
+        )
+
+    with subtest("every request to Ollama carries the session's context size"):
+        requests = server.succeed("journalctl -u fake-ollama-2 | grep 'ollama /api/'")
+        print(requests)
+        assert "/api/generate model=second-model:latest num_ctx=16384" in requests, requests
+        assert "/api/chat model=second-model:latest num_ctx=16384" in requests, requests
+        assert "num_ctx=None" not in requests, requests
+        # That Ollama gives the model only 8192, and the server notices.
+        server.succeed(
+            "journalctl -u voicedm | grep -q 'loaded with 8192 tokens of context, not the 16384'"
         )
 
     with subtest("the service ran hardened, without network access to Hugging Face"):

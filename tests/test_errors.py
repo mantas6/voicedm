@@ -1,22 +1,22 @@
 """Error frames from the pipeline become messages for the page."""
 
 import httpx
-import openai
 from pipecat.frames.frames import ErrorFrame
 from pipecat.processors.frame_processor import FrameProcessor
-from pipecat.services.ollama.llm import OLLamaLLMService
+from pipecat.utils.errors import ErrorCategory
 
 from voicedm.bot import MAX_TTS_FAILURES, TTS_GAVE_UP, ErrorReporter, explain_llm_error
+from voicedm.ollama_llm import OllamaChatLLMService
 from voicedm.tts_chatterbox import ChatterboxTTSService
-
-REQUEST = httpx.Request("POST", "http://ollama.test/v1/chat/completions")
+from voicedm.upstream import UpstreamError, Upstreams
 
 
 def services():
-    llm = OLLamaLLMService(
-        base_url="http://ollama.test/v1", settings=OLLamaLLMService.Settings(model="small:1b")
-    )
     client = httpx.AsyncClient()
+    upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", client)
+    llm = OllamaChatLLMService(
+        upstreams=upstreams, settings=OllamaChatLLMService.Settings(model="small:1b")
+    )
     tts = ChatterboxTTSService(base_url="http://tts.test", voice="Alpha.wav", client=client)
     return llm, tts
 
@@ -32,17 +32,15 @@ def llm_error(exception: Exception) -> ErrorFrame:
     return ErrorFrame(error=f"Error during completion: {exception}", exception=exception)
 
 
+UNREACHABLE = UpstreamError("POST /api/chat: ConnectError()", "unreachable")
+MISSING = UpstreamError("POST /api/chat: HTTP 404", "status", 404, "model 'small:1b' not found")
+FAILING = UpstreamError("POST /api/chat: HTTP 500", "status", 500, "out of memory")
+TIMEOUT = UpstreamError("POST /api/chat: ReadTimeout()", "timeout")
+MIDWAY = UpstreamError("POST /api/chat: out of memory", "error", detail="out of memory")
+
+
 def test_llm_errors_name_the_problem():
-    unreachable = openai.APIConnectionError(request=REQUEST)
-    missing = openai.NotFoundError(
-        "model 'small:1b' not found",
-        response=httpx.Response(404, request=REQUEST),
-        body=None,
-    )
-    failing = openai.InternalServerError(
-        "out of memory", response=httpx.Response(500, request=REQUEST), body=None
-    )
-    timeout = openai.APITimeoutError(request=REQUEST)
+    unreachable, missing, failing, timeout = UNREACHABLE, MISSING, FAILING, TIMEOUT
     assert explain_llm_error(llm_error(unreachable), "small:1b") == (
         "Cannot reach the language model server (Ollama)."
     )
@@ -50,13 +48,16 @@ def test_llm_errors_name_the_problem():
     message = explain_llm_error(llm_error(failing), "small:1b")
     assert "HTTP 500" in message and "out of memory" in message
     assert "did not answer in time" in explain_llm_error(llm_error(timeout), "small:1b")
+    assert explain_llm_error(llm_error(MIDWAY), "small:1b") == (
+        "The language model server (Ollama) reported an error: out of memory"
+    )
     assert explain_llm_error(ErrorFrame(error="odd"), "m") == "The language model failed: odd"
 
 
 async def test_reporter_forwards_each_service_error():
     errors, llm, tts, reports, gave_up = reporter()
     errors.handle(ErrorFrame(error="Cannot reach the voice server (Chatterbox).", processor=tts))
-    frame = llm_error(openai.APIConnectionError(request=REQUEST))
+    frame = llm_error(UNREACHABLE)
     frame.processor = llm
     errors.handle(frame)
     errors.handle(ErrorFrame(error="boom", processor=FrameProcessor()))
@@ -92,3 +93,16 @@ async def test_reporter_ends_the_call_after_failed_sentences_in_a_row():
         )
     assert len(reports) == MAX_TTS_FAILURES + 1
     assert gave_up == [TTS_GAVE_UP]
+
+
+def test_llm_errors_are_classified_so_only_lasting_ones_write_the_service_off():
+    llm, _ = services()
+    categories = [llm._classify_error(e) for e in (UNREACHABLE, TIMEOUT, MISSING, FAILING, MIDWAY)]
+    assert categories == [
+        ErrorCategory.CONNECTIVITY,
+        ErrorCategory.CONNECTIVITY,
+        ErrorCategory.INVALID_REQUEST,  # permanent: a missing model stays missing
+        ErrorCategory.SERVER,
+        ErrorCategory.SERVER,
+    ]
+    assert llm._classify_error(ValueError("other")) is None

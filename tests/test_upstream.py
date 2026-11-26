@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from voicedm import upstream
-from voicedm.upstream import UpstreamError, Upstreams
+from voicedm.upstream import OLLAMA, UpstreamError, Upstreams, explain
 
 TAGS = {"models": [{"name": "first-model:latest"}, {"name": "second-model:7b"}]}
 VOICES = {"status": "ok", "voices": ["Alpha.wav", "Beta.wav"]}
@@ -163,23 +163,18 @@ async def test_warm_up_loads_model_and_synthesizes_a_word():
 
     ups, client = make(handler)
     async with client:
-        assert await ups.warm_up("some-model", "Beta.wav") == {"ollama": True, "chatterbox": True}
+        assert await ups.warm_up_model("some-model", None, 8192) is None
+        assert await ups.warm_up_voice("Beta.wav") is None
     by_path = dict(seen)
-    assert by_path["/api/generate"] == {"model": "some-model", "stream": False}
+    # Loaded with the call's context size, so its turns do not reload it.
+    assert by_path["/api/generate"] == {
+        "model": "some-model",
+        "stream": False,
+        "options": {"num_ctx": 8192},
+    }
     speech = by_path["/v1/audio/speech"]
     assert speech["voice"] == "Beta.wav"
     assert speech["input"]
-
-
-async def test_warm_up_reports_each_failure_separately():
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/generate":
-            return httpx.Response(404, json={"error": "model not found"})
-        return httpx.Response(200, content=b"RIFF")
-
-    ups, client = make(handler)
-    async with client:
-        assert await ups.warm_up("missing", "Alpha.wav") == {"ollama": False, "chatterbox": True}
 
 
 async def test_warm_up_failures_say_which_upstream_and_why():
@@ -190,8 +185,8 @@ async def test_warm_up_failures_say_which_upstream_and_why():
 
     ups, client = make(handler)
     async with client:
-        ollama = await ups.warm_up_one("ollama", "missing:1b")
-        chatterbox = await ups.warm_up_one("chatterbox", "Alpha.wav")
+        ollama = await ups.warm_up_model("missing:1b", None, 4096)
+        chatterbox = await ups.warm_up_voice("Alpha.wav")
     assert ollama == (
         "The model “missing:1b” is not available on the language model server (Ollama). "
         "Pick another in Settings."
@@ -208,10 +203,10 @@ async def test_warm_up_times_out(monkeypatch):
 
     ups, client = make(handler, tts_timeout=0.1)
     async with client:
-        result = await asyncio.wait_for(ups.warm_up("m", "v"), timeout=2)
-        message = await ups.warm_up_one("ollama", "m")
-    assert result == {"ollama": False, "chatterbox": False}
-    assert message == "The language model server (Ollama) did not answer in time."
+        ollama = await asyncio.wait_for(ups.warm_up_model("m", None, 4096), timeout=2)
+        chatterbox = await asyncio.wait_for(ups.warm_up_voice("v"), timeout=2)
+    assert ollama == "The language model server (Ollama) did not answer in time."
+    assert chatterbox == "The voice server (Chatterbox) did not answer in time."
 
 
 async def test_chat_returns_the_reply_text():
@@ -225,8 +220,9 @@ async def test_chat_returns_the_reply_text():
     ups, client = make(handler)
     async with client:
         messages = [{"role": "user", "content": "hi"}]
-        assert await ups.chat("m", messages, limit=5) == "A summary."
-    assert requests == [("/api/chat", {"model": "m", "messages": messages, "stream": False})]
+        assert await ups.chat("m", messages, limit=5, context_size=16384) == "A summary."
+    body = {"model": "m", "messages": messages, "stream": False, "options": {"num_ctx": 16384}}
+    assert requests == [("/api/chat", body)]
 
 
 async def test_chat_failures_raise_upstream_error():
@@ -234,7 +230,99 @@ async def test_chat_failures_raise_upstream_error():
         ups, client = make(lambda request, r=response: r)
         async with client:
             with pytest.raises(UpstreamError):
-                await ups.chat("m", [], limit=5)
+                await ups.chat("m", [], limit=5, context_size=4096)
+
+
+def ndjson(*pieces: dict) -> bytes:
+    return b"".join(json.dumps(piece).encode() + b"\n" for piece in pieces)
+
+
+async def test_stream_chat_yields_each_piece_and_sends_the_context_size():
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.url.host, request.url.path, json.loads(request.content)))
+        body = ndjson(
+            {"message": {"role": "assistant", "content": "", "thinking": "Hm."}, "done": False},
+            {"message": {"role": "assistant", "content": "Hello."}, "done": False},
+            {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 2},
+        )
+        return httpx.Response(200, content=body, headers={"content-type": "application/x-ndjson"})
+
+    ups, client = make(handler, servers=THREE)
+    messages = [{"role": "user", "content": "hi"}]
+    async with client:
+        pieces = [p async for p in ups.stream_chat("m", messages, 8192, "cpu.test:11434")]
+    assert [p["message"]["content"] for p in pieces] == ["", "Hello.", ""]
+    assert pieces[-1]["done"]
+    assert requests == [
+        (
+            "cpu.test",
+            "/api/chat",
+            {"model": "m", "messages": messages, "stream": True, "options": {"num_ctx": 8192}},
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("respond", "kind", "status"),
+    [
+        (lambda r: httpx.Response(404, json={"error": "model 'm' not found"}), "status", 404),
+        (lambda r: httpx.Response(200, content=ndjson({"error": "out of memory"})), "error", None),
+        (lambda r: httpx.Response(200, content=b"not json\n"), "invalid", None),
+    ],
+)
+async def test_stream_chat_failures(respond, kind, status):
+    ups, client = make(respond)
+    async with client:
+        with pytest.raises(UpstreamError) as failure:
+            async for _ in ups.stream_chat("m", [], 4096, None):
+                pass
+    assert (failure.value.kind, failure.value.status) == (kind, status)
+
+
+async def test_stream_chat_unreachable_and_timeout():
+    def refuse(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    def stall(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    for handler, kind in ((refuse, "unreachable"), (stall, "timeout")):
+        ups, client = make(handler)
+        async with client:
+            with pytest.raises(UpstreamError) as failure:
+                async for _ in ups.stream_chat("m", [], 4096, None):
+                    pass
+        assert failure.value.kind == kind
+
+
+def test_an_error_in_the_middle_of_an_answer_is_explained():
+    error = UpstreamError("x", "error", detail="out of memory")
+    assert explain(error, OLLAMA) == (
+        "The language model server (Ollama) reported an error: out of memory"
+    )
+
+
+async def test_loaded_context_reads_the_list_of_loaded_models():
+    ps = {
+        "models": [
+            {"name": "other:1b", "model": "other:1b", "context_length": 8192},
+            {"name": "m:latest", "model": "m:latest", "context_length": 2048},
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/ps"
+        return httpx.Response(200, json=ps)
+
+    ups, client = make(handler)
+    async with client:
+        assert await ups.loaded_context("m:latest", None) == 2048
+        assert await ups.loaded_context("gone:1b", None) is None
+    down, client = make(lambda r: httpx.Response(500))
+    async with client:
+        assert await down.loaded_context("m:latest", None) is None
 
 
 async def test_check_model_and_voice():
@@ -295,9 +383,10 @@ async def test_side_requests_go_to_the_named_server():
 
     ups, client = make(handler, servers=THREE)
     async with client:
-        assert await ups.chat("small:1b", [], 5, "cpu.test:11434") == "from cpu.test"
-        assert await ups.warm_up_one("ollama", "small:1b", "cpu.test:11434") is None
-        message = await ups.warm_up_one("ollama", "small:1b", "gpu.test:11434")
+        reply = await ups.chat("small:1b", [], 5, "cpu.test:11434", context_size=4096)
+        assert reply == "from cpu.test"
+        assert await ups.warm_up_model("small:1b", "cpu.test:11434", 4096) is None
+        message = await ups.warm_up_model("small:1b", "gpu.test:11434", 4096)
     assert seen == [
         ("cpu.test", "/api/chat"),
         ("cpu.test", "/api/generate"),

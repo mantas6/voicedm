@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -12,6 +15,9 @@ HEALTH_TIMEOUT = 3.0
 LIST_TIMEOUT = 10.0
 # Loading a large model into memory can take minutes on a cold Ollama.
 OLLAMA_WARMUP_TIMEOUT = 300.0
+# Seconds to wait for each piece of a streamed chat reply. The first one can come only
+# after the model is loaded, which can take minutes.
+OLLAMA_CHAT_TIMEOUT = httpx.Timeout(600.0, connect=10.0)
 WARMUP_TEXT = "Hi."
 
 
@@ -23,7 +29,8 @@ class UpstreamError(RuntimeError):
     """An upstream request failed or returned something unusable.
 
     ``kind`` says how: ``unreachable`` (no connection), ``timeout``, ``status`` (an
-    HTTP error status, in ``status``, with the server's own message in ``detail``) or
+    HTTP error status, in ``status``, with the server's own message in ``detail``),
+    ``error`` (an error reported in the middle of a streamed answer, in ``detail``),
     ``invalid`` (an answer that could not be used) or ``empty`` (nothing installed).
     """
 
@@ -72,6 +79,8 @@ def explain(error: UpstreamError, service: str, what: str = "") -> str:
             return f"The {kind} “{what}” is not available on {service}. Pick another in Settings."
         detail = f": {error.detail}" if error.detail else ""
         return f"{service[0].upper()}{service[1:]} returned an error (HTTP {error.status}){detail}"
+    if error.kind == "error":
+        return f"{service[0].upper()}{service[1:]} reported an error: {error.detail}"
     return f"{service[0].upper()}{service[1:]} sent an answer that could not be used."
 
 
@@ -112,6 +121,19 @@ class Upstreams:
             return OLLAMA
         return ollama_service(server or self.first_server)
 
+    @staticmethod
+    def _failed(method: str, url: str, e: httpx.HTTPError) -> UpstreamError:
+        """The ``UpstreamError`` for an ``httpx`` error of a request."""
+        if isinstance(e, httpx.HTTPStatusError):
+            status, detail = e.response.status_code, error_detail(e.response)
+            return UpstreamError(
+                f"{method} {url}: HTTP {status}: {detail}", "status", status, detail
+            )
+        if isinstance(e, httpx.TransportError):
+            kind = "timeout" if isinstance(e, httpx.TimeoutException) else "unreachable"
+            return UpstreamError(f"{method} {url}: {e!r}", kind)
+        return UpstreamError(f"{method} {url}: {e!r}")
+
     async def _request(self, method: str, url: str, limit: float, **kwargs: Any) -> Any:
         """Send a request and return its JSON body, raising ``UpstreamError`` on failure."""
         # httpx timeouts apply per phase; asyncio.timeout bounds the whole request.
@@ -121,16 +143,8 @@ class Upstreams:
                 response.raise_for_status()
         except TimeoutError as e:
             raise UpstreamError(f"{method} {url}: timed out after {limit:g}s", "timeout") from e
-        except httpx.HTTPStatusError as e:
-            status, detail = e.response.status_code, error_detail(e.response)
-            raise UpstreamError(
-                f"{method} {url}: HTTP {status}: {detail}", "status", status, detail
-            ) from e
-        except httpx.TransportError as e:
-            kind = "timeout" if isinstance(e, httpx.TimeoutException) else "unreachable"
-            raise UpstreamError(f"{method} {url}: {e!r}", kind) from e
         except httpx.HTTPError as e:
-            raise UpstreamError(f"{method} {url}: {e!r}") from e
+            raise self._failed(method, url, e) from e
         if response.headers.get("content-type", "").startswith("application/json"):
             try:
                 return response.json()
@@ -246,12 +260,22 @@ class Upstreams:
             raise UpstreamError("Chatterbox lists no voices", "empty")
         return voices[0]
 
+    @staticmethod
+    def _options(context_size: int) -> dict[str, Any]:
+        """The model options of every request to Ollama. Ollama keeps one copy of a
+        model loaded with one context size, and reloads it for a request that asks
+        for another (or for none: the server's default), so every request of a call
+        sends the session's size."""
+        return {"num_ctx": context_size}
+
     async def chat(
         self,
         model: str,
         messages: list[dict[str, str]],
         limit: float,
         server: str | None = None,
+        *,
+        context_size: int,
     ) -> str:
         """A one-off chat completion on Ollama's native API, not streamed; the reply text.
 
@@ -259,7 +283,12 @@ class Upstreams:
         ``limit`` bounds the whole request, in seconds.
         """
         url = f"{self.ollama_url(server)}/api/chat"
-        body = {"model": model, "messages": messages, "stream": False}
+        body = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "options": self._options(context_size),
+        }
         reply = await self._request("POST", url, limit, json=body)
         try:
             content = reply["message"]["content"]
@@ -267,23 +296,51 @@ class Upstreams:
             raise UpstreamError(f"unexpected /api/chat response: {e!r}") from e
         if not isinstance(content, str):
             raise UpstreamError("unexpected /api/chat response: content is not text")
-
-        def seconds(key: str) -> float:
-            return (reply.get(key) or 0) / 1e9  # Ollama reports nanoseconds
-
-        logger.info(
-            f"Ollama chat on {model} ({server or self.first_server}): "
-            f"{reply.get('prompt_eval_count')} prompt tokens in "
-            f"{seconds('prompt_eval_duration'):.1f}s, {reply.get('eval_count')} reply tokens "
-            f"in {seconds('eval_duration'):.1f}s, {seconds('total_duration'):.1f}s in total"
-        )
+        logger.info(f"Ollama chat on {model} ({server or self.first_server}): {usage(reply)}")
         return content
 
-    async def warm_up_ollama(self, model: str, server: str | None = None) -> None:
-        """Load ``model`` into memory: a generate request without a prompt does only that."""
+    async def stream_chat(
+        self, model: str, messages: list[dict[str, str]], context_size: int, server: str | None
+    ) -> AsyncIterator[dict]:
+        """A streamed chat completion on Ollama's native API: each piece of the answer
+        as Ollama sends it (``message.content``, ``message.thinking``; the last one has
+        ``done`` and the token counts). Raises ``UpstreamError`` on failure, also for
+        an error Ollama reports in the middle of the answer.
+
+        Leaving the iteration early (an interruption) closes the connection, which
+        makes Ollama stop generating.
+        """
+        url = f"{self.ollama_url(server)}/api/chat"
+        body = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "options": self._options(context_size),
+        }
+        try:
+            async with self.client.stream(
+                "POST", url, json=body, timeout=OLLAMA_CHAT_TIMEOUT
+            ) as response:
+                if response.is_error:
+                    await response.aread()
+                    response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if line.strip():
+                        yield _chat_piece(url, line)
+        except httpx.HTTPError as e:
+            raise self._failed("POST", url, e) from e
+
+    async def warm_up_ollama(self, model: str, server: str | None, context_size: int) -> None:
+        """Load ``model`` into memory with ``context_size``: a generate request without
+        a prompt does only that."""
         url = f"{self.ollama_url(server)}/api/generate"
-        await self._request(
-            "POST", url, OLLAMA_WARMUP_TIMEOUT, json={"model": model, "stream": False}
+        body = {"model": model, "stream": False, "options": self._options(context_size)}
+        started = time.monotonic()
+        await self._request("POST", url, OLLAMA_WARMUP_TIMEOUT, json=body)
+        # Ollama reports no load time for a request without a prompt.
+        logger.info(
+            f"Ollama warm-up of {model} ({server or self.first_server}), context "
+            f"{context_size}: ready in {time.monotonic() - started:.1f}s"
         )
 
     async def warm_up_chatterbox(self, voice: str) -> None:
@@ -292,26 +349,42 @@ class Upstreams:
         body = {"model": "chatterbox", "input": WARMUP_TEXT, "voice": voice}
         await self._request("POST", url, self.tts_timeout, json=body)
 
-    async def warm_up_one(self, name: str, what: str, server: str | None = None) -> str | None:
-        """Warm ``name`` ("ollama" with model ``what`` on Ollama server ``server``, or
-        "chatterbox" with voice ``what``). None if it answered, else a message saying
-        why not."""
+    async def warm_up_model(self, model: str, server: str | None, context_size: int) -> str | None:
+        """Load ``model`` on Ollama server ``server`` with ``context_size``. None if it
+        answered, else a message saying why not."""
         try:
-            if name == "ollama":
-                await self.warm_up_ollama(what, server)
-            else:
-                await self.warm_up_chatterbox(what)
+            await self.warm_up_ollama(model, server, context_size)
         except UpstreamError as e:
-            logger.warning(f"Warm-up of {name} failed: {e}")
-            return explain(e, self.service(server) if name == "ollama" else CHATTERBOX, what)
+            logger.warning(f"Warm-up of {model} on {server or self.first_server} failed: {e}")
+            return explain(e, self.service(server), model)
         return None
 
-    async def warm_up(self, model: str, voice: str, server: str | None = None) -> dict[str, bool]:
-        """Warm both services concurrently; report which ones answered."""
-        ollama, chatterbox = await asyncio.gather(
-            self.warm_up_one("ollama", model, server), self.warm_up_one("chatterbox", voice)
-        )
-        return {"ollama": ollama is None, "chatterbox": chatterbox is None}
+    async def warm_up_voice(self, voice: str) -> str | None:
+        """Start Chatterbox with ``voice``. None if it answered, else why not."""
+        try:
+            await self.warm_up_chatterbox(voice)
+        except UpstreamError as e:
+            logger.warning(f"Warm-up of Chatterbox failed: {e}")
+            return explain(e, CHATTERBOX, voice)
+        return None
+
+    async def loaded_context(self, model: str, server: str | None) -> int | None:
+        """The context size Ollama loaded ``model`` with, from its list of loaded
+        models (``/api/ps``); None if it is not loaded or cannot be asked.
+
+        It can be smaller than asked for: Ollama gives a model no more than it was
+        made for.
+        """
+        url = f"{self.ollama_url(server)}/api/ps"
+        try:
+            body = await self._request("GET", url, LIST_TIMEOUT)
+            for entry in body["models"]:
+                if model in (entry.get("name"), entry.get("model")):
+                    size = entry.get("context_length")
+                    return size if isinstance(size, int) and size > 0 else None
+        except (UpstreamError, TypeError, KeyError) as e:
+            logger.info(f"Cannot tell the context size {model} was loaded with: {e!r}")
+        return None
 
     async def check_model(self, model: str, server: str | None) -> str | None:
         """Whether ``model`` is installed on Ollama server ``server`` or, without one,
@@ -344,3 +417,31 @@ class Upstreams:
         if voice not in available:
             return f"The voice “{voice}” is not available on Chatterbox."
         return None
+
+
+def usage(reply: dict) -> str:
+    """The token counts and times of a finished Ollama request, for the log."""
+
+    def seconds(key: str) -> float:
+        return (reply.get(key) or 0) / 1e9  # Ollama reports nanoseconds
+
+    return (
+        f"{reply.get('prompt_eval_count')} prompt tokens in "
+        f"{seconds('prompt_eval_duration'):.1f}s, {reply.get('eval_count')} reply tokens "
+        f"in {seconds('eval_duration'):.1f}s, loaded in {seconds('load_duration'):.1f}s, "
+        f"{seconds('total_duration'):.1f}s in total"
+    )
+
+
+def _chat_piece(url: str, line: str) -> dict:
+    """One line of a streamed ``/api/chat`` answer, or the error it reports."""
+    try:
+        piece = json.loads(line)
+    except ValueError as e:
+        raise UpstreamError(f"POST {url}: invalid JSON: {e}") from e
+    if not isinstance(piece, dict):
+        raise UpstreamError(f"POST {url}: unexpected answer: {line[:200]}")
+    if isinstance(piece.get("error"), str):
+        detail = piece["error"][:200]
+        raise UpstreamError(f"POST {url}: {detail}", "error", detail=detail)
+    return piece

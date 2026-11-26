@@ -167,14 +167,14 @@ in
       default = { };
       example = {
         VOICEDM_DEFAULT_MODEL = "example-model:latest";
-        VOICEDM_MEMORY_BUDGET = 8000;
+        VOICEDM_SUMMARY_TIMEOUT = 600;
         VOICEDM_LOG_LEVEL = "DEBUG";
       };
       description = ''
         Extra environment variables for the service, for the `VOICEDM_*` settings
         without an option of their own: `VOICEDM_DEFAULT_MODEL`,
-        `VOICEDM_DEFAULT_VOICE`, `VOICEDM_TTS_TIMEOUT`, `VOICEDM_MEMORY_BUDGET`,
-        `VOICEDM_SUMMARY_PROMPT`, `VOICEDM_SUMMARY_TIMEOUT`, `VOICEDM_LOG_LEVEL`.
+        `VOICEDM_DEFAULT_VOICE`, `VOICEDM_TTS_TIMEOUT`, `VOICEDM_SUMMARY_PROMPT`,
+        `VOICEDM_SUMMARY_TIMEOUT`, `VOICEDM_LOG_LEVEL`.
         They override the values set from the other options. The values end up in the
         Nix store, so do not put secrets here.
       '';

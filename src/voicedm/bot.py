@@ -8,7 +8,6 @@ from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-import openai
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
@@ -40,7 +39,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
     UserTurnMessageAddedMessage,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.services.ollama.llm import OLLamaLLMService
 from pipecat.services.whisper.stt import WhisperSTTService
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import TransportParams
@@ -58,6 +56,7 @@ from voicedm.memory import (
     build_context,
     ollama_summariser,
 )
+from voicedm.ollama_llm import OllamaChatLLMService
 from voicedm.storage import Storage
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.upstream import OLLAMA, UpstreamError, Upstreams, explain
@@ -304,19 +303,21 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     """Update-settings frames for changed session settings, to queue into a running call.
 
     The LLM and TTS services apply them when the frames reach them, between turns.
-    ``ollama_url`` (the base URL of the Ollama server a newly picked model is on) goes
-    ahead of the model, so no request pairs the new model with the old server.
+    ``ollama_server`` (the Ollama server a newly picked model is on) goes ahead of the
+    model, so no request pairs the new model with the old server.
     """
     frames: list[Frame] = []
-    if "ollama_url" in changes:
-        frames.append(OllamaServerFrame(base_url=f"{changes['ollama_url']}/v1"))
-    llm: dict[str, str] = {}
+    if changes.get("ollama_server"):
+        frames.append(OllamaServerFrame(server=changes["ollama_server"]))
+    llm: dict[str, Any] = {}
     if "model" in changes:
         llm["model"] = changes["model"]
     if "system_prompt" in changes:
         llm["system_instruction"] = changes["system_prompt"]
+    if "context_size" in changes:
+        llm["context_size"] = changes["context_size"]
     if llm:
-        frames.append(LLMUpdateSettingsFrame(delta=OLLamaLLMService.Settings(**llm)))
+        frames.append(LLMUpdateSettingsFrame(delta=OllamaChatLLMService.Settings(**llm)))
     if "voice" in changes:
         delta = ChatterboxTTSService.Settings(voice=changes["voice"])
         frames.append(TTSUpdateSettingsFrame(delta=delta))
@@ -338,16 +339,9 @@ def load_whisper(config: Config) -> WhisperModel:
 def explain_llm_error(error: ErrorFrame, model: str, service: str = OLLAMA) -> str:
     """A message for the page about a failed LLM request to ``service`` (how the
     Ollama server is named in messages)."""
-    e = error.exception
-    if isinstance(e, openai.APITimeoutError | TimeoutError):
-        failure = UpstreamError(str(e), "timeout")
-    elif isinstance(e, openai.APIConnectionError):
-        failure = UpstreamError(str(e), "unreachable")
-    elif isinstance(e, openai.APIStatusError):
-        failure = UpstreamError(str(e), "status", e.status_code, getattr(e, "message", "")[:200])
-    else:
-        return f"The language model failed: {error.error}"
-    return explain(failure, service, model)
+    if isinstance(error.exception, UpstreamError):
+        return explain(error.exception, service, model)
+    return f"The language model failed: {error.error}"
 
 
 # Sentences in a row that the TTS service failed to speak before a call is ended.
@@ -371,7 +365,7 @@ class ErrorReporter:
 
     def __init__(
         self,
-        llm: OLLamaLLMService,
+        llm: OllamaChatLLMService,
         tts: ChatterboxTTSService,
         report: Callable[[str, str], None],
         give_up: Callable[[str], None],
@@ -463,11 +457,15 @@ class Bot:
         # The Ollama server the call's requests go to; a model picked mid-call on
         # another server moves it.
         server = await upstreams.resolve_server(model, session["ollama_server"])
+        # What every request to Ollama asks the model to be loaded with: a request
+        # with another size would make Ollama reload it.
+        context_size = session["context_size"]
         context = LLMContext(messages=build_context(session, history))
         logger.info(
-            f"Call {pc_id} on session {call.session_id}: model {model} on {server}, voice {voice}, "
-            f"{len(history)} earlier messages, {len(context.messages)} of them after the "
-            f"summary ({len(session['summary'])} characters)"
+            f"Call {pc_id} on session {call.session_id}: model {model} on {server}, context "
+            f"{context_size}, voice {voice}, {len(history)} earlier messages, "
+            f"{len(context.messages)} of them after the summary "
+            f"({len(session['summary'])} characters)"
         )
 
         def background(coro: Coroutine) -> None:
@@ -495,9 +493,10 @@ class Bot:
         # The system instruction is the session's system prompt plus its summary.
         llm = MemoryLLMService(
             summary=session["summary"],
-            base_url=f"{upstreams.ollama_url(server)}/v1",
-            settings=OLLamaLLMService.Settings(
-                model=model, system_instruction=session["system_prompt"]
+            upstreams=upstreams,
+            server=server,
+            settings=MemoryLLMService.Settings(
+                model=model, system_instruction=session["system_prompt"], context_size=context_size
             ),
         )
         tts = ChatterboxTTSService(
@@ -515,15 +514,22 @@ class Bot:
                 user_turn_strategies=UserTurnStrategies(stop=[SpeechTimeoutUserTurnStopStrategy()]),
             ),
         )
-        # Summarises with the call's current model, so no second model gets loaded.
+        # Summarises with the call's current model, server and context size, as the
+        # session has them, so no second model gets loaded and none is reloaded.
         summarise = ollama_summariser(
             upstreams,
-            lambda: llm.settings.model,
+            lambda: model,
             config.summary_prompt,
             config.summary_timeout,
             lambda: server,
+            lambda: context_size,
         )
-        memory = CallMemory(store, session, context, llm, summarise, config.memory_budget)
+        # The budget follows the context window and the system instruction.
+        memory = CallMemory(store, session, context, llm, summarise)
+
+        @llm.event_handler("on_context_changed")
+        async def on_context_changed(llm) -> None:
+            memory.request_fold()
 
         async def save_failed() -> None:
             report(
@@ -579,13 +585,14 @@ class Bot:
             await worker.cancel(reason=reason)
 
         async def update_settings(changes: dict[str, Any]) -> None:
-            nonlocal server
+            nonlocal server, model, context_size
             logger.info(f"Call {pc_id}: settings changed: {sorted(changes)}")
-            moved = changes.get("ollama_server", server)
+            moved = changes.get("ollama_server") or server
             if moved != server:
                 server = moved
-                changes = {**changes, "ollama_url": upstreams.ollama_url(server)}
                 logger.info(f"Call {pc_id}: the model is now on {server}")
+            model = changes.get("model", model)
+            context_size = changes.get("context_size", context_size)
             if "expressions" in changes:
                 tts.expressions = changes["expressions"]
             frames = settings_frames(changes)
@@ -593,12 +600,12 @@ class Bot:
                 await worker.queue_frames(frames)
             if "model" in changes:
                 # Pipecat writes the LLM service off after an error such as a missing
-                # model; a new model is a fresh start. Load it now rather than on the
-                # next turn.
+                # model; a new model is a fresh start.
                 await llm.set_usable(True)
-                background(warm_up({"ollama": changes["model"]}))
-
-        await call.attach(update_settings, end_call)
+            if "model" in changes or "context_size" in changes:
+                # Load the model (again, with the new size) now rather than on the
+                # next turn.
+                background(warm_up({"ollama": model}))
 
         async def warm_up(targets: dict[str, str]) -> None:
             """Warm the upstreams in ``targets`` (name -> model or voice), telling the
@@ -609,7 +616,10 @@ class Bot:
             started = time.monotonic()
 
             async def one(name: str, what: str) -> None:
-                error = await upstreams.warm_up_one(name, what, server)
+                if name == "ollama":
+                    error = await warm_up_model(what)
+                else:
+                    error = await upstreams.warm_up_voice(what)
                 pending.discard(name)
                 if error:
                     errors[name] = error
@@ -620,6 +630,37 @@ class Bot:
             result = {name: name not in errors for name in targets}
             logger.info(f"Warm-up finished in {time.monotonic() - started:.1f}s: {result}")
             send({"type": "warmup", "state": "done", **result, "errors": errors})
+
+        async def warm_up_model(name: str) -> str | None:
+            """Load the model with the call's context size, then see what size it got."""
+            where, size = server, context_size
+            error = await upstreams.warm_up_model(name, where, size)
+            if error is None:
+                await check_loaded_context(name, where, size)
+            return error
+
+        async def check_loaded_context(name: str, where: str, size: int) -> None:
+            """Ollama gives a model no more context than it was made for. The memory
+            budget then follows the size the model really got, and the page says so."""
+            loaded = await upstreams.loaded_context(name, where)
+            if loaded is None:
+                return
+            llm.note_loaded_context(name, size, loaded)
+            message = None
+            if loaded < size:
+                logger.warning(
+                    f"Call {pc_id}: {name} was loaded with {loaded} tokens of context, "
+                    f"not the {size} asked for; the memory budget follows {loaded}"
+                )
+                message = (
+                    f"The model “{name}” holds at most {loaded} tokens of context, so "
+                    "the conversation is kept within that."
+                )
+                memory.request_fold()
+            send({"type": "notice", "key": "context", "message": message})
+
+        # Settings changed while the pipeline was being set up are applied now.
+        await call.attach(update_settings, end_call)
 
         connected = asyncio.Event()
 
@@ -658,7 +699,7 @@ class Bot:
         @transport.event_handler("on_client_connected")
         async def on_client_connected(transport, client) -> None:
             connected.set()
-            background(warm_up({"ollama": llm.settings.model, "chatterbox": tts.settings.voice}))
+            background(warm_up({"ollama": model, "chatterbox": tts.settings.voice}))
             # A session whose stored tail is over budget is folded now, in the
             # background; turns before it finishes use the full tail.
             memory.request_fold()

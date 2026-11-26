@@ -15,6 +15,11 @@ DEFAULT_SYSTEM_PROMPT = (
     "emoji or code. Keep answers short unless asked for detail."
 )
 
+# The context sizes (tokens) a session can ask Ollama to load its model with, and the
+# size of the first session; later sessions copy theirs.
+CONTEXT_SIZES = (4096, 8192, 16384, 32768, 65536, 131072)
+DEFAULT_CONTEXT_SIZE = 4096
+
 # Instructions for folding older messages into a session's summary (see memory.py).
 DEFAULT_SUMMARY_PROMPT = (
     "You keep the memory of a spoken conversation between a user and an assistant. "
@@ -77,9 +82,6 @@ class Config:
     default_voice: str | None = None
     stun_url: str | None = None
     tts_timeout: float = 120.0
-    # Characters of recent messages kept verbatim before the older half is folded
-    # into the summary (roughly four characters per token).
-    memory_budget: int = 6000
     summary_prompt: str = DEFAULT_SUMMARY_PROMPT
     summary_timeout: float = 300.0
     # Sessions not used for this many days are deleted with their messages; 0 keeps
@@ -110,9 +112,6 @@ class Config:
             return value or None
 
         defaults = cls()
-        budget = int(get("MEMORY_BUDGET") or defaults.memory_budget)
-        if budget < 1:
-            raise ValueError("VOICEDM_MEMORY_BUDGET must be a positive number of characters")
         max_age = int(get("SESSION_MAX_AGE_DAYS") or defaults.session_max_age_days)
         if max_age < 0:
             raise ValueError("VOICEDM_SESSION_MAX_AGE_DAYS must be a number of days, or 0")
@@ -127,7 +126,6 @@ class Config:
             default_voice=get("DEFAULT_VOICE"),
             stun_url=get("STUN_URL"),
             tts_timeout=float(get("TTS_TIMEOUT") or defaults.tts_timeout),
-            memory_budget=budget,
             summary_prompt=get("SUMMARY_PROMPT") or defaults.summary_prompt,
             summary_timeout=float(get("SUMMARY_TIMEOUT") or defaults.summary_timeout),
             session_max_age_days=max_age,

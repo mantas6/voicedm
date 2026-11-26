@@ -1,9 +1,13 @@
 """Fake Ollama and Chatterbox for the NixOS VM test: just enough of each API.
 
-Usage: upstream_stub.py ollama PORT [MODEL] | upstream_stub.py chatterbox PORT
+Usage: upstream_stub.py ollama PORT [MODEL [MAX_CONTEXT]] | upstream_stub.py chatterbox PORT
 
 A fake Ollama lists one model (``MODEL``, by default ``stub-model:latest``) and
-answers requests for no other, so a request sent to the wrong server fails.
+answers requests for no other, so a request sent to the wrong server fails. It also
+refuses a chat or generate request without a context size (``options.num_ctx``),
+which on a real Ollama would reload the model, and "loads" the model with at most
+``MAX_CONTEXT`` tokens of context (by default as many as asked for), as its list of
+loaded models (``/api/ps``) then says. Each request is logged with its context size.
 """
 
 import io
@@ -34,20 +38,19 @@ def tone_wav(seconds: float = 1.0, rate: int = 24000) -> bytes:
     return buffer.getvalue()
 
 
-def chunk(model: str, delta: dict, finish: str | None = None) -> bytes:
-    body = {
-        "id": "stub",
-        "object": "chat.completion.chunk",
-        "created": 0,
-        "model": model,
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-    }
-    return f"data: {json.dumps(body)}\n\n".encode()
+def piece(model: str, content: str, done: bool = False) -> bytes:
+    """One line of a streamed native chat answer."""
+    body = {"model": model, "message": {"role": "assistant", "content": content}, "done": done}
+    if done:
+        body.update(prompt_eval_count=30, eval_count=8, load_duration=1000)
+    return json.dumps(body).encode() + b"\n"
 
 
 class Handler(BaseHTTPRequestHandler):
     service = ""
     model = MODEL
+    max_context: int | None = None
+    loaded: int | None = None  # the context size the model was last "loaded" with
 
     def send(self, status: int, body: bytes, content_type: str = "application/json") -> None:
         self.send_response(status)
@@ -62,6 +65,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.service == "ollama" and self.path == "/api/tags":
             self.send_json({"models": [{"name": self.model}]})
+        elif self.service == "ollama" and self.path == "/api/ps":
+            loaded = Handler.loaded
+            models = [{"name": self.model, "model": self.model, "context_length": loaded}]
+            self.send_json({"models": models if loaded else []})
         elif self.service == "chatterbox" and self.path == "/v1/audio/voices":
             self.send_json({"voices": [VOICE]})
         else:
@@ -70,24 +77,35 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         request = json.loads(self.rfile.read(length) or b"{}")
+        size = (request.get("options") or {}).get("num_ctx")
+        if self.service == "ollama":
+            print(f"ollama {self.path} model={request.get('model')} num_ctx={size}", flush=True)
         if self.service == "ollama" and request.get("model") != self.model:
             self.send(
                 404, json.dumps({"error": f"model '{request.get('model')}' not found"}).encode()
             )
+        elif self.service == "ollama" and not isinstance(size, int):
+            self.send(400, b'{"error": "no num_ctx: the model would be reloaded"}')
         elif self.service == "ollama" and self.path == "/api/generate":
+            Handler.loaded = min(size, self.max_context or size)
             self.send_json({"model": self.model, "response": "", "done": True})
-        elif self.service == "ollama" and self.path == "/api/chat":
+        elif (
+            self.service == "ollama"
+            and self.path == "/api/chat"
+            and not request.get("stream", True)
+        ):
             self.send_json(
                 {"model": self.model, "message": {"role": "assistant", "content": REPLY}}
             )
-        elif self.service == "ollama" and self.path == "/v1/chat/completions":
+        elif self.service == "ollama" and self.path == "/api/chat":
             # Streamed reply; HTTP/1.0 without a length, so the body ends at close.
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Type", "application/x-ndjson")
             self.end_headers()
-            self.wfile.write(chunk(self.model, {"role": "assistant", "content": REPLY}))
-            self.wfile.write(chunk(self.model, {}, "stop"))
-            self.wfile.write(b"data: [DONE]\n\n")
+            words = REPLY.split(" ")
+            for i, word in enumerate(words):
+                self.wfile.write(piece(self.model, word if i == len(words) - 1 else f"{word} "))
+            self.wfile.write(piece(self.model, "", done=True))
         elif self.service == "chatterbox" and self.path == "/v1/audio/speech":
             if request.get("voice") != VOICE:
                 self.send(404, b'{"detail": "voice not found"}')
@@ -101,6 +119,8 @@ def main() -> None:
     Handler.service, port = sys.argv[1], int(sys.argv[2])
     if len(sys.argv) > 3:
         Handler.model = sys.argv[3]
+    if len(sys.argv) > 4:
+        Handler.max_context = int(sys.argv[4])
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 
 
