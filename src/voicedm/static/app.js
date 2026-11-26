@@ -300,12 +300,34 @@ function renderSettingsNotice() {
   setNotice("settings", "warn", text);
 }
 
+// The title is the session's last message, as the server shortens it.
+function renderTitle() {
+  const title = state.session.title;
+  els.title.textContent = title ?? "Untitled session";
+  els.title.title = title ?? "";
+  els.title.classList.toggle("untitled", !title);
+  document.title = title ? `${title} · voicedm` : "voicedm";
+}
+
 function renderSession() {
-  const s = state.session;
-  els.title.value = s.title ?? "";
-  document.title = s.title ? `${s.title} · voicedm` : "voicedm";
+  renderTitle();
   renderSettings();
   renderTranscript();
+}
+
+// The server stored a message of `call`: it is now the session's title, and the
+// session's entry in the list has a new count and time.
+async function showSaved(call) {
+  try {
+    await loadSessions();
+  } catch {
+    return; // the next save or the end of the call tries again
+  }
+  const entry = state.sessions.find((s) => s.id === call.sessionId);
+  if (entry && state.call === call && state.session?.id === entry.id) {
+    state.session.title = entry.title;
+    renderTitle();
+  }
 }
 
 async function patchSession(changes) {
@@ -313,7 +335,7 @@ async function patchSession(changes) {
   try {
     const updated = await api("PATCH", `/api/sessions/${id}`, changes);
     if (state.session.id !== id) return;
-    // Keep the live transcript; take the settings and title from the server.
+    // Keep the live transcript; take the settings from the server.
     const { messages, ...fields } = updated;
     Object.assign(state.session, fields);
     if (!inCall()) state.session.messages = messages;
@@ -564,6 +586,9 @@ function onAppMessage(call, data) {
       // A reply that failed leaves nothing to wait for.
       if (data.service === "llm" && state.callState === "thinking") setCallState("listening");
       break;
+    case "saved":
+      showSaved(call);
+      break;
     case "call-ended":
       call.ended = true;
       if (data.retry) {
@@ -777,7 +802,9 @@ async function reconnect(call) {
       state.session = session;
       finishBotReply(true);
       state.live = newLive();
+      renderTitle();
       renderTranscript();
+      loadSessions().catch(() => {});
     }
   } catch {
     state.live = newLive();
@@ -965,19 +992,6 @@ els.prompt.addEventListener("keydown", (event) => {
 els.savePrompt.addEventListener("click", () =>
   patchSession({ system_prompt: els.prompt.value }),
 );
-
-els.title.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") els.title.blur();
-  if (event.key === "Escape") {
-    els.title.value = state.session?.title ?? "";
-    els.title.blur();
-  }
-});
-els.title.addEventListener("change", () => {
-  if (state.session && els.title.value.trim() !== (state.session.title ?? "")) {
-    patchSession({ title: els.title.value.trim() });
-  }
-});
 
 window.addEventListener("hashchange", () => {
   const id = Number(location.hash.slice(1));

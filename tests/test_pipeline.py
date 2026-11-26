@@ -144,6 +144,7 @@ class Call:
             expressions=session["expressions"],
         )
         self.context = LLMContext(messages=build_context(session, history))
+        self.saved = 0
         self.memory = CallMemory(
             store, session, self.context, self.llm, summarise or self._no_summary, budget
         )
@@ -160,6 +161,7 @@ class Call:
             self.session_id,
             lambda: self.llm.settings.model,
             after_reply=self.memory.request_fold,
+            on_saved=self._count_saved,
         ).attach(aggregators)
         output = PlaybackOutput()
         pipeline = Pipeline(
@@ -185,6 +187,9 @@ class Call:
 
         self.runner = WorkerRunner(handle_sigint=False)
         self._run: asyncio.Task | None = None
+
+    def _count_saved(self) -> None:
+        self.saved += 1
 
     @staticmethod
     async def _no_summary(previous: str, messages: list[dict]) -> str:
@@ -259,7 +264,8 @@ async def test_turns_are_saved_with_role_and_model(store):
     assert call.llm.requests[0]["system"] == "Be brief."
     assert {r["voice"] for r in call.tts_requests} == {"Alpha.wav"}
     stored = await store.get_session(session["id"])
-    assert stored["title"] == "Hi bot"
+    assert stored["title"] == "Hello there. How can I help?"
+    assert call.saved == 2  # each message is announced once it is stored
     assert stored["updated_at"] == messages[-1]["created_at"]
 
 

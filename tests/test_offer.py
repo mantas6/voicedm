@@ -88,9 +88,8 @@ def test_patch_during_a_call_reaches_the_pipeline(offer):
         session_id = new_session(client)
         other = new_session(client)
         client.post("/api/offer", json={**offer, "session_id": session_id})
-        client.patch(f"/api/sessions/{session_id}", json={"voice": "Beta.wav", "title": "x"})
+        client.patch(f"/api/sessions/{session_id}", json={"voice": "Beta.wav"})
         client.patch(f"/api/sessions/{session_id}", json={"system_prompt": ""})
-        client.patch(f"/api/sessions/{session_id}", json={"title": "only a title"})
         client.patch(f"/api/sessions/{session_id}", json={"expressions": True})
         client.patch(f"/api/sessions/{other}", json={"model": "second-model:7b"})
     assert bot.settings_changes == [

@@ -182,7 +182,6 @@ class SessionPatch(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    title: str = Field(default=None, max_length=200)
     model: str = Field(default=None, min_length=1, max_length=200)
     voice: str = Field(default=None, min_length=1, max_length=200)
     system_prompt: str = Field(default=None, max_length=20000)
@@ -324,9 +323,8 @@ def create_app(
         store = store_of(request)
         session = await store.update_session(session_id, **changes)
         call = active_call(session_id)
-        settings = {k: v for k, v in changes.items() if k != "title"}
-        if call and settings:
-            await call.update_settings(settings)
+        if call and changes:
+            await call.update_settings(changes)
         messages = await store.messages(session_id)
         return {**with_call_state(session), "messages": messages}
 

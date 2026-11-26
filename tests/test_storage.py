@@ -21,7 +21,7 @@ def test_fresh_database_gets_the_schema(tmp_path):
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
     assert columns == {
-        "id", "title", "created_at", "updated_at", "model", "voice", "system_prompt",
+        "id", "created_at", "updated_at", "model", "voice", "system_prompt",
         "summary", "summary_upto", "expressions",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
@@ -108,20 +108,24 @@ async def test_messages_keep_order_role_model_and_interruption(store):
         await store.add_message(sid, "system", "nope")
 
 
-async def test_first_user_message_titles_the_session(store):
+async def test_the_last_message_is_the_title(store):
     session = await store.create_session("m", "v", "p")
+    other = await store.create_session("m", "v", "p")
     assert session["title"] is None
-    await store.add_message(session["id"], "assistant", "Hi, how can I help?", model="m")
     await store.add_message(session["id"], "user", "Tell me  about\nthe moon")
-    await store.add_message(session["id"], "user", "Something else")
     assert (await store.get_session(session["id"]))["title"] == "Tell me about the moon"
+    await store.add_message(session["id"], "assistant", "It is " + "very " * 20, model="m")
+    title = (await store.get_session(session["id"]))["title"]
+    assert title.startswith("It is very") and title.endswith("very…")
+    assert (await store.latest_session())["title"] == title
+    listed = {s["id"]: s["title"] for s in await store.list_sessions()}
+    assert listed == {session["id"]: title, other["id"]: None}
 
 
-async def test_set_title_is_not_overwritten(store):
+async def test_title_cannot_be_set(store):
     session = await store.create_session("m", "v", "p")
-    await store.update_session(session["id"], title="Mine")
-    await store.add_message(session["id"], "user", "hello")
-    assert (await store.get_session(session["id"]))["title"] == "Mine"
+    with pytest.raises(ValueError):
+        await store.update_session(session["id"], title="Mine")
 
 
 def test_auto_title_truncates_at_a_word():
@@ -219,9 +223,8 @@ def test_version_1_database_is_rebuilt_with_its_data(tmp_path, monkeypatch):
             " VALUES (?, ?, 'user', 'hi', 't')",
             (mid, sid),
         )
-    columns = (
-        "id, title, created_at, updated_at, model, voice, system_prompt, summary, summary_upto"
-    )
+    # All but the title, which a later migration drops.
+    columns = "id, created_at, updated_at, model, voice, system_prompt, summary, summary_upto"
     before = conn.execute(f"SELECT {columns} FROM sessions ORDER BY id").fetchall()
     conn.close()
     monkeypatch.undo()
@@ -276,4 +279,31 @@ async def test_version_4_database_loses_the_silent_actions_setting(tmp_path, mon
     assert "silent_actions" not in session
     assert (session["model"], session["expressions"]) == ("m", True)
     assert [m["content"] for m in await s.messages(1)] == ["hi"]
+    s.close()
+
+
+async def test_version_5_database_loses_its_stored_titles(tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:5])
+    assert migrate(conn) == 5
+    for title in ("Set by hand", None):
+        conn.execute(
+            "INSERT INTO sessions (title, created_at, updated_at, model, voice, system_prompt)"
+            " VALUES (?, 'c', 'u', 'm', 'v', 'p')",
+            (title,),
+        )
+    for content in ("First", "Last"):
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, created_at)"
+            " VALUES (1, 'user', ?, 't')",
+            (content,),
+        )
+    conn.close()
+    monkeypatch.undo()
+
+    s = Storage(path)
+    assert s.version == len(MIGRATIONS)
+    assert [(x["id"], x["title"]) for x in await s.list_sessions()] == [(2, None), (1, "Last")]
+    assert [m["content"] for m in await s.messages(1)] == ["First", "Last"]
     s.close()

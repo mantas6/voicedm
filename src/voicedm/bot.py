@@ -230,7 +230,8 @@ class TurnRecorder:
     spoken (it sits after the output transport, which releases text as its audio
     plays) and whether it was interrupted. Event handlers run as separate tasks, so
     a lock keeps the writes in the order the turns finished. ``after_reply`` is called
-    once each reply has ended and been saved: between turns.
+    once each reply has ended and been saved: between turns. ``on_saved`` is called
+    after each message is saved, so the page can show the session's new title.
     """
 
     def __init__(
@@ -240,12 +241,14 @@ class TurnRecorder:
         llm_model: Callable[[], str],
         after_reply: Callable[[], None] | None = None,
         on_save_error: Callable[[], Awaitable[None]] | None = None,
+        on_saved: Callable[[], None] | None = None,
     ) -> None:
         self.store = store
         self.session_id = session_id
         self._llm_model = llm_model
         self._after_reply = after_reply
         self._on_save_error = on_save_error
+        self._on_saved = on_saved
         self._reply_model: str | None = None
         self._lock = asyncio.Lock()
 
@@ -286,6 +289,9 @@ class TurnRecorder:
                 logger.exception(f"Session {self.session_id}: could not save a {role} message")
                 if self._on_save_error:
                     await self._on_save_error()
+                return
+            if self._on_saved:
+                self._on_saved()
 
 
 def settings_frames(changes: dict[str, Any]) -> list[Frame]:
@@ -511,6 +517,8 @@ class Bot:
             lambda: llm.settings.model,
             after_reply=memory.request_fold,
             on_save_error=save_failed,
+            # The page reloads the session list then: the title is the last message.
+            on_saved=lambda: send({"type": "saved"}),
         ).attach(aggregators)
 
         output = transport.output()

@@ -94,8 +94,9 @@ pkgs.testers.runNixOSTest {
         created = send("POST", "/api/sessions", {})
         assert created["model"] == "stub-model:latest", created
         assert created["voice"] == "stub-voice.wav", created
-        send("PATCH", f"/api/sessions/{created['id']}", {"title": "VM test"})
-        assert get(f"/api/sessions/{created['id']}")["title"] == "VM test"
+        assert created["title"] is None, created  # no messages yet
+        send("PATCH", f"/api/sessions/{created['id']}", {"system_prompt": "VM test"})
+        assert get(f"/api/sessions/{created['id']}")["system_prompt"] == "VM test"
         server.succeed("test -s /var/lib/voicedm/voicedm.db")
 
     with subtest("the page is served"):
@@ -122,6 +123,8 @@ pkgs.testers.runNixOSTest {
         server.fail("journalctl -u voicedm | grep -E 'Traceback|huggingface.co'")
         server.succeed("systemctl restart voicedm")
         server.wait_for_open_port(8780)
-        assert get("/api/sessions")[0]["title"] == "VM test"
+        stored = get("/api/sessions")[0]
+        assert stored["system_prompt"] == "VM test", stored
+        assert stored["title"] == "Paris is the capital of France.", stored  # last message
   '';
 }

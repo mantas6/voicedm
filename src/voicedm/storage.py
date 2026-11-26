@@ -18,7 +18,7 @@ from typing import Any, TypeVar
 T = TypeVar("T")
 
 DB_NAME = "voicedm.db"
-TITLE_LENGTH = 60  # characters of the first user utterance used as a session title
+TITLE_LENGTH = 60  # characters of the last message shown as a session title
 
 # Each entry upgrades the schema by one version; append new ones, never edit old ones.
 MIGRATIONS: list[str] = [
@@ -80,9 +80,20 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions DROP COLUMN silent_actions;
     """,
+    # A session's title is its last message, worked out when it is read.
+    """
+    ALTER TABLE sessions DROP COLUMN title;
+    """,
 ]
 
-SESSION_FIELDS = ("title", "model", "voice", "system_prompt", "expressions")
+SESSION_FIELDS = ("model", "voice", "system_prompt", "expressions")
+
+# A session's columns (``s``) with its last message, from which its title is made.
+# Worked out on each read rather than stored, so it never goes stale.
+SESSION_COLUMNS = (
+    "s.*, (SELECT m.content FROM messages m WHERE m.session_id = s.id"
+    " ORDER BY m.id DESC LIMIT 1) AS last_message"
+)
 
 
 def now() -> str:
@@ -91,7 +102,7 @@ def now() -> str:
 
 
 def auto_title(text: str) -> str:
-    """A session title from the first thing the user said."""
+    """A session title from a message: its start, cut at a word."""
     text = " ".join(text.split())
     if len(text) <= TITLE_LENGTH:
         return text
@@ -99,7 +110,9 @@ def auto_title(text: str) -> str:
 
 
 def session_from(row: sqlite3.Row) -> dict:
-    return {**dict(row), "expressions": bool(row["expressions"])}
+    session = dict(row)
+    title = auto_title(session.pop("last_message") or "") or None
+    return {**session, "title": title, "expressions": bool(row["expressions"])}
 
 
 def migrate(conn: sqlite3.Connection) -> int:
@@ -154,7 +167,9 @@ class Storage:
     # -- sessions --
 
     def _get_session(self, session_id: int) -> dict | None:
-        row = self._conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        row = self._conn.execute(
+            f"SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id = ?", (session_id,)
+        ).fetchone()
         return session_from(row) if row else None
 
     def _create_session(
@@ -190,8 +205,9 @@ class Storage:
 
     def _list_sessions(self) -> list[dict]:
         rows = self._conn.execute(
-            "SELECT s.*, (SELECT count(*) FROM messages m WHERE m.session_id = s.id)"
-            " AS message_count FROM sessions s ORDER BY s.updated_at DESC, s.id DESC"
+            f"SELECT {SESSION_COLUMNS}, (SELECT count(*) FROM messages m"
+            " WHERE m.session_id = s.id) AS message_count"
+            " FROM sessions s ORDER BY s.updated_at DESC, s.id DESC"
         )
         return [session_from(row) for row in rows]
 
@@ -203,7 +219,8 @@ class Storage:
 
         def latest() -> dict | None:
             row = self._conn.execute(
-                "SELECT * FROM sessions ORDER BY updated_at DESC, id DESC LIMIT 1"
+                f"SELECT {SESSION_COLUMNS} FROM sessions s"
+                " ORDER BY s.updated_at DESC, s.id DESC LIMIT 1"
             ).fetchone()
             return session_from(row) if row else None
 
@@ -215,8 +232,8 @@ class Storage:
         return await self._run(self._create_session, model, voice, system_prompt, expressions)
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
-        """Change some of title, model, voice, system prompt and expressions. None if no
-        such session."""
+        """Change some of model, voice, system prompt and expressions. None if no such
+        session."""
         return await self._run(self._update_session, session_id, changes)
 
     async def delete_session(self, session_id: int) -> bool:
@@ -242,7 +259,7 @@ class Storage:
         if role not in ("user", "assistant"):
             raise ValueError(f"invalid role {role!r}")
         stamp = now()
-        with self._conn:  # one transaction: message, session timestamp and title
+        with self._conn:  # one transaction: the message and the session timestamp
             self._conn.execute("BEGIN")
             cursor = self._conn.execute(
                 "INSERT INTO messages (session_id, role, content, model, interrupted, created_at)"
@@ -252,11 +269,6 @@ class Storage:
             self._conn.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?", (stamp, session_id)
             )
-            if role == "user":
-                self._conn.execute(
-                    "UPDATE sessions SET title = ? WHERE id = ? AND title IS NULL",
-                    (auto_title(content), session_id),
-                )
         row = self._conn.execute("SELECT * FROM messages WHERE id = ?", (cursor.lastrowid,))
         message = dict(row.fetchone())
         return {**message, "interrupted": bool(message["interrupted"])}
@@ -289,6 +301,6 @@ class Storage:
         model: str | None = None,
         interrupted: bool = False,
     ) -> dict:
-        """Append a message and mark the session as used; the first user message titles
-        an untitled session."""
+        """Append a message and mark the session as used; it is now the session's
+        title."""
         return await self._run(self._add_message, session_id, role, content, model, interrupted)

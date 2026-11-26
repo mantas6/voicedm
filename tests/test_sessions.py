@@ -80,7 +80,7 @@ def test_get_session_with_messages():
         )
         body = client.get(f"/api/sessions/{session['id']}").json()
         listed = client.get("/api/sessions").json()
-    assert body["title"] == "Hello there"
+    assert body["title"] == listed[0]["title"] == "Hi"  # the last message
     assert [(m["role"], m["content"], m["model"], m["interrupted"]) for m in body["messages"]] == [
         ("user", "Hello there", None, False),
         ("assistant", "Hi", "first-model:latest", True),
@@ -104,18 +104,18 @@ def test_get_session_shows_the_summary():
 def test_unknown_session_is_not_found():
     with client_for() as client:
         assert client.get("/api/sessions/7").status_code == 404
-        assert client.patch("/api/sessions/7", json={"title": "x"}).status_code == 404
+        assert client.patch("/api/sessions/7", json={"model": "x"}).status_code == 404
 
 
 def test_patch_changes_fields_and_keeps_others():
     with client_for() as client:
         session = client.post("/api/sessions").json()
         response = client.patch(
-            f"/api/sessions/{session['id']}", json={"title": "Moon chat", "system_prompt": ""}
+            f"/api/sessions/{session['id']}", json={"voice": "Beta.wav", "system_prompt": ""}
         )
         assert response.status_code == 200
         body = response.json()
-        assert body["title"] == "Moon chat"
+        assert body["voice"] == "Beta.wav"
         assert body["system_prompt"] == ""  # empty is a real value, not "use the default"
         assert body["model"] == session["model"]
         assert client.get(f"/api/sessions/{session['id']}").json()["system_prompt"] == ""
@@ -141,10 +141,9 @@ def test_patch_rejects_bad_fields():
             {"voice": ""},
             {"model": None},
             {"system_prompt": None},
-            {"title": None},
             {"summary": "x"},
             {"model": 3},
-            {"title": "x" * 201},
+            {"title": "x"},  # the title is the last message, not a setting
             {"expressions": None},
             {"expressions": "yes"},
             {"expressions": 1},
