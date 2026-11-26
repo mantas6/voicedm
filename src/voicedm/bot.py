@@ -524,8 +524,9 @@ class Bot:
             lambda: server,
             lambda: context_size,
         )
-        # The budget follows the context window and the system instruction.
-        memory = CallMemory(store, session, context, llm, summarise)
+        # The budget follows the context window and the system instruction; the page
+        # is told when a fold starts, ends and is switched in.
+        memory = CallMemory(store, session, context, llm, summarise, notify=send)
 
         @llm.event_handler("on_context_changed")
         async def on_context_changed(llm) -> None:

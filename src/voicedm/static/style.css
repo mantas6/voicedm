@@ -524,10 +524,23 @@ textarea {
   min-width: 0;
 }
 
-#status {
+#status,
+.status-note {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* What compaction adds to the state: beside it, or below it on a phone. */
+.status-note {
+  color: var(--muted);
+}
+
+@media (max-width: 720px) {
+  .status-note {
+    display: block;
+    font-size: 0.75rem;
+  }
 }
 
 .dot {

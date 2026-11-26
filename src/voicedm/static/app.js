@@ -74,6 +74,12 @@ const state = {
   reconnect: null, // { attempt, timer } while reconnecting after a dropped call
   warming: null, // { since, pending: [...] } while upstreams warm up
   warmTimer: null,
+  // Compaction: the server folds older messages into the summary while the call goes
+  // on. A reply asked for meanwhile waits for it, and the reply that waited and the
+  // first one after the switch are slow, as the model reads the conversation again.
+  compacting: false, // a fold is running
+  rereading: false, // the reply being waited for is slow because of a fold
+  rereadNext: false, // the next reply asked for will be
   health: null, // last /api/health answer
   healthTimer: null,
   notices: new Map(), // key -> { kind, text }
@@ -157,6 +163,8 @@ const UPSTREAM_NAMES = { ollama: "the language model", chatterbox: "the voice" }
 function setCallState(name, text) {
   clearTimeout(state.listenTimer);
   state.listenTimer = null;
+  // "Re-reading" belongs to one thinking phase: any change of state ends it.
+  if (name !== "thinking" || state.callState !== "thinking") state.rereading = false;
   state.callState = name;
   state.statusText = text ?? null;
   els.dot.dataset.state = name;
@@ -168,6 +176,12 @@ function setCallState(name, text) {
 function renderStatus() {
   const name = state.callState;
   let text = state.statusText ?? STATUS_TEXT[name] ?? name;
+  // Compaction is added to the state, never shown instead of it.
+  let note = null;
+  if (!state.statusText && ["listening", "thinking", "speaking"].includes(name)) {
+    if (state.compacting) note = "(compacting)";
+    else if (name === "thinking" && state.rereading) note = "(re-reading)";
+  }
   const warming = state.warming;
   if (warming && ["warming", "listening", "thinking"].includes(name)) {
     const seconds = Math.round((Date.now() - warming.since) / 1000);
@@ -176,6 +190,8 @@ function renderStatus() {
     else text += ` · warming up ${what} (${seconds}s)`;
   }
   els.status.textContent = text;
+  // On a phone it goes on a line of its own, so the state itself is never cut off.
+  if (note) els.status.append(el("span", "status-note", ` ${note}`));
 }
 
 function setWarming(pending) {
@@ -740,6 +756,23 @@ function renderTranscript() {
   scrollTranscript();
 }
 
+// A fold of the call's session stored a new summary: show it in place, kept open if
+// it was open, without touching the transcript below it.
+function showSummary(call, summary, upto) {
+  if (state.session?.id !== call.sessionId) return;
+  state.session.summary = summary;
+  state.session.summary_upto = upto;
+  const old = els.transcript.querySelector(".memory");
+  const node = summaryNode(summary);
+  if (old) {
+    node.querySelector("details").open = old.querySelector("details").open;
+    old.replaceWith(node);
+  } else {
+    removeEmptyHint();
+    els.transcript.prepend(node);
+  }
+}
+
 // What the bot remembers of the messages folded out of its context; the messages
 // themselves are all still listed.
 function summaryNode(text) {
@@ -885,15 +918,23 @@ function onServerMessage(call, event) {
       break;
     case "bot-llm-started":
       botReply().llmActive = true;
+      // The first request after the switch to a new summary.
+      if (state.rereadNext) {
+        state.rereadNext = false;
+        setRereading(true);
+      }
       break;
     case "bot-llm-text": {
       const reply = botReply();
       reply.generated += data.text ?? "";
       renderBotReply(reply);
+      // The conversation has been read: the reply is under way.
+      if (reply.generated) setRereading(false);
       break;
     }
     case "bot-llm-stopped":
       if (state.live.bot) state.live.bot.llmActive = false;
+      setRereading(false);
       if (state.callState === "speaking" && !replyInProgress()) scheduleListening();
       break;
     case "bot-tts-text": {
@@ -919,9 +960,54 @@ function onServerMessage(call, event) {
   }
 }
 
-// The server's own messages: warm-up progress, errors, and why it ended a call.
+function setRereading(on) {
+  if (state.rereading === on) return;
+  state.rereading = on;
+  renderStatus();
+}
+
+// Thinking, and no text of the reply has come yet.
+function awaitingReply() {
+  return state.callState === "thinking" && !state.live?.bot?.generated;
+}
+
+// A fold started, ended or was switched into the call (see `state.compacting`).
+function onCompaction(call, data) {
+  switch (data.state) {
+    case "started":
+      state.compacting = true;
+      break;
+    case "done":
+    case "failed":
+      state.compacting = false;
+      // A reply that waited for the fold now reads the whole conversation again.
+      if (awaitingReply()) state.rereading = true;
+      if (data.state === "done") showSummary(call, data.summary, data.summary_upto);
+      break;
+    case "switched":
+      // The switch waits for a request under way, so a reply awaited now was asked
+      // for after it; otherwise the next one is.
+      if (awaitingReply() && state.live?.bot) state.rereading = true;
+      else state.rereadNext = true;
+      break;
+  }
+  renderStatus();
+}
+
+// Forget a fold with the call it ran in: a new call tells of its own.
+function resetCompaction() {
+  state.compacting = false;
+  state.rereading = false;
+  state.rereadNext = false;
+}
+
+// The server's own messages: warm-up progress, compaction, errors, and why it ended
+// a call.
 function onAppMessage(call, data) {
   switch (data.type) {
+    case "compaction":
+      onCompaction(call, data);
+      break;
     case "warmup":
       if (data.state === "warming") {
         setWarming(data.pending ?? ["ollama", "chatterbox"]);
@@ -1005,6 +1091,7 @@ async function call() {
     if (key.startsWith("call") || key === "warmup") setNotice(key);
   }
   els.call.disabled = true;
+  resetCompaction();
   setCallState("connecting");
   state.live = newLive();
   state.call = { sessionId: state.session.id, pcId: null };
@@ -1118,6 +1205,7 @@ function dropped(call, why = "Connection lost") {
   if (state.pc === peer) state.pc = null;
   peer?.close();
   finishBotReply(true);
+  resetCompaction();
   setWarming([]);
   els.remote.srcObject = null;
   why = why.replace(/[.\s]+$/, "");
@@ -1213,6 +1301,7 @@ function endCall(message = "Call ended", stateName = "idle") {
   }
   finishBotReply(true);
   state.live = null;
+  resetCompaction();
   setWarming([]);
   els.remote.srcObject = null;
   setCallState(stateName, message);

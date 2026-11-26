@@ -369,9 +369,20 @@ prompt, so the prompt layout is designed to keep that start stable:
   the summary was written stay. If Ollama serves one request at a time
   (`OLLAMA_NUM_PARALLEL=1`), a turn that starts during a summarisation still queues
   behind it inside Ollama.
+- **What the page is told:** the server sends `{"type": "compaction", "state":
+  "started"}` when a fold is due and its summary request is about to go out (not when
+  folding is only checked), then `{"type": "compaction", "state": "done", "summary":
+  ..., "summary_upto": id}` once the new summary is stored, or `{"type": "compaction",
+  "state": "failed"}`, and `{"type": "compaction", "state": "switched"}` once the LLM
+  service uses the new summary (a refused switch sends nothing). A fold cancelled
+  with the call sends nothing more. These explain the slow turns around a fold: a turn
+  waits behind the summary request, and the turn that waited and the first turn after
+  the switch are slow because Ollama reads the conversation from the start again (the
+  summary request displaced its cache, then the start of the prompt changed).
 - **Failures** (Ollama down, timeout after `VOICEDM_SUMMARY_TIMEOUT`, empty summary)
   are logged and change nothing, neither the context nor the database; the fold is
-  tried again after the next reply. The call carries on regardless.
+  tried again after the next reply. The call carries on regardless; the page hears
+  `failed`.
 - Changing the system prompt or model also invalidates the cache. That is expected and
   only costs the next turn.
 - A new call starts from the summary and the messages after `summary_upto`
@@ -379,7 +390,9 @@ prompt, so the prompt layout is designed to keep that start stable:
   call would start from (apart from transcript whitespace).
 
 `GET /api/sessions/{id}` returns `summary` and `summary_upto`; the page shows the
-summary as a collapsed "Earlier conversation summary" block above the history.
+summary as a collapsed "Earlier conversation summary" block above the history. During
+a call the block is replaced in place (kept open if it was) or added when a fold's
+`done` message brings a new summary; the folded messages stay listed below it.
 
 The summary prompt is a config value; the budget follows each session's context size.
 
@@ -462,6 +475,18 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   Delete (after a confirmation).
 - Call / Hang up button with state: connecting, warming up, listening, thinking,
   speaking.
+- Compaction (see Memory) is added to the state, never shown instead of it, and the
+  state dot keeps showing the state: while a fold runs, "Listening (compacting)",
+  "Thinking… (compacting)" and "Speaking (compacting)". "Thinking… (re-reading)"
+  marks a reply that is slow because the model reads the conversation again: it is
+  set when a fold ends (`done` or `failed`) while a reply is awaited (thinking, none
+  of its text yet), and for the first reply request (`bot-llm-started`) after
+  `switched`, or the one awaited when `switched` arrives if its request has started
+  without text (the switch waits for a request under way, so that one came after it).
+  It ends with the first text of that reply, the end of the request, or any change of
+  state. On a phone the addition goes on a second, smaller line. A hang-up, a
+  server-side end, a drop and a new call forget a running fold; a reconnected call
+  sends `started` again if it folds.
 - Live transcript, plus history loaded from the API. The bot's reply shows as the LLM
   generates it (`bot-llm-text`), muted until each sentence is reported spoken
   (`bot-tts-text`); after a call the page reloads the stored messages.

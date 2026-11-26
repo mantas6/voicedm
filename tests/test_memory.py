@@ -213,7 +213,8 @@ class FakeLLM:
         self.summaries: list[str] = []
 
     async def queue_frame(self, frame) -> None:
-        if apply_fold(frame):
+        frame.applied = apply_fold(frame)
+        if frame.applied:
             self.summaries.append(frame.summary)
         frame.done.set()
 
@@ -245,7 +246,7 @@ async def add(store: Storage, sid: int, role: str, text: str, interrupted: bool 
     return await store.add_message(sid, role, text, model=model, interrupted=interrupted)
 
 
-async def setup_memory(store, summarise, budget, exchanges=2):
+async def setup_memory(store, summarise, budget, exchanges=2, told=None):
     session = await store.create_session("m", "v", "p")
     sid = session["id"]
     for i in range(exchanges):
@@ -254,7 +255,16 @@ async def setup_memory(store, summarise, budget, exchanges=2):
     session = await store.get_session(sid)
     context = LLMContext(messages=build_context(session, await store.messages(sid)))
     llm = FakeLLM()
-    return CallMemory(store, session, context, llm, summarise, lambda: budget), context, llm
+    memory = CallMemory(
+        store,
+        session,
+        context,
+        llm,
+        summarise,
+        lambda: budget,
+        notify=None if told is None else told.append,
+    )
+    return memory, context, llm
 
 
 async def test_under_budget_does_not_summarise(store):
@@ -396,3 +406,78 @@ async def test_summariser_asks_the_call_s_current_model_server_and_context_size(
         ("gpu.test", "big:70b", {"num_ctx": 8192}),
         ("cpu.test", "small:1b", {"num_ctx": 4096}),
     ]
+
+
+# -- what the page is told --
+
+
+def states(told: list[dict]) -> list[str]:
+    assert {m["type"] for m in told} <= {"compaction"}
+    return [m["state"] for m in told]
+
+
+async def test_a_fold_tells_the_page_it_started_ended_and_was_switched_in(store):
+    told: list[dict] = []
+
+    async def summarise(previous, messages):
+        # The page hears of the fold before the summary request goes out.
+        assert states(told) == ["started"]
+        return "Asked two things."
+
+    memory, context, llm = await setup_memory(store, summarise, budget=97, told=told)
+    assert await memory.fold()
+    stored = await store.messages(memory.session_id)
+    assert told == [
+        {"type": "compaction", "state": "started"},
+        {
+            "type": "compaction",
+            "state": "done",
+            "summary": "Asked two things.",
+            "summary_upto": stored[1]["id"],
+        },
+        {"type": "compaction", "state": "switched"},
+    ]
+
+
+async def test_no_message_when_no_fold_is_due(store):
+    told: list[dict] = []
+    memory, context, llm = await setup_memory(store, Summariser(), budget=98, told=told)
+    assert not await memory.fold()
+    assert told == []
+
+
+async def test_a_failed_summary_tells_the_page_and_the_retry_starts_over(store):
+    told: list[dict] = []
+    summarise = Summariser(UpstreamError("Ollama is down"), "Recovered.")
+    memory, context, llm = await setup_memory(store, summarise, budget=97, told=told)
+    assert not await memory.fold()
+    assert states(told) == ["started", "failed"]
+    assert await memory.fold()
+    assert states(told) == ["started", "failed", "started", "done", "switched"]
+
+
+async def test_a_refused_switch_is_not_reported_as_switched(store):
+    told: list[dict] = []
+
+    async def summarise(previous, messages):
+        context.set_messages(context.messages[1:])  # the context changed under the fold
+        return "S"
+
+    memory, context, llm = await setup_memory(store, summarise, budget=97, told=told)
+    assert await memory.fold()
+    assert llm.summaries == []
+    # Stored, so the page shows the new summary; the call itself did not switch.
+    assert states(told) == ["started", "done"]
+
+
+async def test_a_fold_cancelled_with_the_call_sends_nothing_more(store):
+    told: list[dict] = []
+
+    async def summarise(previous, messages):
+        await asyncio.Event().wait()
+
+    memory, context, llm = await setup_memory(store, summarise, budget=97, told=told)
+    memory.request_fold()
+    await asyncio.sleep(0.05)
+    await memory.close()
+    assert states(told) == ["started"]

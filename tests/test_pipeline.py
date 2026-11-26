@@ -200,6 +200,7 @@ class Call:
         )
         self.context = LLMContext(messages=build_context(session, history))
         self.saved = 0
+        self.told: list[dict] = []  # what the memory told the page
         # Without a fixed budget, the one derived from the context size.
         self.memory = CallMemory(
             store,
@@ -208,6 +209,7 @@ class Call:
             self.llm,
             summarise or self._no_summary,
             None if budget is None else lambda: budget,
+            notify=self.told.append,
         )
 
         @self.llm.event_handler("on_context_changed")
@@ -699,11 +701,15 @@ async def test_fold_finishing_during_a_turn_switches_after_it(store):
         await eventually(folded)
         assert (await store.get_session(sid))["summary_upto"] == history[1]["id"]
         await asyncio.sleep(0.2)
-        # The turn in flight keeps the old context until its answer is done.
+        # The turn in flight keeps the old context until its answer is done...
         assert call.context.messages[0]["content"] == "Earlier question"
+        # ...so the page has heard that the fold ended, not that it was switched in.
+        assert [m["state"] for m in call.told] == ["started", "done"]
+        assert call.told[1]["summary"] == "S1"
         hold.set()
         await call.wait_for_messages(6)
         await call.memory.wait()
+        assert [m["state"] for m in call.told] == ["started", "done", "switched"]
         await call.say("And birds?")
         messages = await call.wait_for_messages(8)
 

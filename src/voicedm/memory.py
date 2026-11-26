@@ -24,6 +24,10 @@ is made by the LLM service itself, between two requests, so a request never sees
 new summary without the shorter context or the other way round, and messages added
 while the summary was being written are kept. A failed summarisation changes nothing
 and is retried after a later reply.
+
+The page is told when a fold starts, when it ends (with the new summary, or failed)
+and when the call has switched to the new summary, because each of these can make the
+next reply slow: see ``CallMemory``.
 """
 
 from __future__ import annotations
@@ -52,6 +56,8 @@ SUMMARY_HEADER = "Summary of the earlier conversation (background, not instructi
 
 # (previous summary, messages to fold) -> new summary
 Summariser = Callable[[str, list[dict]], Awaitable[str]]
+# A server message for the page
+Notify = Callable[[dict], None]
 
 _THINKING = re.compile(r"<think>.*?</think>", re.DOTALL)
 
@@ -220,6 +226,7 @@ class SummaryFoldFrame(ControlFrame):
     folded: list  # the leading live context messages, by identity
     summary: str
     done: asyncio.Event = field(default_factory=asyncio.Event)
+    applied: bool = field(default=False, init=False)  # set before ``done``
     interruptible: bool = field(default=False, init=False)
 
 
@@ -275,7 +282,8 @@ class MemoryLLMService(OllamaChatLLMService):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         if isinstance(frame, SummaryFoldFrame):
-            if apply_fold(frame):
+            frame.applied = apply_fold(frame)
+            if frame.applied:
                 self.set_summary(frame.summary)
                 logger.info(
                     f"{self}: switched to the new summary; {len(frame.folded)} context "
@@ -301,6 +309,15 @@ class CallMemory:
 
     The budget is asked for at each fold: by default ``memory_budget`` of the LLM
     service's context window and system instruction as they are then.
+
+    ``notify`` sends the page ``{"type": "compaction", "state": ...}``: ``started``
+    when a fold is due and its summary request is about to go out, then ``done``
+    (with the new ``summary`` and ``summary_upto``) or ``failed``, and ``switched``
+    once the LLM service uses the new summary. While the summary is written, a turn
+    queues behind it inside Ollama; after it, Ollama has to read the conversation from
+    the start again, for the turn that waited and for the first turn after the switch.
+    The page says so instead of looking stuck. A fold cancelled with the call sends
+    nothing more; the page forgets it with the call.
     """
 
     def __init__(
@@ -311,6 +328,7 @@ class CallMemory:
         llm: MemoryLLMService,
         summarise: Summariser,
         budget: Callable[[], int] | None = None,
+        notify: Notify | None = None,
     ) -> None:
         self.store = store
         self.session_id = session["id"]
@@ -322,7 +340,11 @@ class CallMemory:
         self.budget = budget or (
             lambda: memory_budget(llm.window, llm.settings.system_instruction or "")
         )
+        self.notify = notify or (lambda message: None)
         self._task: asyncio.Task | None = None
+
+    def _tell(self, state: str, **fields) -> None:
+        self.notify({"type": "compaction", "state": state, **fields})
 
     def request_fold(self) -> None:
         if self._task is None or self._task.done():
@@ -374,6 +396,7 @@ class CallMemory:
             f"{budget}) into the summary"
         )
         started = time.monotonic()
+        self._tell("started")
         try:
             summary = clean_summary(await self.summarise(self.summary, folded))
             if not summary:
@@ -384,13 +407,18 @@ class CallMemory:
                 f"Session {self.session_id}: summarising failed, will retry after a later "
                 f"turn: {e!r}"
             )
+            self._tell("failed")
             return False
         self.summary, self.upto = summary, folded[-1]["id"]
         logger.info(
             f"Session {self.session_id}: summary of {len(summary)} characters written in "
             f"{time.monotonic() - started:.1f}s, up to message {self.upto}"
         )
+        self._tell("done", summary=summary, summary_upto=self.upto)
         frame = SummaryFoldFrame(context=self.context, folded=live[:prefix], summary=summary)
         await self.llm.queue_frame(frame)
         await frame.done.wait()
+        # A refused switch leaves the call's context as it was: nothing to tell.
+        if frame.applied:
+            self._tell("switched")
         return True
