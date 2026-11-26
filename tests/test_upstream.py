@@ -11,9 +11,38 @@ TAGS = {"models": [{"name": "first-model:latest"}, {"name": "second-model:7b"}]}
 VOICES = {"status": "ok", "voices": ["Alpha.wav", "Beta.wav"]}
 
 
-def make(handler, tts_timeout: float = 5.0) -> tuple[Upstreams, httpx.AsyncClient]:
+ONE = {"ollama.test": "http://ollama.test"}
+# Three Ollama servers: two with models, and one that is down.
+THREE = {
+    "gpu.test:11434": "http://gpu.test:11434",
+    "cpu.test:11434": "http://cpu.test:11434",
+    "down.test:11434": "http://down.test:11434",
+}
+GPU_TAGS = {"models": [{"name": "big:70b"}, {"name": "shared:8b"}]}
+CPU_TAGS = {"models": [{"name": "shared:8b"}, {"name": "small:1b"}]}
+
+
+def make(
+    handler, tts_timeout: float = 5.0, servers: dict[str, str] = ONE
+) -> tuple[Upstreams, httpx.AsyncClient]:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return Upstreams("http://ollama.test", "http://tts.test", client, tts_timeout), client
+    return Upstreams(servers, "http://tts.test", client, tts_timeout), client
+
+
+def three_servers(request: httpx.Request) -> httpx.Response:
+    """The servers of ``THREE``: tags and a model check on each, nothing at down.test."""
+    tags = {"gpu.test": GPU_TAGS, "cpu.test": CPU_TAGS}.get(request.url.host)
+    if tags is None:
+        raise httpx.ConnectError("connection refused", request=request)
+    if request.url.path == "/api/tags":
+        return httpx.Response(200, json=tags)
+    names = [m["name"] for m in tags["models"]]
+    if json.loads(request.content)["model"] not in names:
+        return httpx.Response(404, json={"error": "model not found"})
+    if request.url.path == "/api/chat":
+        reply = {"message": {"role": "assistant", "content": f"from {request.url.host}"}}
+        return httpx.Response(200, json=reply)
+    return httpx.Response(200, json={"done": True})
 
 
 def fake_upstreams(request: httpx.Request) -> httpx.Response:
@@ -37,15 +66,51 @@ async def test_resolve_prefers_configured_values_without_asking():
 
     ups, client = make(handler)
     async with client:
-        assert await ups.resolve_model("my-model") == "my-model"
+        assert await ups.resolve_model("my-model") == ("my-model", "ollama.test")
         assert await ups.resolve_voice("my-voice.wav") == "my-voice.wav"
 
 
 async def test_resolve_falls_back_to_first_listed():
     ups, client = make(fake_upstreams)
     async with client:
-        assert await ups.resolve_model(None) == "first-model:latest"
+        assert await ups.resolve_model(None) == ("first-model:latest", "ollama.test")
         assert await ups.resolve_voice(None) == "Alpha.wav"
+
+
+async def test_resolve_model_finds_the_configured_default_on_its_server():
+    ups, client = make(three_servers, servers=THREE)
+    async with client:
+        assert await ups.resolve_model("small:1b") == ("small:1b", "cpu.test:11434")
+        assert await ups.resolve_model("shared:8b") == ("shared:8b", "gpu.test:11434")
+        # A default that no server has is still the default; its server is found
+        # when it is used.
+        assert await ups.resolve_model("gone:1b") == ("gone:1b", None)
+        # Without a default: the first model of the first server.
+        assert await ups.resolve_model(None) == ("big:70b", "gpu.test:11434")
+
+
+async def test_resolve_model_skips_servers_that_are_down():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "gpu.test":
+            raise httpx.ConnectError("connection refused", request=request)
+        return three_servers(request)
+
+    ups, client = make(handler, servers=THREE)
+    async with client:
+        assert await ups.resolve_model(None) == ("shared:8b", "cpu.test:11434")
+
+
+async def test_resolve_model_with_every_server_down():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    ups, client = make(handler, servers=THREE)
+    async with client:
+        # A configured default is taken as it is; its server is found when it is used.
+        assert await ups.resolve_model("my-model") == ("my-model", None)
+        with pytest.raises(UpstreamError) as failure:
+            await ups.resolve_model(None)
+    assert failure.value.kind == "unreachable"
 
 
 async def test_resolve_with_nothing_installed_fails():
@@ -172,10 +237,84 @@ async def test_chat_failures_raise_upstream_error():
                 await ups.chat("m", [], limit=5)
 
 
-async def test_check_installed():
+async def test_check_model_and_voice():
     ups, client = make(fake_upstreams)
     async with client:
-        assert await ups.check_installed("second-model:7b", "Beta.wav") is None
-        assert await ups.check_installed(None, None) is None
-        assert "gone:1b" in await ups.check_installed("gone:1b", None)
-        assert "Nobody.wav" in await ups.check_installed(None, "Nobody.wav")
+        assert await ups.check_model("second-model:7b", None) is None
+        assert await ups.check_model("second-model:7b", "ollama.test") is None
+        assert await ups.check_voice("Beta.wav") is None
+        assert await ups.check_model("gone:1b", None) == (
+            "The model “gone:1b” is not available on Ollama."
+        )
+        assert "Nobody.wav" in await ups.check_voice("Nobody.wav")
+
+
+async def test_check_model_on_the_server_it_was_picked_from():
+    ups, client = make(three_servers, servers=THREE)
+    async with client:
+        assert await ups.check_model("small:1b", "cpu.test:11434") is None
+        assert await ups.check_model("small:1b", "gpu.test:11434") == (
+            "The model “small:1b” is not available on gpu.test:11434."
+        )
+        # Without a server, any server that has it will do.
+        assert await ups.check_model("small:1b", None) is None
+        # A server that cannot be asked does not block the change.
+        assert await ups.check_model("small:1b", "down.test:11434") is None
+        assert await ups.check_model("gone:1b", None) is None  # down.test may have it
+
+
+async def test_list_all_models_keeps_the_servers_that_answer():
+    ups, client = make(three_servers, servers=THREE)
+    async with client:
+        listings = await ups.list_all_models()
+    assert list(listings) == list(THREE)  # in the configured order
+    assert listings["gpu.test:11434"] == ["big:70b", "shared:8b"]
+    assert listings["cpu.test:11434"] == ["shared:8b", "small:1b"]
+    assert isinstance(listings["down.test:11434"], UpstreamError)
+
+
+async def test_resolve_server():
+    ups, client = make(three_servers, servers=THREE)
+    async with client:
+        # A stored server that is configured is used as it is, even when down.
+        assert await ups.resolve_server("small:1b", "down.test:11434") == "down.test:11434"
+        # None stored (an older session), or one no longer configured: the first
+        # server that lists the model.
+        assert await ups.resolve_server("small:1b", None) == "cpu.test:11434"
+        assert await ups.resolve_server("shared:8b", "old.test:11434") == "gpu.test:11434"
+        # Nobody has it: the first server, whose error then explains.
+        assert await ups.resolve_server("gone:1b", None) == "gpu.test:11434"
+
+
+async def test_side_requests_go_to_the_named_server():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, request.url.path))
+        return three_servers(request)
+
+    ups, client = make(handler, servers=THREE)
+    async with client:
+        assert await ups.chat("small:1b", [], 5, "cpu.test:11434") == "from cpu.test"
+        assert await ups.warm_up_one("ollama", "small:1b", "cpu.test:11434") is None
+        message = await ups.warm_up_one("ollama", "small:1b", "gpu.test:11434")
+    assert seen == [
+        ("cpu.test", "/api/chat"),
+        ("cpu.test", "/api/generate"),
+        ("gpu.test", "/api/generate"),
+    ]
+    # With several servers, messages say which one.
+    assert message == (
+        "The model “small:1b” is not available on the language model server (Ollama) at "
+        "gpu.test:11434. Pick another in Settings."
+    )
+
+
+async def test_health_per_server():
+    ups, client = make(three_servers, servers=THREE)
+    async with client:
+        assert await ups.ollama_health() == {
+            "gpu.test:11434": True,
+            "cpu.test:11434": True,
+            "down.test:11434": False,
+        }

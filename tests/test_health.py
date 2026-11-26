@@ -8,7 +8,7 @@ from voicedm import upstream
 from voicedm.app import create_app
 from voicedm.config import Config
 
-CONFIG = Config(ollama_url="http://ollama.test", chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
 
 
 def client_for(handler) -> TestClient:
@@ -34,7 +34,12 @@ def test_both_upstreams_up():
         return httpx.Response(404)
 
     body = get_health(handler)
-    assert body == {"status": "ok", "upstreams": {"ollama": True, "chatterbox": True}, "call": None}
+    assert body == {
+        "status": "ok",
+        "upstreams": {"ollama": True, "chatterbox": True},
+        "ollama_servers": {"ollama.test": True},
+        "call": None,
+    }
     assert sorted(seen) == ["http://ollama.test/api/tags", "http://tts.test/v1/audio/voices"]
 
 
@@ -46,6 +51,7 @@ def test_unreachable_upstreams_reported_down():
     assert body == {
         "status": "ok",
         "upstreams": {"ollama": False, "chatterbox": False},
+        "ollama_servers": {"ollama.test": False},
         "call": None,
     }
 
@@ -70,10 +76,29 @@ def test_slow_upstream_times_out(monkeypatch):
 
     async def check() -> dict[str, bool]:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            ups = upstream.Upstreams(CONFIG.ollama_url, CONFIG.chatterbox_url, client)
-            return await asyncio.wait_for(ups.health(), timeout=2)
+            ups = upstream.Upstreams(CONFIG.ollama_servers, CONFIG.chatterbox_url, client)
+            upstreams, _ = await asyncio.wait_for(ups.health(), timeout=2)
+            return upstreams
 
     assert asyncio.run(check()) == {"ollama": True, "chatterbox": False}
+
+
+def test_ollama_is_up_while_any_server_answers():
+    config = Config(
+        ollama_urls=("http://gpu.test:11434", "http://cpu.test:11434"),
+        chatterbox_url="http://tts.test",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "gpu.test":
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, json={})
+
+    app = create_app(config, transport=httpx.MockTransport(handler), bot=FakeBot())
+    with TestClient(app) as client:
+        body = client.get("/api/health").json()
+    assert body["upstreams"] == {"ollama": True, "chatterbox": True}
+    assert body["ollama_servers"] == {"gpu.test:11434": False, "cpu.test:11434": True}
 
 
 def test_index_page_served():

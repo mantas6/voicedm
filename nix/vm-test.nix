@@ -1,5 +1,6 @@
 # NixOS VM test: the module on a server with its firewall on, fake Ollama and
-# Chatterbox next to it, and a client machine that checks the API and makes one real
+# Chatterbox next to it (two Ollama servers with a model each, and a third configured
+# one that is down), and a client machine that checks the API and makes one real
 # WebRTC call (Silero VAD and Whisper run on the server, so the hardened unit is
 # shown to run inference, not just to start).
 {
@@ -31,11 +32,11 @@ let
     espeak-ng -s 140 -w $out "What is the capital of France?"
   '';
 
-  stub = name: port: {
+  stub = name: port: args: {
     description = "Fake ${name} for the VM test";
     wantedBy = [ "multi-user.target" ];
     before = [ "voicedm.service" ];
-    serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${./upstream_stub.py} ${name} ${toString port}";
+    serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${./upstream_stub.py} ${name} ${toString port} ${args}";
   };
 in
 pkgs.testers.runNixOSTest {
@@ -46,13 +47,18 @@ pkgs.testers.runNixOSTest {
     services.voicedm = {
       enable = true;
       openFirewall = true;
-      ollamaUrl = "http://127.0.0.1:11434";
+      ollamaUrls = [
+        "http://127.0.0.1:11434"
+        "http://127.0.0.1:11435/"
+        "http://127.0.0.1:11439" # nothing listens here
+      ];
       chatterboxUrl = "http://127.0.0.1:8004";
       whisperModelPath = whisperTinyEn;
       environment.VOICEDM_TTS_TIMEOUT = 30;
     };
-    systemd.services.fake-ollama = stub "ollama" 11434;
-    systemd.services.fake-chatterbox = stub "chatterbox" 8004;
+    systemd.services.fake-ollama = stub "ollama" 11434 "";
+    systemd.services.fake-ollama-2 = stub "ollama" 11435 "second-model:latest";
+    systemd.services.fake-chatterbox = stub "chatterbox" 8004 "";
     networking.firewall.enable = true;
     virtualisation.memorySize = 2048;
     virtualisation.cores = 2;
@@ -80,24 +86,47 @@ pkgs.testers.runNixOSTest {
     server.wait_for_open_port(8780)
     client.wait_for_unit("multi-user.target")
 
-    with subtest("health reports both upstreams"):
+    with subtest("health reports the upstreams and each Ollama server"):
         health = get("/api/health")
         assert health == {
-            "status": "ok", "upstreams": {"ollama": True, "chatterbox": True}, "call": None
+            "status": "ok",
+            "upstreams": {"ollama": True, "chatterbox": True},
+            "ollama_servers": {
+                "127.0.0.1:11434": True, "127.0.0.1:11435": True, "127.0.0.1:11439": False
+            },
+            "call": None,
         }, health
 
-    with subtest("models and voices come through the proxy"):
-        assert get("/api/models") == ["stub-model:latest"], get("/api/models")
+    with subtest("models of every server and voices come through the proxy"):
+        models = get("/api/models")
+        assert [(m["server"], m["models"]) for m in models] == [
+            ("127.0.0.1:11434", ["stub-model:latest"]),
+            ("127.0.0.1:11435", ["second-model:latest"]),
+            ("127.0.0.1:11439", []),
+        ], models
+        assert [m["error"] for m in models[:2]] == [None, None], models
+        assert "Cannot reach" in models[2]["error"], models
         assert get("/api/voices") == ["stub-voice.wav"], get("/api/voices")
 
     with subtest("sessions are stored in the state directory"):
         created = send("POST", "/api/sessions", {})
         assert created["model"] == "stub-model:latest", created
+        assert created["ollama_server"] == "127.0.0.1:11434", created
         assert created["voice"] == "stub-voice.wav", created
         assert created["title"] is None, created  # no messages yet
         send("PATCH", f"/api/sessions/{created['id']}", {"system_prompt": "VM test"})
         assert get(f"/api/sessions/{created['id']}")["system_prompt"] == "VM test"
         server.succeed("test -s /var/lib/voicedm/voicedm.db")
+
+    with subtest("a model is picked on the second server"):
+        moved = send(
+            "PATCH",
+            f"/api/sessions/{created['id']}",
+            {"model": "second-model:latest", "ollama_server": "127.0.0.1:11435"},
+        )
+        assert (moved["model"], moved["ollama_server"]) == (
+            "second-model:latest", "127.0.0.1:11435"
+        ), moved
 
     with subtest("the page is served"):
         page = client.succeed("curl -sf http://server:8780/")
@@ -116,6 +145,11 @@ pkgs.testers.runNixOSTest {
         assert any("france" in text.lower() for text in user), messages
         assert bot == ["Paris is the capital of France."], messages
         server.succeed("journalctl -u voicedm | grep -q 'Turn timing (session'")
+        # The fake servers refuse models they do not have, so the answer came from
+        # the second one.
+        server.succeed(
+            "journalctl -u voicedm | grep -q 'model second-model:latest on 127.0.0.1:11435'"
+        )
 
     with subtest("the service ran hardened, without network access to Hugging Face"):
         print(server.succeed("systemd-analyze security voicedm.service"))

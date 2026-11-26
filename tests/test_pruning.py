@@ -13,7 +13,7 @@ from voicedm.app import create_app, prune_sessions
 from voicedm.config import Config
 from voicedm.storage import Storage, timestamp
 
-CONFIG = Config(ollama_url="http://ollama.test", chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
 NOW = datetime(2026, 6, 15, 12, 0, tzinfo=UTC)
 
 

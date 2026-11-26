@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from voicedm import app as app_module
 from voicedm.config import Config
 
-CONFIG = Config(ollama_url="http://ollama.test", chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
 
 
 def client() -> TestClient:

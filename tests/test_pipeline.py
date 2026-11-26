@@ -68,6 +68,7 @@ class ScriptedLLM(MemoryLLMService):
     async def _process_context(self, context: LLMContext) -> None:
         self.requests.append(
             {
+                "base_url": str(self._client.base_url),
                 "model": self.settings.model,
                 "system": self.settings.system_instruction,
                 "messages": [dict(m) for m in context.get_messages()],
@@ -364,6 +365,39 @@ async def test_settings_changes_apply_from_the_next_turn(store):
     assert [m["model"] for m in messages if m["role"] == "assistant"] == ["model-a", "model-b"]
 
 
+async def test_a_model_on_another_server_takes_the_call_there_from_the_next_turn(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    hold = asyncio.Event()
+    replies = [["One."], ["Two", hold, " more."], ["Three."]]
+    async with Call(store, session, [], replies) as call:
+        await call.say("First")
+        await call.wait_for_messages(2)
+        await call.say("Second")
+
+        async def answering() -> bool:
+            return len(call.llm.requests) == 2
+
+        await eventually(answering)
+        # Picked while a reply is being written: that reply stays on the old server.
+        changes = {"model": "model-b", "ollama_url": "http://cpu.example.lan:11434"}
+        await call.worker.queue_frames(settings_frames(changes))
+        await asyncio.sleep(0.1)
+        hold.set()
+        await call.wait_for_messages(4)
+        await call.say("Third")
+        messages = await call.wait_for_messages(6)
+    assert [(r["base_url"], r["model"]) for r in call.llm.requests] == [
+        ("http://ollama.test/v1/", "model-a"),
+        ("http://ollama.test/v1/", "model-a"),
+        ("http://cpu.example.lan:11434/v1/", "model-b"),
+    ]
+    assert [m["model"] for m in messages if m["role"] == "assistant"] == [
+        "model-a",
+        "model-a",
+        "model-b",
+    ]
+
+
 ACTED = ["*laughs*", " I can't", " believe it.", " *smiles*", " Well done.", " *sighs*"]
 ACTED_TEXT = "*laughs* I can't believe it. *smiles* Well done. *sighs*"
 
@@ -404,6 +438,10 @@ def test_settings_frames_only_for_changed_services():
     assert len(settings_frames({"voice": "v"})) == 1
     assert len(settings_frames({"model": "m", "system_prompt": "p"})) == 1
     assert len(settings_frames({"model": "m", "voice": "v"})) == 2
+    # A new server goes ahead of the model, so no request pairs one with the other's.
+    frames = settings_frames({"model": "m", "ollama_url": "http://cpu.example.lan:11434"})
+    assert [type(f).__name__ for f in frames] == ["OllamaServerFrame", "LLMUpdateSettingsFrame"]
+    assert frames[0].base_url == "http://cpu.example.lan:11434/v1"
 
 
 # -- summary memory --

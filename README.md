@@ -32,6 +32,10 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
 - All settings are `VOICEDM_*` environment variables, listed in the Configuration
   section of the [plan](docs/plan.md). Check the upstreams with
   `curl http://localhost:8780/api/health`.
+- Several Ollama servers can be listed, separated by commas
+  (`VOICEDM_OLLAMA_URL=http://gpu.example.lan:11434,http://localhost:11434`). The model
+  picker then groups the models by server (named by host and port), and each session
+  uses its model on the server it was picked from.
 - To run it as a service instead, use the NixOS module below.
 
 ## Development
@@ -102,7 +106,7 @@ Add the flake as an input of your system flake and import the module:
         {
           services.voicedm = {
             enable = true;
-            ollamaUrl = "http://ollama.example.lan:11434";
+            ollamaUrls = [ "http://ollama.example.lan:11434" ]; # one or more
             chatterboxUrl = "http://tts.example.lan:8004";
             openFirewall = true;
             # whisperModel = "small.en";

@@ -51,7 +51,13 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 from voicedm.config import Config
-from voicedm.memory import CallMemory, MemoryLLMService, build_context, ollama_summariser
+from voicedm.memory import (
+    CallMemory,
+    MemoryLLMService,
+    OllamaServerFrame,
+    build_context,
+    ollama_summariser,
+)
 from voicedm.storage import Storage
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.upstream import OLLAMA, UpstreamError, Upstreams, explain
@@ -298,8 +304,12 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     """Update-settings frames for changed session settings, to queue into a running call.
 
     The LLM and TTS services apply them when the frames reach them, between turns.
+    ``ollama_url`` (the base URL of the Ollama server a newly picked model is on) goes
+    ahead of the model, so no request pairs the new model with the old server.
     """
     frames: list[Frame] = []
+    if "ollama_url" in changes:
+        frames.append(OllamaServerFrame(base_url=f"{changes['ollama_url']}/v1"))
     llm: dict[str, str] = {}
     if "model" in changes:
         llm["model"] = changes["model"]
@@ -325,8 +335,9 @@ def load_whisper(config: Config) -> WhisperModel:
     )
 
 
-def explain_llm_error(error: ErrorFrame, model: str) -> str:
-    """A message for the page about a failed LLM request."""
+def explain_llm_error(error: ErrorFrame, model: str, service: str = OLLAMA) -> str:
+    """A message for the page about a failed LLM request to ``service`` (how the
+    Ollama server is named in messages)."""
     e = error.exception
     if isinstance(e, openai.APITimeoutError | TimeoutError):
         failure = UpstreamError(str(e), "timeout")
@@ -336,7 +347,7 @@ def explain_llm_error(error: ErrorFrame, model: str) -> str:
         failure = UpstreamError(str(e), "status", e.status_code, getattr(e, "message", "")[:200])
     else:
         return f"The language model failed: {error.error}"
-    return explain(failure, OLLAMA, model)
+    return explain(failure, service, model)
 
 
 # Sentences in a row that the TTS service failed to speak before a call is ended.
@@ -364,11 +375,13 @@ class ErrorReporter:
         tts: ChatterboxTTSService,
         report: Callable[[str, str], None],
         give_up: Callable[[str], None],
+        llm_service: Callable[[], str] = lambda: OLLAMA,
     ) -> None:
         self.llm = llm
         self.tts = tts
         self.report = report
         self.give_up = give_up
+        self.llm_service = llm_service  # names the call's Ollama server in messages
         self._gave_up = False
 
     def handle(self, frame: ErrorFrame) -> None:
@@ -380,7 +393,8 @@ class ErrorReporter:
                 self._gave_up = True
                 self.give_up(TTS_GAVE_UP)
         elif frame.processor is self.llm:
-            self.report("llm", explain_llm_error(frame, self.llm.settings.model))
+            model = self.llm.settings.model
+            self.report("llm", explain_llm_error(frame, model, self.llm_service()))
         else:
             self.report("other", f"Something went wrong: {frame.error}")
 
@@ -446,9 +460,12 @@ class Bot:
             raise RuntimeError(f"session {call.session_id} does not exist")
         history = await store.messages(call.session_id)
         model, voice = session["model"], session["voice"]
+        # The Ollama server the call's requests go to; a model picked mid-call on
+        # another server moves it.
+        server = await upstreams.resolve_server(model, session["ollama_server"])
         context = LLMContext(messages=build_context(session, history))
         logger.info(
-            f"Call {pc_id} on session {call.session_id}: model {model}, voice {voice}, "
+            f"Call {pc_id} on session {call.session_id}: model {model} on {server}, voice {voice}, "
             f"{len(history)} earlier messages, {len(context.messages)} of them after the "
             f"summary ({len(session['summary'])} characters)"
         )
@@ -478,7 +495,7 @@ class Bot:
         # The system instruction is the session's system prompt plus its summary.
         llm = MemoryLLMService(
             summary=session["summary"],
-            base_url=f"{config.ollama_url}/v1",
+            base_url=f"{upstreams.ollama_url(server)}/v1",
             settings=OLLamaLLMService.Settings(
                 model=model, system_instruction=session["system_prompt"]
             ),
@@ -500,7 +517,11 @@ class Bot:
         )
         # Summarises with the call's current model, so no second model gets loaded.
         summarise = ollama_summariser(
-            upstreams, lambda: llm.settings.model, config.summary_prompt, config.summary_timeout
+            upstreams,
+            lambda: llm.settings.model,
+            config.summary_prompt,
+            config.summary_timeout,
+            lambda: server,
         )
         memory = CallMemory(store, session, context, llm, summarise, config.memory_budget)
 
@@ -558,7 +579,13 @@ class Bot:
             await worker.cancel(reason=reason)
 
         async def update_settings(changes: dict[str, Any]) -> None:
+            nonlocal server
             logger.info(f"Call {pc_id}: settings changed: {sorted(changes)}")
+            moved = changes.get("ollama_server", server)
+            if moved != server:
+                server = moved
+                changes = {**changes, "ollama_url": upstreams.ollama_url(server)}
+                logger.info(f"Call {pc_id}: the model is now on {server}")
             if "expressions" in changes:
                 tts.expressions = changes["expressions"]
             frames = settings_frames(changes)
@@ -582,7 +609,7 @@ class Bot:
             started = time.monotonic()
 
             async def one(name: str, what: str) -> None:
-                error = await upstreams.warm_up_one(name, what)
+                error = await upstreams.warm_up_one(name, what, server)
                 pending.discard(name)
                 if error:
                     errors[name] = error
@@ -617,7 +644,11 @@ class Bot:
                     return
 
         errors = ErrorReporter(
-            llm, tts, report, lambda message: background(end_call("tts", message))
+            llm,
+            tts,
+            report,
+            lambda message: background(end_call("tts", message)),
+            llm_service=lambda: upstreams.service(server),
         )
 
         @worker.event_handler("on_pipeline_error")

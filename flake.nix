@@ -88,6 +88,23 @@
             ${python} -m ruff check --no-cache
             ${python} -m ruff format --check --no-cache
           '';
+          # A configuration that still sets the old single `ollamaUrl` evaluates,
+          # and the service gets that URL.
+          module-ollama-url =
+            let
+              nixos = pkgs.nixos {
+                imports = [ self.nixosModules.default ];
+                services.voicedm = {
+                  enable = true;
+                  ollamaUrl = "http://ollama.example.lan:11434";
+                };
+                boot.isContainer = true;
+                system.stateVersion = "25.11";
+              };
+              url = nixos.config.systemd.services.voicedm.environment.VOICEDM_OLLAMA_URL;
+            in
+            assert url == "http://ollama.example.lan:11434";
+            pkgs.runCommand "voicedm-module-ollama-url" { } "touch $out";
           vm-test = import ./nix/vm-test.nix {
             inherit pkgs;
             module = self.nixosModules.default;

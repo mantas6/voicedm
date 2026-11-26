@@ -29,7 +29,7 @@ from starlette.types import Scope
 from voicedm import __version__
 from voicedm.config import DEFAULT_SYSTEM_PROMPT, Config
 from voicedm.storage import Storage
-from voicedm.upstream import CHATTERBOX, OLLAMA, UpstreamError, Upstreams, explain
+from voicedm.upstream import CHATTERBOX, UpstreamError, Upstreams, explain
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -210,6 +210,9 @@ class SessionPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model: str = Field(default=None, min_length=1, max_length=200)
+    # The Ollama server (its name) the model is on; sent with the model. A model
+    # without one is looked for on every server when it is used.
+    ollama_server: str = Field(default=None, min_length=1, max_length=200)
     voice: str = Field(default=None, min_length=1, max_length=200)
     system_prompt: str = Field(default=None, max_length=20000)
     # Voice actions such as *laughs* as sounds instead of reading them out.
@@ -261,7 +264,10 @@ def create_app(
                 pruning = asyncio.create_task(prune_now_and_then(app.state.store))
             async with httpx.AsyncClient(transport=transport) as client:
                 app.state.upstreams = Upstreams(
-                    config.ollama_url, config.chatterbox_url, client, tts_timeout=config.tts_timeout
+                    config.ollama_servers,
+                    config.chatterbox_url,
+                    client,
+                    tts_timeout=config.tts_timeout,
                 )
                 yield
                 # Shutting down: end a running call (the page is told to call again
@@ -300,17 +306,28 @@ def create_app(
 
     @app.get("/api/health")
     async def health(request: Request) -> dict:
-        """Liveness, whether Ollama and Chatterbox answer, and the running call."""
+        """Liveness, whether Ollama and Chatterbox answer, and the running call.
+
+        ``upstreams.ollama`` is true while at least one Ollama server answers;
+        ``ollama_servers`` has each server's answer, by name.
+        """
         call = {"session_id": slot.call.session_id} if slot.call else None
-        return {"status": "ok", "upstreams": await upstreams_of(request).health(), "call": call}
+        upstreams, servers = await upstreams_of(request).health()
+        return {"status": "ok", "upstreams": upstreams, "ollama_servers": servers, "call": call}
 
     @app.get("/api/models")
-    async def models(request: Request) -> list[str]:
-        try:
-            return await upstreams_of(request).list_models()
-        except UpstreamError as e:
-            logger.warning(f"Listing models failed: {e}")
-            raise HTTPException(status_code=502, detail=explain(e, OLLAMA)) from e
+    async def models(request: Request) -> list[dict]:
+        """The models of each Ollama server, in the configured order. A server that
+        cannot be asked is listed with no models and the reason, so the others stay
+        usable."""
+        upstreams = upstreams_of(request)
+        listings = await upstreams.list_all_models()
+        return [
+            {"server": name, "models": [], "error": explain(listing, upstreams.service(name))}
+            if isinstance(listing, UpstreamError)
+            else {"server": name, "models": listing, "error": None}
+            for name, listing in listings.items()
+        ]
 
     @app.get("/api/voices")
     async def voices(request: Request) -> list[str]:
@@ -337,19 +354,21 @@ def create_app(
         expressions = False
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
-            expressions = source["expressions"]
+            server, expressions = source["ollama_server"], source["expressions"]
         else:
             upstreams = upstreams_of(request)
             try:
-                model = await upstreams.resolve_model(config.default_model)
+                model, server = await upstreams.resolve_model(config.default_model)
             except UpstreamError as e:
-                raise HTTPException(status_code=503, detail=explain(e, OLLAMA)) from e
+                raise HTTPException(status_code=503, detail=explain(e, upstreams.service())) from e
             try:
                 voice = await upstreams.resolve_voice(config.default_voice)
             except UpstreamError as e:
                 raise HTTPException(status_code=503, detail=explain(e, CHATTERBOX)) from e
             prompt = DEFAULT_SYSTEM_PROMPT
-        session = await store.create_session(model, voice, prompt, expressions=expressions)
+        session = await store.create_session(
+            model, voice, prompt, expressions=expressions, ollama_server=server
+        )
         return {**with_call_state(session), "messages": []}
 
     @app.get("/api/sessions/{session_id}")
@@ -361,21 +380,42 @@ def create_app(
     @app.patch("/api/sessions/{session_id}")
     async def patch_session(request: Request, session_id: int, body: SessionPatch) -> dict:
         """Change settings; a call running on the session picks them up from its next
-        turn."""
-        await existing_session(request, session_id)
+        turn.
+
+        A model is checked on the server sent with it, or without one on all of them
+        (and the server is then found when the model is used). A server sent alone
+        moves the session's model there.
+        """
+        current = await existing_session(request, session_id)
         changes = body.model_dump(exclude_unset=True)
-        problem = await upstreams_of(request).check_installed(
-            changes.get("model"), changes.get("voice")
-        )
+        upstreams = upstreams_of(request)
+        server = changes.get("ollama_server")
+        if server is not None and server not in upstreams.ollama:
+            raise HTTPException(status_code=422, detail=f"No Ollama server is called “{server}”.")
+        if "model" in changes and server is None:
+            changes["ollama_server"] = None
+        problem = None
+        if "model" in changes or server is not None:
+            problem = await upstreams.check_model(changes.get("model", current["model"]), server)
+        if problem is None and "voice" in changes:
+            problem = await upstreams.check_voice(changes["voice"])
         if problem:
             raise HTTPException(status_code=422, detail=problem)
         store = store_of(request)
         session = await store.update_session(session_id, **changes)
         call = active_call(session_id)
         if call and changes:
-            await call.update_settings(changes)
+            await call.update_settings(await call_changes(upstreams, session, changes))
         messages = await store.messages(session_id)
         return {**with_call_state(session), "messages": messages}
+
+    async def call_changes(upstreams: Upstreams, session: dict, changes: dict) -> dict:
+        """The changes for a running call: a new model goes with the server it is on
+        (found now if none was sent), as the call may have to move to it."""
+        if "model" not in changes and "ollama_server" not in changes:
+            return changes
+        server = await upstreams.resolve_server(session["model"], session["ollama_server"])
+        return {**changes, "model": session["model"], "ollama_server": server}
 
     @app.post("/api/offer")
     async def offer(request: Request, body: Offer) -> dict[str, Any]:

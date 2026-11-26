@@ -129,13 +129,18 @@ def clean_summary(text: str) -> str:
 
 
 def ollama_summariser(
-    upstreams: Upstreams, model: Callable[[], str], prompt: str, timeout: float
+    upstreams: Upstreams,
+    model: Callable[[], str],
+    prompt: str,
+    timeout: float,
+    server: Callable[[], str | None] = lambda: None,
 ) -> Summariser:
-    """Summarise with the call's current model, so no second model has to be loaded."""
+    """Summarise with the call's current model on its server, so no second model has
+    to be loaded."""
 
     async def summarise(previous: str, messages: list[dict]) -> str:
         request = summary_request(prompt, previous, messages)
-        return await upstreams.chat(model(), request, timeout)
+        return await upstreams.chat(model(), request, timeout, server())
 
     return summarise
 
@@ -192,6 +197,21 @@ class SummaryFoldFrame(ControlFrame):
     interruptible: bool = field(default=False, init=False)
 
 
+@dataclass
+class OllamaServerFrame(ControlFrame):
+    """Points the call's LLM service at another Ollama server (``base_url``, its
+    OpenAI-compatible endpoint), for a model picked on that server mid-call.
+
+    Queued with the model change, ahead of it, and handled in order with the turns'
+    context frames, so the next request goes to the new server with the new model.
+    Not interruptible, as Pipecat's own update-settings frames: a barge-in must not
+    drop it.
+    """
+
+    base_url: str
+    interruptible: bool = field(default=False, init=False)
+
+
 def apply_fold(frame: SummaryFoldFrame) -> bool:
     """Drop ``frame.folded`` from the start of the live context, if it still starts
     with them. Messages appended since stay."""
@@ -208,6 +228,10 @@ class MemoryLLMService(OLLamaLLMService):
 
     The summary is kept as an appended system instruction, which Pipecat composes
     after the base system prompt and keeps when the prompt is changed mid-call.
+
+    It also moves to another Ollama server on an ``OllamaServerFrame``. Pipecat has no
+    setting for that: the service sends every request through the OpenAI client it
+    made at start (``_client``), whose ``base_url`` can be changed in place.
     """
 
     def __init__(self, *, summary: str = "", **kwargs) -> None:
@@ -235,6 +259,10 @@ class MemoryLLMService(OLLamaLLMService):
             else:
                 logger.error(f"{self}: context changed under a fold; summary not switched")
             frame.done.set()
+            return
+        if isinstance(frame, OllamaServerFrame):
+            self._client.base_url = frame.base_url
+            logger.info(f"{self}: requests now go to {frame.base_url}")
             return
         await super().process_frame(frame, direction)
 

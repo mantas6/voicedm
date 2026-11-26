@@ -21,7 +21,7 @@ let
     VOICEDM_HOST = cfg.host;
     VOICEDM_PORT = toString cfg.port;
     VOICEDM_DATA_DIR = "/var/lib/voicedm";
-    VOICEDM_OLLAMA_URL = cfg.ollamaUrl;
+    VOICEDM_OLLAMA_URL = lib.concatStringsSep "," cfg.ollamaUrls;
     VOICEDM_CHATTERBOX_URL = cfg.chatterboxUrl;
     VOICEDM_SESSION_MAX_AGE_DAYS = toString cfg.sessionMaxAgeDays;
     VOICEDM_WHISPER_MODEL =
@@ -38,6 +38,16 @@ let
   // lib.mapAttrs (_: toString) cfg.environment;
 in
 {
+  # The single `ollamaUrl` became a list; a configuration that still sets it keeps
+  # working (with a deprecation warning).
+  imports = [
+    (lib.mkChangedOptionModule
+      [ "services" "voicedm" "ollamaUrl" ]
+      [ "services" "voicedm" "ollamaUrls" ]
+      (config: [ config.services.voicedm.ollamaUrl ])
+    )
+  ];
+
   options.services.voicedm = {
     enable = lib.mkEnableOption "voicedm, a hands-free voice conversation with a local LLM in the browser";
 
@@ -79,11 +89,19 @@ in
       '';
     };
 
-    ollamaUrl = mkOption {
-      type = types.str;
-      default = "http://localhost:11434";
-      example = "http://ollama.example.lan:11434";
-      description = "Base URL of the Ollama server.";
+    ollamaUrls = mkOption {
+      type = types.nonEmptyListOf (types.strMatching "[^,]+");
+      default = [ "http://localhost:11434" ];
+      example = [
+        "http://gpu.example.lan:11434"
+        "http://ollama.example.lan:11434"
+      ];
+      description = ''
+        Base URLs of the Ollama servers. The model picker offers the models of all
+        of them, grouped by server, and a session uses its model on the server it was
+        picked from. A server is named by the host and port of its URL, so each needs
+        its own. A first session prefers the first server.
+      '';
     };
 
     chatterboxUrl = mkOption {

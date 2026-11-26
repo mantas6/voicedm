@@ -11,7 +11,7 @@ from voicedm import bot as bot_module
 from voicedm.app import ActiveCall, create_app
 from voicedm.config import Config
 
-CONFIG = Config(ollama_url="http://ollama.test", chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
 
 
 @pytest.fixture(scope="module")
@@ -113,19 +113,56 @@ def test_configured_defaults_are_used_without_listing():
 def test_models_and_voices_are_proxied():
     client, _ = client_for()
     with client:
-        assert client.get("/api/models").json() == ["first-model:latest", "second-model:7b"]
+        assert client.get("/api/models").json() == [
+            {
+                "server": "ollama.test",
+                "models": ["first-model:latest", "second-model:7b"],
+                "error": None,
+            }
+        ]
         assert client.get("/api/voices").json() == ["Alpha.wav", "Beta.wav"]
 
 
-def test_listing_when_upstream_down_is_bad_gateway():
+def test_listing_when_upstream_down():
     client, _ = client_for(lambda request: httpx.Response(503))
     with client:
         models, voices = client.get("/api/models"), client.get("/api/voices")
-    assert (models.status_code, voices.status_code) == (502, 502)
-    assert models.json()["detail"] == (
-        "The language model server (Ollama) returned an error (HTTP 503)"
-    )
+    # The models are listed per server, so a server that is down is part of the answer.
+    assert (models.status_code, voices.status_code) == (200, 502)
+    assert models.json() == [
+        {
+            "server": "ollama.test",
+            "models": [],
+            "error": "The language model server (Ollama) returned an error (HTTP 503)",
+        }
+    ]
     assert voices.json()["detail"].startswith("The voice server (Chatterbox) returned an error")
+
+
+def test_models_of_several_servers_with_one_down():
+    config = replace(
+        CONFIG, ollama_urls=("http://gpu.test:11434", "http://down.test:11434", "http://cpu.test")
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "down.test":
+            raise httpx.ConnectError("connection refused", request=request)
+        name = "big:70b" if request.url.host == "gpu.test" else "small:1b"
+        return httpx.Response(200, json={"models": [{"name": name}]})
+
+    client, _ = client_for(handler, config)
+    with client:
+        response = client.get("/api/models")
+    assert response.status_code == 200
+    assert response.json() == [
+        {"server": "gpu.test:11434", "models": ["big:70b"], "error": None},
+        {
+            "server": "down.test:11434",
+            "models": [],
+            "error": "Cannot reach the language model server (Ollama) at down.test:11434.",
+        },
+        {"server": "cpu.test", "models": ["small:1b"], "error": None},
+    ]
 
 
 def test_first_session_without_any_model_says_so():

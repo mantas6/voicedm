@@ -1,11 +1,19 @@
+from dataclasses import replace
+
 import httpx
-from fakes import FakeBot, fake_upstreams
+import pytest
+from fakes import FakeBot, fake_upstreams, make_offer
 from fastapi.testclient import TestClient
 
 from voicedm.app import create_app
 from voicedm.config import DEFAULT_SYSTEM_PROMPT, Config
 
-CONFIG = Config(ollama_url="http://ollama.test", chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
+
+
+@pytest.fixture(scope="module")
+def offer() -> dict:
+    return make_offer()
 
 
 def client_for(handler=fake_upstreams) -> TestClient:
@@ -156,3 +164,107 @@ def test_sessions_cannot_be_deleted_through_the_api():
         sid = client.post("/api/sessions").json()["id"]
         assert client.delete(f"/api/sessions/{sid}").status_code == 405
         assert client.get(f"/api/sessions/{sid}").status_code == 200
+
+
+# -- several Ollama servers --
+
+SERVERS = Config(
+    ollama_urls=("http://gpu.test:11434", "http://cpu.test:11434", "http://down.test:11434"),
+    chatterbox_url="http://tts.test",
+)
+MODELS = {"gpu.test": ["big:70b", "shared:8b"], "cpu.test": ["shared:8b", "small:1b"]}
+
+
+def several_servers(request: httpx.Request) -> httpx.Response:
+    """``SERVERS``: two Ollama servers with models, a third that is down, and voices."""
+    if request.url.host == "down.test":
+        raise httpx.ConnectError("connection refused", request=request)
+    if request.url.path == "/api/tags":
+        names = MODELS[request.url.host]
+        return httpx.Response(200, json={"models": [{"name": n} for n in names]})
+    return fake_upstreams(request)
+
+
+def servers_client(bot: FakeBot | None = None, config: Config = SERVERS) -> TestClient:
+    app = create_app(config, transport=httpx.MockTransport(several_servers), bot=bot or FakeBot())
+    return TestClient(app)
+
+
+def test_first_session_is_on_the_first_server_that_answers():
+    with servers_client() as client:
+        session = client.post("/api/sessions").json()
+    assert (session["model"], session["ollama_server"]) == ("big:70b", "gpu.test:11434")
+
+
+def test_first_session_takes_the_default_model_on_the_server_that_has_it():
+    config = replace(SERVERS, default_model="small:1b")
+    with servers_client(config=config) as client:
+        session = client.post("/api/sessions").json()
+    assert (session["model"], session["ollama_server"]) == ("small:1b", "cpu.test:11434")
+
+
+def test_single_server_sessions_store_it():
+    with client_for() as client:
+        assert client.post("/api/sessions").json()["ollama_server"] == "ollama.test"
+
+
+def test_patch_takes_the_server_with_the_model_and_new_sessions_copy_it():
+    with servers_client() as client:
+        sid = client.post("/api/sessions").json()["id"]
+        response = client.patch(
+            f"/api/sessions/{sid}", json={"model": "shared:8b", "ollama_server": "cpu.test:11434"}
+        )
+        assert response.status_code == 200, response.text
+        assert (response.json()["model"], response.json()["ollama_server"]) == (
+            "shared:8b",
+            "cpu.test:11434",
+        )
+        copy = client.post("/api/sessions", json={"copy_from": sid}).json()
+    assert (copy["model"], copy["ollama_server"]) == ("shared:8b", "cpu.test:11434")
+
+
+def test_patch_checks_the_model_on_the_server_sent_with_it():
+    with servers_client() as client:
+        sid = client.post("/api/sessions").json()["id"]
+
+        def patch(body: dict):
+            return client.patch(f"/api/sessions/{sid}", json=body)
+
+        wrong = patch({"model": "small:1b", "ollama_server": "gpu.test:11434"})
+        assert wrong.status_code == 422
+        assert wrong.json()["detail"] == "The model “small:1b” is not available on gpu.test:11434."
+        unknown = patch({"model": "small:1b", "ollama_server": "other.test:11434"})
+        assert unknown.status_code == 422
+        assert "No Ollama server is called “other.test:11434”" in unknown.json()["detail"]
+        assert patch({"model": "small:1b", "ollama_server": None}).status_code == 422
+        # A server that cannot be asked does not block the change.
+        assert patch({"model": "small:1b", "ollama_server": "down.test:11434"}).status_code == 200
+        # A server alone moves the session's model there, if that server has it.
+        assert patch({"model": "shared:8b", "ollama_server": "gpu.test:11434"}).status_code == 200
+        moved = patch({"ollama_server": "cpu.test:11434"})
+        assert moved.status_code == 200
+        assert (moved.json()["model"], moved.json()["ollama_server"]) == (
+            "shared:8b",
+            "cpu.test:11434",
+        )
+        # A model alone is looked for on every server, and found when it is used.
+        alone = patch({"model": "small:1b"})
+        assert (alone.status_code, alone.json()["ollama_server"]) == (200, None)
+
+
+def test_a_model_picked_mid_call_goes_to_the_call_with_its_server(offer):
+    bot = FakeBot()
+    with servers_client(bot) as client:
+        sid = client.post("/api/sessions").json()["id"]
+        assert client.post("/api/offer", json={**offer, "session_id": sid}).status_code == 200
+        client.patch(
+            f"/api/sessions/{sid}", json={"model": "small:1b", "ollama_server": "cpu.test:11434"}
+        )
+        # Without a server, the call gets the one the model is found on.
+        client.patch(f"/api/sessions/{sid}", json={"model": "big:70b"})
+        client.patch(f"/api/sessions/{sid}", json={"voice": "Beta.wav"})
+    assert bot.settings_changes == [
+        {"model": "small:1b", "ollama_server": "cpu.test:11434"},
+        {"model": "big:70b", "ollama_server": "gpu.test:11434"},
+        {"voice": "Beta.wav"},
+    ]

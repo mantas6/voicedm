@@ -84,9 +84,15 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions DROP COLUMN title;
     """,
+    # The Ollama server the session's model is on (its name, host:port), now that
+    # several can be configured. Null for older sessions: the server is then found
+    # when it is needed.
+    """
+    ALTER TABLE sessions ADD COLUMN ollama_server TEXT;
+    """,
 ]
 
-SESSION_FIELDS = ("model", "voice", "system_prompt", "expressions")
+SESSION_FIELDS = ("model", "ollama_server", "voice", "system_prompt", "expressions")
 
 # A session's columns (``s``) with its last message, from which its title is made.
 # Worked out on each read rather than stored, so it never goes stale.
@@ -177,14 +183,18 @@ class Storage:
         return session_from(row) if row else None
 
     def _create_session(
-        self, model: str, voice: str, system_prompt: str, expressions: bool
+        self,
+        model: str,
+        voice: str,
+        system_prompt: str,
+        expressions: bool,
+        ollama_server: str | None,
     ) -> dict:
         stamp = now()
         cursor = self._conn.execute(
-            "INSERT INTO sessions"
-            " (created_at, updated_at, model, voice, system_prompt, expressions)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (stamp, stamp, model, voice, system_prompt, int(expressions)),
+            "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
+            " system_prompt, expressions) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (stamp, stamp, model, ollama_server, voice, system_prompt, int(expressions)),
         )
         return self._get_session(cursor.lastrowid)
 
@@ -231,13 +241,21 @@ class Storage:
         return await self._run(latest)
 
     async def create_session(
-        self, model: str, voice: str, system_prompt: str, *, expressions: bool = False
+        self,
+        model: str,
+        voice: str,
+        system_prompt: str,
+        *,
+        expressions: bool = False,
+        ollama_server: str | None = None,
     ) -> dict:
-        return await self._run(self._create_session, model, voice, system_prompt, expressions)
+        return await self._run(
+            self._create_session, model, voice, system_prompt, expressions, ollama_server
+        )
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
-        """Change some of model, voice, system prompt and expressions. None if no such
-        session."""
+        """Change some of model, Ollama server, voice, system prompt and expressions.
+        None if no such session."""
         return await self._run(self._update_session, session_id, changes)
 
     async def delete_session(self, session_id: int) -> bool:

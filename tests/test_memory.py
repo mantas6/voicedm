@@ -2,7 +2,9 @@
 store with a fake LLM service and summariser."""
 
 import asyncio
+import json
 
+import httpx
 import pytest
 from pipecat.processors.aggregators.llm_context import LLMContext
 
@@ -16,11 +18,12 @@ from voicedm.memory import (
     clean_summary,
     fold_count,
     live_prefix,
+    ollama_summariser,
     summary_instruction,
     summary_request,
 )
 from voicedm.storage import Storage
-from voicedm.upstream import UpstreamError
+from voicedm.upstream import UpstreamError, Upstreams
 
 
 def msgs(*specs: tuple[str, int]) -> list[dict]:
@@ -310,3 +313,23 @@ async def test_closing_cancels_a_running_fold(store):
     await asyncio.sleep(0.05)
     await memory.close()
     assert (await store.get_session(memory.session_id))["summary"] == ""
+
+
+async def test_summariser_asks_the_call_s_current_model_and_server():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, json.loads(request.content)["model"]))
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "S"}})
+
+    servers = {"gpu.test": "http://gpu.test", "cpu.test": "http://cpu.test"}
+    current = {"model": "big:70b", "server": "gpu.test"}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        upstreams = Upstreams(servers, "http://tts.test", client)
+        summarise = ollama_summariser(
+            upstreams, lambda: current["model"], "Summarise.", 5, lambda: current["server"]
+        )
+        await summarise("", msgs(("u", 3)))
+        current.update(model="small:1b", server="cpu.test")  # picked mid-call
+        await summarise("S", msgs(("u", 3)))
+    assert seen == [("gpu.test", "big:70b"), ("cpu.test", "small:1b")]

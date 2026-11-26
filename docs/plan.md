@@ -37,7 +37,7 @@ Browser (mic/speaker)
 voicedm server (Python, FastAPI + Pipecat)
    ├─ Silero VAD ─ turn detection and interruptions
    ├─ faster-whisper (CPU) ─ speech-to-text
-   ├─ Ollama (HTTP) ─ LLM, streamed
+   ├─ Ollama (HTTP, one or more servers) ─ LLM, streamed
    ├─ Chatterbox TTS server (HTTP) ─ speech, per sentence
    └─ SQLite ─ sessions, messages, summaries
 ```
@@ -46,7 +46,7 @@ External services, all reached over HTTP and configured by URL:
 
 | Service | API used | Notes |
 |---|---|---|
-| Ollama | `/v1/chat/completions` (streaming), `/api/chat` (summaries), `/api/tags`, `/api/generate` (warm-up) | May run on CPU only; prompt prefix caching matters a lot (see Memory). |
+| Ollama | `/v1/chat/completions` (streaming), `/api/chat` (summaries), `/api/tags`, `/api/generate` (warm-up) | One or more servers (see Several Ollama servers). May run on CPU only; prompt prefix caching matters a lot (see Memory). |
 | Chatterbox TTS Server | `/v1/audio/speech`, `/v1/audio/voices` | OpenAI-style endpoint, but returns `wav`/`mp3`/`opus`, not raw PCM. May stop when idle, so the first request can take tens of seconds. |
 
 Speech-to-text runs inside the voicedm process.
@@ -74,7 +74,8 @@ transport.input()
 - **STT:** Pipecat `WhisperSTTService` (faster-whisper), English-only model, CPU, `int8`.
   The default model is `base.en`; `small.en` is configurable if the CPU keeps up. The
   model is loaded once at startup.
-- **LLM:** Pipecat `OLLamaLLMService` against Ollama's OpenAI-compatible endpoint.
+- **LLM:** Pipecat `OLLamaLLMService` against the OpenAI-compatible endpoint of the
+  session's Ollama server.
   Ollama ignores per-request `num_ctx` on that endpoint, so the context length is the
   Ollama server's setting. If that becomes a problem, replace it with a small service on
   the native `/api/chat` endpoint.
@@ -86,8 +87,8 @@ transport.input()
 - **Transcripts:** Pipecat's RTVI processor (added by the pipeline worker by default)
   sends user and bot transcription events over the WebRTC data channel, and the page
   shows them live. The page opens the data channel and sends RTVI `client-ready`.
-- **Warm-up:** when a call connects, start a background no-op request to Ollama (load
-  the selected model) and a one-word synthesis to Chatterbox, so the first real turn
+- **Warm-up:** when a call connects, start a background no-op request to the session's
+  Ollama server (load the selected model) and a one-word synthesis to Chatterbox, so the first real turn
   does not pay the cold-start cost. The UI shows "warming up" (with what is still
   loading and for how long) until both answer: the server sends RTVI `server-message`s
   `{"type": "warmup", "state": "warming", "pending": [...]}` as each one finishes and
@@ -134,14 +135,42 @@ as sounds (below). The UI can change them at any time:
   message in the context: Pipecat deprecates system messages in `LLMContext`.)
   Voicing actions as sounds switches from the next sentence.
 
-The model list comes from Ollama `/api/tags` and the voice list from Chatterbox
-`/v1/audio/voices`. Both are proxied by the server so the browser only talks to voicedm.
+The model list comes from each Ollama server's `/api/tags` and the voice list from
+Chatterbox `/v1/audio/voices`. Both are proxied by the server so the browser only talks
+to voicedm.
 
 A new session copies the settings of a session named in the request (the page sends the
-one it shows), else of the most recently used session. The very first session gets
-`VOICEDM_DEFAULT_MODEL` / `VOICEDM_DEFAULT_VOICE` (or the first installed model and first
-listed voice) and a built-in default system prompt. An empty system prompt is a valid
-value: no system message.
+one it shows), else of the most recently used session, including the Ollama server its
+model is on. The very first session gets `VOICEDM_DEFAULT_MODEL` (on the first server
+that lists it) or else the first model of the first server that answers,
+`VOICEDM_DEFAULT_VOICE` or else the first listed voice, and a built-in default system
+prompt. An empty system prompt is a valid value: no system message.
+
+### Several Ollama servers
+
+`VOICEDM_OLLAMA_URL` takes one URL or several, separated by commas (repeats and
+trailing slashes are dropped). Each server is named by the host and port of its URL
+(`gpu.example.lan:11434`, any user name and password left out); the name is what the
+page shows and what a session stores. Two URLs with the same name are refused at
+startup.
+
+- `GET /api/models` lists the models grouped by server, in the configured order. A
+  server that cannot be asked is listed with no models and the reason, so one server
+  being down never hides the others' models.
+- A session stores its model and the server it was picked from (`ollama_server`). A
+  session without one (from before this existed, or after a `PATCH` that sent a model
+  alone) or whose server is no longer configured is resolved when it is used: the first
+  server that lists its model, else the first server, whose "model not available"
+  error then explains.
+- A call's LLM requests, its warm-up and the summarising for memory all go to the
+  session's server. Picking a model on another server mid-call moves the call there
+  from the next turn: an `OllamaServerFrame` queued ahead of the model change points
+  the LLM service's OpenAI client (Pipecat's `_client`, built once at start) at the new
+  `base_url`, which the client allows changing in place. Being a frame, it is applied
+  in order with the turns, between two requests, like the model change itself.
+- Messages name the server ("the language model server (Ollama) at
+  gpu.example.lan:11434") only when several are configured, so a single-server setup
+  reads as before.
 
 ### Actions as sounds
 
@@ -177,6 +206,7 @@ sessions (
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
   model         TEXT NOT NULL,
+  ollama_server TEXT,            -- name of the Ollama server of the model; NULL: find it
   voice         TEXT NOT NULL,
   system_prompt TEXT NOT NULL,
   summary       TEXT NOT NULL DEFAULT '',
@@ -255,8 +285,8 @@ prompt, so the prompt layout is designed to keep that start stable:
 - **Which half:** the cut closest to half of the recent text that makes the recent
   window start with a user message; only if there is none may it start with a reply.
   The newest message always stays.
-- **Model:** the call's current model summarises, so no second model has to be
-  loaded. Its inline `<think>` blocks are dropped.
+- **Model:** the call's current model summarises, on the call's current server, so
+  no second model has to be loaded. Its inline `<think>` blocks are dropped.
 - **When:** a fold is checked after each reply has ended and been saved (between
   turns), and right after a call connects (a session whose stored tail is over budget
   starts with the full tail and is folded in the background). The user never waits on
@@ -286,26 +316,32 @@ The budget and the summary prompt are config values, so they can be tuned per mo
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/` | Page (static files; the browser re-checks them on every load, so an update shows up at once) |
-| `GET` | `/api/models` | Installed Ollama models |
+| `GET` | `/api/models` | Installed models of each Ollama server: `[{"server": name, "models": [...], "error": null or reason}]` |
 | `GET` | `/api/voices` | Chatterbox voices |
 | `GET` | `/api/sessions` | List sessions |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
-| `PATCH` | `/api/sessions/{id}` | Change model, voice, system prompt or `expressions` |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), voice, system prompt or `expressions` |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
-| `GET` | `/api/health` | Liveness, plus reachability of Ollama and Chatterbox |
+| `GET` | `/api/health` | Liveness, plus reachability of Ollama and Chatterbox, and of each Ollama server |
 
 Only one call runs at a time. A second offer while a call is active gets HTTP 409 with
 `{"detail": {"message": ..., "session_id": ...}}`; the slot is claimed atomically and
 released however the call ends (including setup failures and offers that fail). An
 offer may name the call it `replaces` (the page's own dropped call), which is ended
 first. Sessions carry `in_call` while a call runs on them, and `/api/health` reports
-`call` (`{"session_id": ...}` or null). `PATCH` validates its fields (422 for unknown
-fields, nulls, an empty model or voice, and a model or voice that Ollama or Chatterbox
-does not list; a service that cannot be asked right now does not block the change); a
-PATCH to the session in a call also queues update-settings frames into that call's
-pipeline. Upstream failures in `/api/models`, `/api/voices` (502) and the first
-`POST /api/sessions` (503) carry a plain-words `detail`.
+`call` (`{"session_id": ...}` or null). `/api/health` also has `upstreams.ollama`,
+true while at least one Ollama server answers, and `ollama_servers` with each server's
+answer by name (the page warns about the one its session uses). `PATCH` validates its
+fields (422 for unknown fields, nulls, an empty model or voice, an `ollama_server` that
+is not configured, and a model or voice that the server or Chatterbox does not list; a
+model sent without a server is looked for on all of them, and one sent alone moves the
+current model to that server; a service that cannot be asked right now does not block
+the change); a PATCH to the session in a call also queues update-settings frames into
+that call's pipeline, with the model's server resolved. Upstream failures in
+`/api/voices` (502) and the first `POST /api/sessions` (503) carry a plain-words
+`detail`; `/api/models` answers 200 even with every server down, with a plain-words
+`error` for each server that failed.
 
 On SIGTERM the server ends a running call (telling the page to call again), waits at
 most a few seconds for it, and exits.
@@ -321,7 +357,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   server sends `{"type": "saved"}` after storing each message, and the page reloads the
   session list and the title from it.
 - Model, voice, system prompt and "voice actions as sounds" controls for the current
-  session.
+  session. With several Ollama servers the model list is grouped by server (a server
+  that is down shows as a disabled group), and the settings summary names the server.
 - Call / Hang up button with state: connecting, warming up, listening, thinking,
   speaking.
 - Live transcript, plus history loaded from the API. The bot's reply shows as the LLM
@@ -333,8 +370,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
 - Mute toggle.
 - Works on a phone-width screen.
 - Notices above the call controls for upstream problems and call errors: the page
-  checks `/api/health` on load, every 30 s (10 s while Ollama is down) and when it
-  regains focus, and disables Call while Ollama is unreachable; it warns when Chatterbox
+  checks `/api/health` on load, every 30 s (10 s while the session's Ollama server is
+  down) and when it regains focus, and disables Call while that server is unreachable; it warns when Chatterbox
   is not answering, when the session's model or voice is not installed, when a call
   runs elsewhere (another tab or device), and explains a missing or denied microphone.
 
@@ -364,7 +401,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_HOST` | `0.0.0.0` | Listen address |
 | `VOICEDM_PORT` | `8780` | Listen port |
 | `VOICEDM_DATA_DIR` | `./data` | SQLite database and model cache |
-| `VOICEDM_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL |
+| `VOICEDM_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL, or several separated by commas |
 | `VOICEDM_CHATTERBOX_URL` | `http://localhost:8004` | Chatterbox TTS server base URL |
 | `VOICEDM_WHISPER_MODEL` | `base.en` | faster-whisper model name, or a directory holding a converted model |
 | `VOICEDM_DEFAULT_MODEL` | first installed model | Model for new sessions |
@@ -422,7 +459,8 @@ docs/
   ctranslate2, PyAV, onnxruntime, numpy). `nix run .` starts the server.
 - **NixOS module** `services.voicedm` (`nix/module.nix`):
   - `enable`, `package`, `host`, `port`, `openFirewall`
-  - `ollamaUrl`, `chatterboxUrl`, `whisperModel`, `stunUrl`
+  - `ollamaUrls` (a list; the old single `ollamaUrl` still works through
+    `mkChangedOptionModule`, with a warning), `chatterboxUrl`, `whisperModel`, `stunUrl`
   - `whisperModelPath`: a local CTranslate2 Whisper model directory used instead of
     `whisperModel`, with `HF_HUB_OFFLINE=1`, for hosts without Hugging Face access
     (and the VM test). `VOICEDM_WHISPER_MODEL` takes a model name or such a directory.
@@ -444,14 +482,16 @@ docs/
     connect through the NixOS firewall (checked in the VM test).
 - **VM test** (`checks.<system>.vm-test`, `nix/vm-test.nix`): a server with the
   module, its firewall on and `openFirewall`, fake Ollama and Chatterbox
-  (`nix/upstream_stub.py`), and a pinned `faster-whisper-tiny.en` model (about 75 MB,
+  (`nix/upstream_stub.py`; two Ollama servers with a model each, which refuse any
+  other model, and a third configured one that is down), and a pinned `faster-whisper-tiny.en` model (about 75 MB,
   fetched as fixed-output derivations); a client machine checks `/api/health`, the
-  model and voice lists, creating and reading a session, the page, and makes one
-  WebRTC call with `scripts/call_client.py` (a question synthesised with espeak-ng),
-  which must be transcribed, answered and stored. Other checks: the package, `pytest`
-  and `ruff` from the locked environment.
+  model and voice lists, creating and reading a session, moving it to the second
+  server's model, the page, and makes one WebRTC call with `scripts/call_client.py` (a question synthesised with espeak-ng),
+  which must be transcribed, answered (by the second server) and stored. Other checks:
+  the package, `pytest` and `ruff` from the locked environment, and
+  `module-ollama-url`, which evaluates a configuration that sets the old `ollamaUrl`.
 - **Wiring:** the NixOS configuration that hosts the app adds this flake as an input,
-  imports `nixosModules.default`, enables the service and sets the two upstream URLs.
+  imports `nixosModules.default`, enables the service and sets the upstream URLs.
   The repository is public, so the input is `github:mantas6/voicedm`.
 
 The app host can be CPU-only. Speech-to-text is the only model that runs in the voicedm

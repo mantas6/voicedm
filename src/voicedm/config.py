@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # The system prompt of the first session; later sessions copy theirs.
 DEFAULT_SYSTEM_PROMPT = (
@@ -25,12 +26,50 @@ DEFAULT_SUMMARY_PROMPT = (
 )
 
 
+def parse_urls(value: str | Iterable[str]) -> tuple[str, ...]:
+    """Ollama base URLs from a comma-separated list (or an iterable of them), in the
+    given order, without trailing slashes, empty entries or repeats."""
+    items = value.split(",") if isinstance(value, str) else value
+    urls: list[str] = []
+    for item in items:
+        url = item.strip().rstrip("/")
+        if url and url not in urls:
+            urls.append(url)
+    return tuple(urls)
+
+
+def server_name(url: str) -> str:
+    """The short name a server is shown and stored under: the host and port of its
+    URL (``gpu.example.lan:11434``), without any user name or password in it."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"VOICEDM_OLLAMA_URL: {url!r} is not an http:// or https:// URL")
+    return parts.netloc.rpartition("@")[2]
+
+
+def server_names(urls: Iterable[str]) -> dict[str, str]:
+    """Each server's name -> its URL, in the configured order. Two URLs with the same
+    host and port would be indistinguishable to the user (and in stored sessions), so
+    that is refused."""
+    servers: dict[str, str] = {}
+    for url in urls:
+        name = server_name(url)
+        if name in servers:
+            raise ValueError(
+                f"VOICEDM_OLLAMA_URL: {servers[name]} and {url} are both called {name!r}; "
+                "each Ollama server needs its own host and port"
+            )
+        servers[name] = url
+    return servers
+
+
 @dataclass(frozen=True)
 class Config:
     host: str = "0.0.0.0"
     port: int = 8780
     data_dir: Path = Path("./data")
-    ollama_url: str = "http://localhost:11434"
+    # Ollama servers, in the configured order; a new session prefers the first.
+    ollama_urls: tuple[str, ...] = ("http://localhost:11434",)
     chatterbox_url: str = "http://localhost:8004"
     whisper_model: str = "base.en"
     # None means "first installed model" / "first listed voice", resolved at runtime.
@@ -49,6 +88,18 @@ class Config:
     # Loguru level for the service's log; DEBUG adds Pipecat's per-frame detail
     # (including conversation text).
     log_level: str = "INFO"
+
+    def __post_init__(self) -> None:
+        urls = parse_urls(self.ollama_urls)
+        if not urls:
+            raise ValueError("VOICEDM_OLLAMA_URL must name at least one Ollama server")
+        server_names(urls)  # names must be unique
+        object.__setattr__(self, "ollama_urls", urls)
+
+    @property
+    def ollama_servers(self) -> dict[str, str]:
+        """Server name -> base URL, in the configured order."""
+        return server_names(self.ollama_urls)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Config:
@@ -69,7 +120,7 @@ class Config:
             host=get("HOST") or defaults.host,
             port=int(get("PORT") or defaults.port),
             data_dir=Path(get("DATA_DIR") or defaults.data_dir),
-            ollama_url=(get("OLLAMA_URL") or defaults.ollama_url).rstrip("/"),
+            ollama_urls=parse_urls(get("OLLAMA_URL") or defaults.ollama_urls),
             chatterbox_url=(get("CHATTERBOX_URL") or defaults.chatterbox_url).rstrip("/"),
             whisper_model=get("WHISPER_MODEL") or defaults.whisper_model,
             default_model=get("DEFAULT_MODEL"),

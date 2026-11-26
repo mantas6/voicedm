@@ -10,7 +10,8 @@ def test_defaults():
     assert config.host == "0.0.0.0"
     assert config.port == 8780
     assert config.data_dir == Path("./data")
-    assert config.ollama_url == "http://localhost:11434"
+    assert config.ollama_urls == ("http://localhost:11434",)
+    assert config.ollama_servers == {"localhost:11434": "http://localhost:11434"}
     assert config.chatterbox_url == "http://localhost:8004"
     assert config.whisper_model == "base.en"
     assert config.default_model is None
@@ -45,7 +46,7 @@ def test_overrides():
     assert config.host == "127.0.0.1"
     assert config.port == 9000
     assert config.data_dir == Path("/srv/voicedm")
-    assert config.ollama_url == "http://ollama.example:11434"
+    assert config.ollama_urls == ("http://ollama.example:11434",)
     assert config.chatterbox_url == "http://tts.example:8004"
     assert config.whisper_model == "small.en"
     assert config.default_model == "example-model"
@@ -73,3 +74,46 @@ def test_session_max_age_can_be_off_but_not_negative():
     assert Config.from_env({"VOICEDM_SESSION_MAX_AGE_DAYS": "0"}).session_max_age_days == 0
     with pytest.raises(ValueError):
         Config.from_env({"VOICEDM_SESSION_MAX_AGE_DAYS": "-1"})
+
+
+def test_several_ollama_servers_in_order_without_repeats():
+    config = Config.from_env(
+        {
+            "VOICEDM_OLLAMA_URL": " http://gpu.example.lan:11434/ , http://cpu.example.lan:11434,"
+            "http://gpu.example.lan:11434, https://ollama.example.lan"
+        }
+    )
+    assert config.ollama_urls == (
+        "http://gpu.example.lan:11434",
+        "http://cpu.example.lan:11434",
+        "https://ollama.example.lan",
+    )
+    assert config.ollama_servers == {
+        "gpu.example.lan:11434": "http://gpu.example.lan:11434",
+        "cpu.example.lan:11434": "http://cpu.example.lan:11434",
+        "ollama.example.lan": "https://ollama.example.lan",
+    }
+
+
+def test_server_names_leave_out_credentials():
+    config = Config(ollama_urls=("http://user:secret@gpu.example.lan:11434/ollama",))
+    assert list(config.ollama_servers) == ["gpu.example.lan:11434"]
+
+
+@pytest.mark.parametrize("value", [",", " , ,"])
+def test_an_empty_list_of_ollama_servers_is_refused(value):
+    with pytest.raises(ValueError, match="at least one Ollama server"):
+        Config.from_env({"VOICEDM_OLLAMA_URL": value})
+    with pytest.raises(ValueError, match="at least one Ollama server"):
+        Config(ollama_urls=())
+
+
+def test_two_urls_with_the_same_name_are_refused():
+    urls = "http://gpu.example.lan:11434,https://gpu.example.lan:11434/v2"
+    with pytest.raises(ValueError, match="both called 'gpu.example.lan:11434'"):
+        Config.from_env({"VOICEDM_OLLAMA_URL": urls})
+
+
+def test_an_ollama_url_must_be_http():
+    with pytest.raises(ValueError, match="not an http"):
+        Config.from_env({"VOICEDM_OLLAMA_URL": "gpu.example.lan:11434"})

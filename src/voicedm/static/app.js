@@ -46,6 +46,8 @@ const HEALTH_POLL_DOWN_MS = 10000;
 const state = {
   session: null, // current session, with messages
   sessions: [],
+  // The models of each Ollama server: [{ server, models, error }], in the configured
+  // order; a server that cannot be asked has no models and an `error`.
   models: [],
   voices: [],
   pc: null,
@@ -289,6 +291,33 @@ async function newSession() {
 
 // -- settings --
 
+// The Ollama servers as /api/models listed them.
+function servers() {
+  return state.models.map((entry) => entry.server);
+}
+
+function manyServers() {
+  return state.models.length > 1;
+}
+
+function modelsOf(server) {
+  return state.models.find((entry) => entry.server === server) ?? null;
+}
+
+// The server a session's model runs on, as the server works it out: the stored one
+// while it is configured, else the first server listing the model, else the first.
+function sessionServer(session) {
+  const names = servers();
+  if (names.includes(session.ollama_server)) return session.ollama_server;
+  const listing = state.models.find((entry) => entry.models.includes(session.model));
+  return listing?.server ?? names[0] ?? session.ollama_server ?? null;
+}
+
+// A model option's value: its server and name, as the same model can be on several.
+function modelKey(server, model) {
+  return JSON.stringify([server, model]);
+}
+
 function fillSelect(select, values, current, label) {
   select.replaceChildren();
   const all = values.includes(current) ? values : [current, ...values];
@@ -301,24 +330,65 @@ function fillSelect(select, values, current, label) {
   select.value = current;
 }
 
+// The model picker. With one Ollama server it is a plain list of its models; with
+// several, the models are grouped by server, and a server that cannot be asked shows
+// as a disabled group.
+function renderModels(s) {
+  const server = sessionServer(s);
+  if (!manyServers()) {
+    const models = state.models[0]?.models ?? [];
+    const values = models.map((model) => modelKey(server, model));
+    fillSelect(els.model, values, modelKey(server, s.model), (key) => shortModel(JSON.parse(key)[1]));
+    return;
+  }
+  els.model.replaceChildren();
+  for (const { server: name, models, error } of state.models) {
+    const group = el("optgroup");
+    group.label = error ? `${name} (not reachable)` : name;
+    group.disabled = Boolean(error);
+    const own = name === server && !models.includes(s.model);
+    for (const model of own ? [s.model, ...models] : models) {
+      const option = el("option", "", shortModel(model));
+      option.value = modelKey(name, model);
+      if (own && model === s.model && !error) option.textContent += " (not available)";
+      group.append(option);
+    }
+    if (!group.children.length) {
+      const empty = el("option", "", error ? "Not reachable" : "No models installed");
+      empty.disabled = true;
+      group.append(empty);
+    }
+    els.model.append(group);
+  }
+  els.model.value = modelKey(server, s.model);
+}
+
 function renderSettings() {
   const s = state.session;
-  fillSelect(els.model, state.models, s.model, shortModel);
+  renderModels(s);
   fillSelect(els.voice, state.voices, s.voice, shortVoice);
   els.expressions.checked = s.expressions;
   if (document.activeElement !== els.prompt) els.prompt.value = s.system_prompt;
   els.savePrompt.disabled = els.prompt.value === s.system_prompt;
-  els.settingsSummary.textContent = `${shortModel(s.model)} · ${shortVoice(s.voice)}`;
+  const model = manyServers()
+    ? `${shortModel(s.model)} on ${sessionServer(s)}`
+    : shortModel(s.model);
+  els.settingsSummary.textContent = `${model} · ${shortVoice(s.voice)}`;
   els.settingsNote.textContent = inCall() ? "Changes apply from the next turn." : "";
   renderSettingsNotice();
+  // The session's Ollama server decides whether a call can start; it changes with
+  // the session, the model picked, and once the model lists are known.
+  renderAvailability();
 }
 
 // The session's model or voice is no longer offered (only known while the lists load).
 function renderSettingsNotice() {
   const s = state.session;
   const missing = [];
-  if (state.models.length && !state.models.includes(s.model)) {
-    missing.push(`model “${shortModel(s.model)}” is not installed in Ollama`);
+  const listing = modelsOf(sessionServer(s));
+  if (listing && !listing.error && listing.models.length && !listing.models.includes(s.model)) {
+    const where = manyServers() ? `on ${listing.server}` : "in Ollama";
+    missing.push(`model “${shortModel(s.model)}” is not installed ${where}`);
   }
   if (state.voices.length && !state.voices.includes(s.voice)) {
     missing.push(`voice “${shortVoice(s.voice)}” is not offered by Chatterbox`);
@@ -370,7 +440,7 @@ async function patchSession(changes) {
     if (!inCall()) state.session.messages = messages;
     renderSettings();
     await loadSessions();
-    const settings = ["model", "voice", "system_prompt", "expressions"];
+    const settings = ["model", "ollama_server", "voice", "system_prompt", "expressions"];
     if (inCall() && settings.some((name) => name in changes)) {
       els.settingsNote.textContent = "Saved; applies from the next turn.";
     }
@@ -917,13 +987,23 @@ async function refreshHealth() {
   const h = state.health;
   // An upstream that came back: reload what it lists.
   if (before && h.upstreams) {
-    if (h.upstreams.ollama && !before.upstreams?.ollama) loadModels();
+    const back = Object.entries(h.ollama_servers ?? {}).some(
+      ([name, up]) => up && !before.ollama_servers?.[name],
+    );
+    if (back) loadModels();
     if (h.upstreams.chatterbox && !before.upstreams?.chatterbox) loadVoices();
   }
   renderAvailability();
   if (h.call && !inCall()) loadSessions().catch(() => {});
-  const down = h.status !== "ok" || !h.upstreams?.ollama;
+  const down = h.status !== "ok" || !sessionServerUp(h);
   state.healthTimer = setTimeout(refreshHealth, down ? HEALTH_POLL_DOWN_MS : HEALTH_POLL_MS);
+}
+
+// Whether the Ollama server of the session shown answers (before a session is
+// loaded: any of them).
+function sessionServerUp(h) {
+  const server = state.session ? sessionServer(state.session) : null;
+  return h.ollama_servers?.[server] ?? h.upstreams?.ollama;
 }
 
 function renderAvailability() {
@@ -934,8 +1014,9 @@ function renderAvailability() {
     reason = null;
   } else if (h.status !== "ok") {
     reason = "The voicedm server is not reachable.";
-  } else if (!h.upstreams.ollama) {
-    reason = "The language model server (Ollama) is not reachable, so a call cannot start. Checking again every few seconds.";
+  } else if (!sessionServerUp(h)) {
+    const server = manyServers() && state.session ? ` at ${sessionServer(state.session)}` : "";
+    reason = `The language model server (Ollama)${server} is not reachable, so a call cannot start. Checking again every few seconds.`;
   }
   if (!inCall()) {
     els.call.disabled = Boolean(reason || mic);
@@ -963,11 +1044,19 @@ function renderAvailability() {
 async function loadModels() {
   try {
     state.models = await api("GET", "/api/models");
-    setNotice(
-      "models",
-      "error",
-      state.models.length ? null : "Ollama has no models installed. Pull one with “ollama pull”.",
-    );
+    const answered = state.models.filter((entry) => !entry.error);
+    if (!answered.length) {
+      // No server could be asked: say why (each one names its server when several).
+      const why = state.models.map((entry) => entry.error).join(" ");
+      setNotice("models", "warn", `Cannot list the models: ${why}`);
+    } else {
+      const none = answered.every((entry) => !entry.models.length);
+      setNotice(
+        "models",
+        "error",
+        none ? "Ollama has no models installed. Pull one with “ollama pull”." : null,
+      );
+    }
   } catch (err) {
     state.models = [];
     setNotice("models", "warn", `Cannot list the models: ${err.message}`);
@@ -1011,7 +1100,10 @@ els.newSession.addEventListener("click", newSession);
 els.menu.addEventListener("click", openDrawer);
 els.scrim.addEventListener("click", closeDrawer);
 
-els.model.addEventListener("change", () => patchSession({ model: els.model.value }));
+els.model.addEventListener("change", () => {
+  const [server, model] = JSON.parse(els.model.value);
+  patchSession({ model, ollama_server: server });
+});
 els.voice.addEventListener("change", () => patchSession({ voice: els.voice.value }));
 els.expressions.addEventListener("change", () =>
   patchSession({ expressions: els.expressions.checked }),

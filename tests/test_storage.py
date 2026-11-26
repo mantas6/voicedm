@@ -21,8 +21,8 @@ def test_fresh_database_gets_the_schema(tmp_path):
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
     assert columns == {
-        "id", "created_at", "updated_at", "model", "voice", "system_prompt",
-        "summary", "summary_upto", "expressions",
+        "id", "created_at", "updated_at", "model", "ollama_server", "voice",
+        "system_prompt", "summary", "summary_upto", "expressions",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     assert columns == {
@@ -307,3 +307,36 @@ async def test_version_5_database_loses_its_stored_titles(tmp_path, monkeypatch)
     assert [(x["id"], x["title"]) for x in await s.list_sessions()] == [(2, None), (1, "Last")]
     assert [m["content"] for m in await s.messages(1)] == ["First", "Last"]
     s.close()
+
+
+async def test_version_6_database_gets_sessions_without_a_server(tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:6])
+    assert migrate(conn) == 6
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, voice, system_prompt,"
+        " summary, summary_upto, expressions) VALUES ('c', 'u', 'm', 'v', 'p', 'S', 1, 1)"
+    )
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, created_at) VALUES (1, 'user', 'hi', 't')"
+    )
+    conn.close()
+    monkeypatch.undo()
+
+    s = Storage(path)
+    assert s.version == len(MIGRATIONS)
+    session = await s.get_session(1)
+    # Its server is found when it is used.
+    assert session["ollama_server"] is None
+    assert (session["model"], session["summary"], session["expressions"]) == ("m", "S", True)
+    assert [m["content"] for m in await s.messages(1)] == ["hi"]
+    s.close()
+
+
+async def test_a_session_stores_its_ollama_server(store):
+    session = await store.create_session("m", "v", "p", ollama_server="gpu.example.lan:11434")
+    assert session["ollama_server"] == "gpu.example.lan:11434"
+    assert (await store.create_session("m", "v", "p"))["ollama_server"] is None
+    moved = await store.update_session(session["id"], model="n", ollama_server="cpu.example.lan")
+    assert (moved["model"], moved["ollama_server"]) == ("n", "cpu.example.lan")
