@@ -48,6 +48,21 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   default): how long you must be quiet before your speech is transcribed. When
   background voices or a distant microphone cause misheard words, 0.6 to 0.8 seconds
   helps; the bot then starts answering later by the time added.
+- Each session picks its speech recognition in Settings: Whisper (the default) or
+  NVIDIA's [Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2),
+  run on the CPU through [onnx-asr](https://github.com/istupakov/onnx-asr). Parakeet
+  gets far more words right with background noise or a distant microphone, at about
+  the speed of Whisper `small.en`, but understands **English only**. It is loaded the
+  first time a call uses it (the first such call downloads its model, 2.5 GB, into
+  `VOICEDM_DATA_DIR`; the page says so while it does) and then stays in memory (about
+  2.5 GB) until the server stops. `VOICEDM_PARAKEET=int8` picks the quantised build
+  instead (0.7 GB, about 1.2 GB of memory, slightly faster, somewhat more words
+  wrong), `off` hides it. If it cannot be loaded, the call uses Whisper and the page
+  says why. A change applies from the next call. Unlike Whisper, Parakeet has no
+  "no speech" filter: when loud background voices alone (a TV) are taken for speech,
+  it writes down what they say, where Whisper mostly drops them. The model is
+  published by NVIDIA under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/);
+  the ONNX export used is `istupakov/parakeet-tdt-0.6b-v2-onnx` at a fixed revision.
 - To run it as a service instead, use the NixOS module below.
 
 ## Development
@@ -138,7 +153,12 @@ Add the flake as an input of your system flake and import the module:
 The service listens on port 8780 and keeps its database and the Whisper model in
 `/var/lib/voicedm`. It downloads the model from Hugging Face on first start and checks
 for a newer revision on each start; for a host without that access, point
-`whisperModelPath` at a model directory instead. All options are in
+`whisperModelPath` at a model directory instead. Parakeet (on by default; see
+`parakeet.enable` and `parakeet.variant`) is downloaded into the same directory by
+the first call that uses it, so it needs Hugging Face access then, and 2.5 GB of disk
+(0.7 GB for `int8`). With `whisperModelPath` set the service stays offline, and
+Parakeet calls fall back to Whisper unless its model is already there. All options
+are in
 [nix/module.nix](nix/module.nix).
 
 - **Microphone and HTTPS:** browsers only allow the microphone on a secure origin, so

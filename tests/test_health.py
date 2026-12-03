@@ -39,6 +39,7 @@ def test_both_upstreams_up():
         "upstreams": {"ollama": True, "chatterbox": True},
         "ollama_servers": {"ollama.test": True},
         "call": None,
+        "stt_engines": ["whisper", "parakeet"],
     }
     assert sorted(seen) == ["http://ollama.test/api/tags", "http://tts.test/v1/audio/voices"]
 
@@ -53,6 +54,7 @@ def test_unreachable_upstreams_reported_down():
         "upstreams": {"ollama": False, "chatterbox": False},
         "ollama_servers": {"ollama.test": False},
         "call": None,
+        "stt_engines": ["whisper", "parakeet"],
     }
 
 

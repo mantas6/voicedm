@@ -50,7 +50,7 @@ from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
-from voicedm.config import Config
+from voicedm.config import PARAKEET, WHISPER, Config
 from voicedm.memory import (
     CallMemory,
     MemoryLLMService,
@@ -60,6 +60,14 @@ from voicedm.memory import (
 )
 from voicedm.ollama_llm import OllamaChatLLMService
 from voicedm.storage import Storage
+from voicedm.stt import (
+    PARAKEET_SIZES,
+    SAMPLE_RATE,
+    ParakeetLoader,
+    ParakeetSTTService,
+    SharedWhisperSTTService,
+    load_whisper,
+)
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.upstream import OLLAMA, UpstreamError, Upstreams, explain
 
@@ -68,7 +76,7 @@ if TYPE_CHECKING:
 
     from voicedm.app import ActiveCall
 
-IN_SAMPLE_RATE = 16000  # what Silero and Whisper read
+IN_SAMPLE_RATE = SAMPLE_RATE  # what Silero and the speech recognisers read
 OUT_SAMPLE_RATE = 24000  # what Chatterbox produces
 
 # Seconds for the client to connect once it has the answer to its offer.
@@ -78,17 +86,6 @@ CONNECT_TIMEOUT = 30.0
 SILENCE_TIMEOUT = 10.0
 # Seconds for a last message to the page to go out before the server ends a call.
 END_MESSAGE_GRACE = 0.3
-
-
-class SharedWhisperSTTService(WhisperSTTService):
-    """``WhisperSTTService`` that uses an already loaded model instead of loading one."""
-
-    def __init__(self, *, whisper: WhisperModel, **kwargs) -> None:
-        self._shared_model = whisper
-        super().__init__(**kwargs)
-
-    def _load(self) -> None:
-        self._model = self._shared_model
 
 
 @dataclass
@@ -351,18 +348,6 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     return frames
 
 
-def load_whisper(config: Config) -> WhisperModel:
-    """Load the faster-whisper model on CPU (``int8``), downloading it on first use."""
-    from faster_whisper import WhisperModel
-
-    root = config.data_dir / "models"
-    root.mkdir(parents=True, exist_ok=True)
-    logger.info(f"Loading Whisper model {config.whisper_model}")
-    return WhisperModel(
-        config.whisper_model, device="cpu", compute_type="int8", download_root=str(root)
-    )
-
-
 def explain_llm_error(error: ErrorFrame, model: str, service: str = OLLAMA) -> str:
     """A message for the page about a failed LLM request to ``service`` (how the
     Ollama server is named in messages)."""
@@ -421,14 +406,19 @@ class ErrorReporter:
 
 
 class Bot:
-    """Holds the models shared by all calls and runs one pipeline per call."""
+    """Holds the models shared by all calls and runs one pipeline per call.
+
+    Whisper is loaded at start; Parakeet (when the server offers it) on the first
+    call that uses it, and then kept for the next ones.
+    """
 
     def __init__(self, config: Config) -> None:
         self.config = config
         self.whisper: WhisperModel | None = None
+        self.parakeet = ParakeetLoader(config) if PARAKEET in config.stt_engines else None
 
     async def load(self) -> None:
-        """Load the speech-to-text model once, at startup."""
+        """Load Whisper once, at startup."""
         self.whisper = await asyncio.to_thread(load_whisper, self.config)
 
     async def run(
@@ -491,12 +481,23 @@ class Bot:
         # sends it, as one without it would keep whatever time the last one set.
         keep_alive = session["keep_alive"]
         vad_stop_ms = session["vad_stop_ms"]
+        # The speech recogniser is the session's at the start of the call; a change
+        # applies from the next call. One the server does not offer (any more) gives
+        # way to Whisper.
+        engine, engine_note = session["stt_engine"], None
+        if engine == PARAKEET and self.parakeet is None:
+            engine = WHISPER
+            engine_note = (
+                "Parakeet speech recognition is not available on this server, so this "
+                "call uses Whisper."
+            )
         context = LLMContext(messages=build_context(session, history))
         logger.info(
             f"Call {pc_id} on session {call.session_id}: model {model} on {server}, context "
             f"{context_size}, kept loaded {keep_alive}s, voice {voice}, speech pause "
-            f"{vad_stop_ms} ms, {len(history)} earlier messages, {len(context.messages)} of "
-            f"them after the summary ({len(session['summary'])} characters)"
+            f"{vad_stop_ms} ms, speech recognition {engine}, {len(history)} earlier "
+            f"messages, {len(context.messages)} of them after the summary "
+            f"({len(session['summary'])} characters)"
         )
 
         def background(coro: Coroutine) -> None:
@@ -517,10 +518,22 @@ class Bot:
             webrtc_connection=connection,
             params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
         )
-        stt = SharedWhisperSTTService(
-            whisper=self.whisper,
-            settings=WhisperSTTService.Settings(model=config.whisper_model, language=Language.EN),
-        )
+
+        def stt_fell_back(message: str) -> None:
+            send({"type": "notice", "key": "stt", "message": message})
+
+        stt: SharedWhisperSTTService | ParakeetSTTService
+        if engine == PARAKEET and self.parakeet is not None:
+            stt = ParakeetSTTService(
+                loader=self.parakeet, fallback=self.whisper, on_fallback=stt_fell_back
+            )
+        else:
+            stt = SharedWhisperSTTService(
+                whisper=self.whisper,
+                settings=WhisperSTTService.Settings(
+                    model=config.whisper_model, language=Language.EN
+                ),
+            )
         # The system instruction is the session's system prompt plus its summary.
         llm = MemoryLLMService(
             summary=session["summary"],
@@ -651,6 +664,11 @@ class Bot:
             async def one(name: str, what: str) -> None:
                 if name == "ollama":
                     error = await warm_up_model(what)
+                elif name.startswith("stt"):
+                    # Never an error: a model that cannot be loaded gives way to
+                    # Whisper, and the page gets a notice of its own.
+                    await stt.prepare()
+                    error = None
                 else:
                     error = await upstreams.warm_up_voice(what)
                 pending.discard(name)
@@ -731,10 +749,23 @@ class Bot:
         async def on_pipeline_error(worker: PipelineWorker, frame: ErrorFrame) -> None:
             errors.handle(frame)
 
+        async def warm_up_all() -> None:
+            targets = {"ollama": model, "chatterbox": tts.settings.voice}
+            if isinstance(stt, ParakeetSTTService) and self.parakeet:
+                # Loading Parakeet the first time takes seconds, downloading it
+                # minutes; the page says which.
+                if not await self.parakeet.downloaded():
+                    targets["stt-download"] = PARAKEET_SIZES.get(config.parakeet or "", "")
+                elif not self.parakeet.loaded:
+                    targets["stt"] = PARAKEET
+            await warm_up(targets)
+
         @transport.event_handler("on_client_connected")
         async def on_client_connected(transport, client) -> None:
             connected.set()
-            background(warm_up({"ollama": model, "chatterbox": tts.settings.voice}))
+            if engine_note:
+                send({"type": "notice", "key": "stt", "message": engine_note})
+            background(warm_up_all())
             # A session whose stored tail is over budget is folded now, in the
             # background; turns before it finishes use the full tail.
             memory.request_fold()

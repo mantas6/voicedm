@@ -36,7 +36,7 @@ Browser (mic/speaker)
    ▼
 voicedm server (Python, FastAPI + Pipecat)
    ├─ Silero VAD ─ turn detection and interruptions
-   ├─ faster-whisper (CPU) ─ speech-to-text
+   ├─ faster-whisper or Parakeet (CPU) ─ speech-to-text
    ├─ Ollama (HTTP, one or more servers) ─ LLM, streamed
    ├─ Chatterbox TTS server (HTTP) ─ speech, per sentence
    └─ SQLite ─ sessions, messages, summaries, saved prompts
@@ -55,7 +55,7 @@ Speech-to-text runs inside the voicedm process.
 
 ```
 transport.input()
-  → STT (faster-whisper)
+  → STT (faster-whisper, or Parakeet: the session's choice)
   → user context aggregator
   → LLM (Ollama)
   → TTS (Chatterbox)
@@ -74,7 +74,8 @@ transport.input()
   session's speech pause (see Speech pause); its other values are Pipecat's defaults.
 - **STT:** Pipecat `WhisperSTTService` (faster-whisper), English-only model, CPU, `int8`.
   The default model is `base.en`; `small.en` is configurable if the CPU keeps up. The
-  model is loaded once at startup.
+  model is loaded once at startup. A session can pick Parakeet instead (see Speech
+  recognition).
 - **LLM:** a small Pipecat LLM service of our own (`ollama_llm.py`) that streams from
   the native `/api/chat` endpoint of the session's Ollama server, over the app's shared
   `httpx` client. Pipecat's `OLLamaLLMService` uses the OpenAI-compatible endpoint,
@@ -163,6 +164,7 @@ system prompt and whether actions are voiced as sounds (below). The UI can chang
   effect from the next turn. (The system prompt is the LLM service's `system_instruction` setting, not a
   message in the context: Pipecat deprecates system messages in `LLMContext`.)
   Voicing actions as sounds switches from the next sentence.
+  The speech recogniser is the exception: it applies from the next call.
 
 The model list comes from each Ollama server's `/api/tags` and the voice list from
 Chatterbox `/v1/audio/voices`. Both are proxied by the server so the browser only talks
@@ -202,6 +204,42 @@ That replaces all VAD values, so the frame carries Pipecat's defaults for the ot
 built by the same function as at call start. `set_params` also resets the analyzer's
 speech state: a change that arrives while the user is mid-phrase may end that piece
 early if it lands in a short pause; from the next phrase on, the new pause holds.
+
+### Speech recognition
+
+Each session picks the recogniser of its calls (`stt_engine`): `whisper` (the default,
+also for sessions from before the setting) or `parakeet`, NVIDIA's Parakeet TDT 0.6B
+v2 (English only, CC-BY-4.0) as an ONNX export (`istupakov/parakeet-tdt-0.6b-v2-onnx`,
+pinned revision) run on CPU by `onnx-asr`. On synthetic clips with background voices
+and a simulated distant microphone it got about 17% of words wrong where `base.en`
+got 40% (8% with a 0.8 s speech pause), at about the speed of `small.en`.
+
+- Pipecat has no local Parakeet service, so `stt.py` has one: a `SegmentedSTTService`
+  like Pipecat's Whisper service (raw 16 kHz PCM segments, cut by the user
+  aggregator's VAD, padded with 0.5 s of silence), sharing one model across calls.
+- The model is loaded on first use, not at start: a `ParakeetLoader` loads it in a
+  worker thread when a call that uses it connects (as part of the call's warm-up; a
+  segment that arrives first waits for the same load). If its files are not on disk
+  yet, they are downloaded first, into `VOICEDM_DATA_DIR/models` next to Whisper's;
+  the warm-up then reports `stt-download` instead of `stt`, and the page says it is
+  downloading. Once loaded it stays loaded.
+- If it cannot be loaded (no network, a bad file), the call goes on with the shared
+  Whisper model and the page gets a notice (`{"type": "notice", "key": "stt"}`);
+  the next call tries again. A session set to Parakeet on a server that no longer
+  offers it also gets Whisper and a notice.
+- Parakeet returns an empty text for silence and steady noise (fans), which is
+  dropped. It has no "no speech" filter like Whisper's: a segment of background
+  voices alone gives what those voices said, where Whisper mostly drops it.
+- The choice applies from the next call: a change during a call is stored but not
+  sent to the running pipeline (swapping the STT service mid-call is not worth it).
+- The server offers Parakeet unless `VOICEDM_PARAKEET=off` (or `onnx-asr` is not
+  installed); `/api/health` lists what it offers in `stt_engines`, the page offers
+  only those, and `PATCH` refuses another (422). `VOICEDM_PARAKEET` also picks the
+  build: `fp32` (default; 2.5 GB, about 2.5 GB of memory once loaded) or `int8`
+  (0.7 GB, about 1.2 GB). Measured on the same clips (12-thread CPU, rough timings),
+  `int8` got about a sixth more words wrong (15.3% against 12.9% at a 0.2 s pause,
+  7.9% against 6.9% at 0.8 s) for about 10% less time per clip, so `fp32` is the
+  default. Each loads in about 3 s once on disk.
 
 ### Keeping models loaded
 
@@ -296,6 +334,7 @@ sessions (
   context_size  INTEGER NOT NULL DEFAULT 4096, -- tokens Ollama loads the model with
   keep_alive    INTEGER NOT NULL DEFAULT 7200, -- seconds Ollama keeps it loaded; -1: no limit
   vad_stop_ms   INTEGER NOT NULL DEFAULT 200,  -- silence that ends a piece of speech (VAD)
+  stt_engine    TEXT NOT NULL DEFAULT 'whisper', -- speech recogniser: whisper or parakeet
   prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL
                                  -- saved prompt the text was picked from or saved as
 )
@@ -472,13 +511,13 @@ The summary prompt is a config value; the budget follows each session's context 
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
 | `DELETE` | `/api/prompts/{id}` | Delete a saved prompt (204) |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
-| `GET` | `/api/health` | Liveness, plus reachability of Ollama and Chatterbox, and of each Ollama server |
+| `GET` | `/api/health` | Liveness, plus reachability of Ollama and Chatterbox, and of each Ollama server, and the speech recognisers offered (`stt_engines`) |
 
 Only one call runs at a time. A second offer while a call is active gets HTTP 409 with
 `{"detail": {"message": ..., "session_id": ...}}`; the slot is claimed atomically and
@@ -491,7 +530,7 @@ answer by name (the page warns about the one its session uses). `PATCH` validate
 fields (422 for unknown fields, nulls, an empty model or voice, a `context_size` that
 is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is not
 one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 400,
-600, 800 and 1000, an `ollama_server` that is
+600, 800 and 1000, an `stt_engine` that the server does not offer, an `ollama_server` that is
 not configured, and a model or voice that the server or Chatterbox does not list; a
 model sent without a server is looked for on all of them, and one sent alone moves the
 current model to that server; a service that cannot be asked right now does not block
@@ -619,6 +658,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL, or several separated by commas |
 | `VOICEDM_CHATTERBOX_URL` | `http://localhost:8004` | Chatterbox TTS server base URL |
 | `VOICEDM_WHISPER_MODEL` | `base.en` | faster-whisper model name, or a directory holding a converted model |
+| `VOICEDM_PARAKEET` | `fp32` | Parakeet build to offer (`fp32` or `int8`), or `off` |
 | `VOICEDM_DEFAULT_MODEL` | first installed model | Model for new sessions |
 | `VOICEDM_DEFAULT_VOICE` | first listed voice | Voice for new sessions |
 | `VOICEDM_STUN_URL` | unset | Optional STUN server |
@@ -646,6 +686,7 @@ src/voicedm/
   config.py
   app.py                   FastAPI routes, static files
   bot.py                   Pipecat pipeline per call
+  stt.py                   speech to text: shared Whisper, Parakeet loaded on first use
   ollama_llm.py            the call's LLM service on Ollama's native streaming chat
   tts_chatterbox.py
   expressions.py           actions such as *laughs* to Chatterbox sound tags
@@ -672,7 +713,9 @@ docs/
   the only override is `docopt` (an sdist without its setuptools build dependency).
   `ffmpeg` is not needed at runtime (PyAV bundles its own libraries). The closure is
   about 1 GB, mostly the wheels' bundled libraries (OpenCV, which Pipecat depends on,
-  ctranslate2, PyAV, onnxruntime, numpy). `nix run .` starts the server.
+  ctranslate2, PyAV, onnxruntime, numpy). `nix run .` starts the server. `onnx-asr`
+  (Parakeet) is a pure-Python wheel from the lock like the rest, on the onnxruntime
+  already there for Silero; no model is in the package or the store.
 - **NixOS module** `services.voicedm` (`nix/module.nix`):
   - `enable`, `package`, `host`, `port`, `openFirewall`
   - `ollamaUrls` (a list; the old single `ollamaUrl` still works through
@@ -680,6 +723,10 @@ docs/
   - `whisperModelPath`: a local CTranslate2 Whisper model directory used instead of
     `whisperModel`, with `HF_HUB_OFFLINE=1`, for hosts without Hugging Face access
     (and the VM test). `VOICEDM_WHISPER_MODEL` takes a model name or such a directory.
+  - `parakeet.enable` (default true) and `parakeet.variant` (`fp32` or `int8`), as
+    `VOICEDM_PARAKEET`. Parakeet is downloaded by the first call that uses it, into
+    the state directory, so the sandbox needs nothing more (the unit can already
+    reach the network, and onnxruntime already runs there for Silero).
   - `environment` for extra variables (the summary settings, default model and voice,
     TTS timeout, log level)
   - systemd service with `DynamicUser`, `StateDirectory=voicedm` (database plus the

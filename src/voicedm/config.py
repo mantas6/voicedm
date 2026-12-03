@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -33,6 +34,21 @@ DEFAULT_KEEP_ALIVE = 7200
 # same time. 200 ms is Pipecat's default.
 VAD_STOP_PAUSES = (200, 400, 600, 800, 1000)
 DEFAULT_VAD_STOP_MS = 200
+
+# The speech recognisers a session can pick (``stt_engine``), and the one of the first
+# session; later sessions copy theirs. Whisper's model is loaded at start; Parakeet's
+# on the first call that uses it.
+WHISPER = "whisper"
+PARAKEET = "parakeet"
+STT_ENGINES = (WHISPER, PARAKEET)
+DEFAULT_STT_ENGINE = WHISPER
+
+# The builds of the Parakeet model the server can run (``VOICEDM_PARAKEET``), and the
+# default. On noisy test speech the full-precision build (2.5 GB, about 2.5 GB of
+# memory once loaded) got about a sixth fewer words wrong than the quantised one
+# (0.7 GB, about 1.2 GB of memory), which was only about a tenth faster.
+PARAKEET_VARIANTS = ("fp32", "int8")
+DEFAULT_PARAKEET = "fp32"
 
 # Instructions for folding older messages into a session's summary (see memory.py).
 DEFAULT_SUMMARY_PROMPT = (
@@ -91,6 +107,8 @@ class Config:
     ollama_urls: tuple[str, ...] = ("http://localhost:11434",)
     chatterbox_url: str = "http://localhost:8004"
     whisper_model: str = "base.en"
+    # The Parakeet build to offer (one of ``PARAKEET_VARIANTS``), or None for none.
+    parakeet: str | None = DEFAULT_PARAKEET
     # None means "first installed model" / "first listed voice", resolved at runtime.
     default_model: str | None = None
     default_voice: str | None = None
@@ -111,6 +129,19 @@ class Config:
             raise ValueError("VOICEDM_OLLAMA_URL must name at least one Ollama server")
         server_names(urls)  # names must be unique
         object.__setattr__(self, "ollama_urls", urls)
+        if self.parakeet is not None and self.parakeet not in PARAKEET_VARIANTS:
+            raise ValueError(
+                f"VOICEDM_PARAKEET must be one of {', '.join(PARAKEET_VARIANTS)} or off, "
+                f"not {self.parakeet!r}"
+            )
+
+    @property
+    def stt_engines(self) -> tuple[str, ...]:
+        """The speech recognisers this server can run: Whisper always, Parakeet unless
+        it is switched off or its library is missing."""
+        if self.parakeet is None or importlib.util.find_spec("onnx_asr") is None:
+            return (WHISPER,)
+        return STT_ENGINES
 
     @property
     def ollama_servers(self) -> dict[str, str]:
@@ -127,6 +158,7 @@ class Config:
 
         defaults = cls()
         max_age = int(get("SESSION_MAX_AGE_DAYS") or defaults.session_max_age_days)
+        parakeet = (get("PARAKEET") or defaults.parakeet or "off").lower()
         if max_age < 0:
             raise ValueError("VOICEDM_SESSION_MAX_AGE_DAYS must be a number of days, or 0")
         return cls(
@@ -136,6 +168,7 @@ class Config:
             ollama_urls=parse_urls(get("OLLAMA_URL") or defaults.ollama_urls),
             chatterbox_url=(get("CHATTERBOX_URL") or defaults.chatterbox_url).rstrip("/"),
             whisper_model=get("WHISPER_MODEL") or defaults.whisper_model,
+            parakeet=None if parakeet == "off" else parakeet,
             default_model=get("DEFAULT_MODEL"),
             default_voice=get("DEFAULT_VOICE"),
             stun_url=get("STUN_URL"),

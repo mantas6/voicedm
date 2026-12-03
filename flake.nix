@@ -105,6 +105,26 @@
             in
             assert url == "http://ollama.example.lan:11434";
             pkgs.runCommand "voicedm-module-ollama-url" { } "touch $out";
+          # Parakeet is offered by default, as the fp32 build, and can be switched off
+          # or set to the int8 build.
+          module-parakeet =
+            let
+              parakeet =
+                settings:
+                (pkgs.nixos {
+                  imports = [ self.nixosModules.default ];
+                  services.voicedm = {
+                    enable = true;
+                  }
+                  // settings;
+                  boot.isContainer = true;
+                  system.stateVersion = "25.11";
+                }).config.systemd.services.voicedm.environment.VOICEDM_PARAKEET;
+            in
+            assert parakeet { } == "fp32";
+            assert parakeet { parakeet.variant = "int8"; } == "int8";
+            assert parakeet { parakeet.enable = false; } == "off";
+            pkgs.runCommand "voicedm-module-parakeet" { } "touch $out";
           vm-test = import ./nix/vm-test.nix {
             inherit pkgs;
             module = self.nixosModules.default;

@@ -26,8 +26,10 @@ let
     VOICEDM_SESSION_MAX_AGE_DAYS = toString cfg.sessionMaxAgeDays;
     VOICEDM_WHISPER_MODEL =
       if cfg.whisperModelPath != null then "${cfg.whisperModelPath}" else cfg.whisperModel;
+    VOICEDM_PARAKEET = if cfg.parakeet.enable then cfg.parakeet.variant else "off";
     # DynamicUser has no writable home: anything the libraries cache goes to the
-    # cache directory (the Whisper model itself lives in VOICEDM_DATA_DIR/models).
+    # cache directory (the Whisper and Parakeet models themselves live in
+    # VOICEDM_DATA_DIR/models).
     HOME = "/var/lib/voicedm";
     XDG_CACHE_HOME = "/var/cache/voicedm";
     HF_HOME = "/var/cache/voicedm/huggingface";
@@ -135,6 +137,39 @@ in
       '';
     };
 
+    parakeet = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        example = false;
+        description = ''
+          Offer NVIDIA's Parakeet TDT 0.6B v2 as a session's speech recognition, next
+          to Whisper (English only; better with background noise and a distant
+          microphone). Nothing is loaded until a call uses it: the first such call
+          downloads the model from Hugging Face into the state directory
+          (`istupakov/parakeet-tdt-0.6b-v2-onnx`, at a fixed revision) and loads it,
+          and it then stays in memory until the service stops. When it cannot be
+          downloaded or loaded (no network, `whisperModelPath` set, which keeps the
+          service off Hugging Face), the call uses Whisper and the page says so.
+          The model is licensed CC-BY-4.0.
+        '';
+      };
+
+      variant = mkOption {
+        type = types.enum [
+          "fp32"
+          "int8"
+        ];
+        default = "fp32";
+        example = "int8";
+        description = ''
+          Which build of Parakeet to use. `fp32`: a 2.5 GB download and about 2.5 GB
+          of memory once loaded. `int8`: 0.7 GB and about 1.2 GB, slightly faster,
+          but it got about a sixth more words wrong in noisy tests.
+        '';
+      };
+    };
+
     sessionMaxAgeDays = mkOption {
       type = types.ints.unsigned;
       default = 14;
@@ -199,6 +234,7 @@ in
         Restart = "on-failure";
         RestartSec = 5;
         # Loading the Whisper model (and downloading it on first start) takes a while.
+        # Parakeet is loaded (and downloaded) later, by the first call that uses it.
         TimeoutStartSec = "10min";
         # The server ends a running call on SIGTERM and gives it a few seconds.
         TimeoutStopSec = 30;

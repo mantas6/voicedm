@@ -19,6 +19,8 @@ const els = {
   contextSize: $("context-size"),
   keepAlive: $("keep-alive"),
   vadStop: $("vad-stop"),
+  sttEngine: $("stt-engine"),
+  sttHint: $("stt-engine-hint"),
   unloadModels: $("unload-models"),
   unloadNote: $("unload-note"),
   voice: $("voice"),
@@ -172,7 +174,17 @@ const STATUS_TEXT = {
   reconnecting: "Reconnecting…",
 };
 
-const UPSTREAM_NAMES = { ollama: "the language model", chatterbox: "the voice" };
+const UPSTREAM_NAMES = {
+  ollama: "the language model",
+  chatterbox: "the voice",
+  stt: "speech recognition",
+  "stt-download": "speech recognition (downloading Parakeet, first time only)",
+};
+
+// The speech recognisers, as the Settings dialog names them.
+const STT_NAMES = { whisper: "Whisper (default)", parakeet: "Parakeet (better in noise)" };
+// The hint under the select as the page has it, for a server that offers Parakeet.
+const STT_HINT = els.sttHint.textContent;
 
 function setCallState(name, text) {
   clearTimeout(state.listenTimer);
@@ -450,6 +462,7 @@ function renderSettings() {
   els.contextSize.value = String(s.context_size);
   els.keepAlive.value = String(s.keep_alive);
   els.vadStop.value = String(s.vad_stop_ms);
+  renderSttEngine(s);
   els.expressions.checked = s.expressions;
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   renderSavedPrompts();
@@ -461,6 +474,25 @@ function renderSettings() {
   // The session's Ollama server decides whether a call can start; it changes with
   // the session, the model picked, and once the model lists are known.
   renderAvailability();
+}
+
+// The speech recognisers this server runs (from the health check); the session's own
+// is shown even when the server no longer runs it, marked so.
+function renderSttEngine(s) {
+  const engines = state.health?.stt_engines ?? [s.stt_engine];
+  els.sttEngine.replaceChildren();
+  for (const name of engines.includes(s.stt_engine) ? engines : [...engines, s.stt_engine]) {
+    const label = engines.includes(name)
+      ? (STT_NAMES[name] ?? name)
+      : `${name[0].toUpperCase()}${name.slice(1)} (not available on this server)`;
+    const option = el("option", "", label);
+    option.value = name;
+    els.sttEngine.append(option);
+  }
+  els.sttEngine.value = s.stt_engine;
+  els.sttHint.textContent = engines.includes("parakeet")
+    ? STT_HINT
+    : "This server runs Whisper only (Parakeet is switched off or not installed).";
 }
 
 // The text for the prompt field: what was typed and not stored yet, else the session's.
@@ -544,7 +576,8 @@ async function patchSession(changes) {
     const { messages, ...fields } = updated;
     Object.assign(state.session, fields);
     if (!inCall()) state.session.messages = messages;
-    setSettingsNote(inCall() ? "Saved; applies from the next turn." : "Saved.");
+    const next = "stt_engine" in changes ? "call" : "turn";
+    setSettingsNote(inCall() ? `Saved; applies from the next ${next}.` : "Saved.");
     renderSettings();
     await loadSessions().catch(() => {});
     return true;
@@ -1441,6 +1474,7 @@ async function refreshHealth() {
     if (h.upstreams.chatterbox && !before.upstreams?.chatterbox) loadVoices();
   }
   renderAvailability();
+  if (state.session) renderSttEngine(state.session);
   if (h.call && !inCall()) loadSessions().catch(() => {});
   const down = h.status !== "ok" || !sessionServerUp(h);
   state.healthTimer = setTimeout(refreshHealth, down ? HEALTH_POLL_DOWN_MS : HEALTH_POLL_MS);
@@ -1561,6 +1595,7 @@ els.keepAlive.addEventListener("change", () =>
 els.vadStop.addEventListener("change", () =>
   patchSession({ vad_stop_ms: Number(els.vadStop.value) }),
 );
+els.sttEngine.addEventListener("change", () => patchSession({ stt_engine: els.sttEngine.value }));
 els.unloadModels.addEventListener("click", unloadModels);
 els.expressions.addEventListener("change", () =>
   patchSession({ expressions: els.expressions.checked }),

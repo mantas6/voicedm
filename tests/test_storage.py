@@ -23,7 +23,7 @@ def test_fresh_database_gets_the_schema(tmp_path):
     assert columns == {
         "id", "created_at", "updated_at", "model", "ollama_server", "voice",
         "system_prompt", "summary", "summary_upto", "expressions", "context_size",
-        "prompt_id", "keep_alive", "vad_stop_ms",
+        "prompt_id", "keep_alive", "vad_stop_ms", "stt_engine",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     assert columns == {

@@ -96,6 +96,8 @@ pkgs.testers.runNixOSTest {
                 "127.0.0.1:11434": True, "127.0.0.1:11435": True, "127.0.0.1:11439": False
             },
             "call": None,
+            # Parakeet is offered (as by default), though nothing of it is loaded yet.
+            "stt_engines": ["whisper", "parakeet"],
         }, health
 
     with subtest("models of every server and voices come through the proxy"):
@@ -161,6 +163,20 @@ pkgs.testers.runNixOSTest {
             f"-d '{{\"vad_stop_ms\": 300}}' http://server:8780/api/sessions/{created['id']}"
         )
 
+    with subtest("a speech recogniser is picked, and Parakeet is not loaded before a call"):
+        assert created["stt_engine"] == "whisper", created
+        picked = send("PATCH", f"/api/sessions/{created['id']}", {"stt_engine": "parakeet"})
+        assert picked["stt_engine"] == "parakeet", picked
+        client.fail(
+            "curl -sf -X PATCH -H 'content-type: application/json' "
+            f"-d '{{\"stt_engine\": \"vosk\"}}' http://server:8780/api/sessions/{created['id']}"
+        )
+        # The call below runs on Whisper: there is no network for Parakeet here.
+        back = send("PATCH", f"/api/sessions/{created['id']}", {"stt_engine": "whisper"})
+        assert back["stt_engine"] == "whisper", back
+        server.fail("ls -d /var/lib/voicedm/models/*parakeet*")
+        server.fail("journalctl -u voicedm | grep -i parakeet")
+
     with subtest("the page is served"):
         page = client.succeed("curl -sf http://server:8780/")
         assert "<html" in page.lower(), page[:200]
@@ -180,6 +196,7 @@ pkgs.testers.runNixOSTest {
         server.succeed("journalctl -u voicedm | grep -q 'Turn timing (session'")
         # The call ran with the session's speech pause.
         server.succeed("journalctl -u voicedm | grep -q 'speech pause 800 ms'")
+        server.succeed("journalctl -u voicedm | grep -q 'speech recognition whisper'")
         # The fake servers refuse models they do not have, so the answer came from
         # the second one.
         server.succeed(

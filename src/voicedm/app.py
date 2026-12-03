@@ -28,6 +28,7 @@ from pydantic import (
     Field,
     StrictBool,
     StrictInt,
+    StrictStr,
     StringConstraints,
 )
 from starlette.datastructures import Headers
@@ -40,9 +41,11 @@ from voicedm.config import (
     CONTEXT_SIZES,
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_KEEP_ALIVE,
+    DEFAULT_STT_ENGINE,
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_VAD_STOP_MS,
     KEEP_ALIVES,
+    STT_ENGINES,
     VAD_STOP_PAUSES,
     Config,
 )
@@ -249,6 +252,15 @@ def offered_vad_stop(milliseconds: int) -> int:
 VadStop = Annotated[StrictInt, AfterValidator(offered_vad_stop)]
 
 
+def known_stt_engine(engine: str) -> str:
+    if engine not in STT_ENGINES:
+        raise ValueError(f"the speech recognition must be one of {', '.join(STT_ENGINES)}")
+    return engine
+
+
+SttEngine = Annotated[StrictStr, AfterValidator(known_stt_engine)]
+
+
 class NewPrompt(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -295,6 +307,9 @@ class SessionPatch(BaseModel):
     # Milliseconds of silence after which voice detection ends a piece of the user's
     # speech; one of ``VAD_STOP_PAUSES``.
     vad_stop_ms: VadStop = Field(default=None)
+    # The speech recogniser of the session's calls, one of ``STT_ENGINES`` that this
+    # server runs; a change applies from the next call.
+    stt_engine: SttEngine = Field(default=None)
     # The saved prompt the system prompt was picked from or saved as; null for none.
     # The page keeps it so that it can offer to save the text over that prompt.
     prompt_id: StrictInt | None = None
@@ -387,14 +402,21 @@ def create_app(
 
     @app.get("/api/health")
     async def health(request: Request) -> dict:
-        """Liveness, whether Ollama and Chatterbox answer, and the running call.
+        """Liveness, whether Ollama and Chatterbox answer, the running call, and the
+        speech recognisers this server runs.
 
         ``upstreams.ollama`` is true while at least one Ollama server answers;
         ``ollama_servers`` has each server's answer, by name.
         """
         call = {"session_id": slot.call.session_id} if slot.call else None
         upstreams, servers = await upstreams_of(request).health()
-        return {"status": "ok", "upstreams": upstreams, "ollama_servers": servers, "call": call}
+        return {
+            "status": "ok",
+            "upstreams": upstreams,
+            "ollama_servers": servers,
+            "call": call,
+            "stt_engines": list(config.stt_engines),
+        }
 
     @app.get("/api/models")
     async def models(request: Request) -> list[dict]:
@@ -434,11 +456,15 @@ def create_app(
             source = await store.latest_session()
         expressions, context_size, prompt_id = False, DEFAULT_CONTEXT_SIZE, None
         keep_alive, vad_stop_ms = DEFAULT_KEEP_ALIVE, DEFAULT_VAD_STOP_MS
+        stt_engine = DEFAULT_STT_ENGINE
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
             server, expressions = source["ollama_server"], source["expressions"]
             context_size, prompt_id = source["context_size"], source["prompt_id"]
             keep_alive, vad_stop_ms = source["keep_alive"], source["vad_stop_ms"]
+            # A recogniser this server no longer runs is not passed on.
+            if source["stt_engine"] in config.stt_engines:
+                stt_engine = source["stt_engine"]
         else:
             upstreams = upstreams_of(request)
             try:
@@ -459,6 +485,7 @@ def create_app(
             context_size=context_size,
             keep_alive=keep_alive,
             vad_stop_ms=vad_stop_ms,
+            stt_engine=stt_engine,
             prompt_id=prompt_id,
         )
         return {**with_call_state(session), "messages": []}
@@ -472,7 +499,7 @@ def create_app(
     @app.patch("/api/sessions/{session_id}")
     async def patch_session(request: Request, session_id: int, body: SessionPatch) -> dict:
         """Change settings; a call running on the session picks them up from its next
-        turn.
+        turn, except the speech recogniser, which applies from the next call.
 
         A model is checked on the server sent with it, or without one on all of them
         (and the server is then found when the model is used). A server sent alone
@@ -488,6 +515,11 @@ def create_app(
         server = changes.get("ollama_server")
         if server is not None and server not in upstreams.ollama:
             raise HTTPException(status_code=422, detail=f"No Ollama server is called “{server}”.")
+        engine = changes.get("stt_engine")
+        if engine is not None and engine not in config.stt_engines:
+            raise HTTPException(
+                status_code=422, detail=f"This server cannot run {engine.capitalize()}."
+            )
         if "model" in changes and server is None:
             changes["ollama_server"] = None
         problem = None
@@ -516,8 +548,10 @@ def create_app(
             changes["prompt_id"] = None
             session = await store.update_session(session_id, **changes)
         call = active_call(session_id)
-        # Which saved prompt the text came from is nothing to the call.
+        # Which saved prompt the text came from is nothing to the call, and the speech
+        # recogniser is the one it started with.
         changes.pop("prompt_id", None)
+        changes.pop("stt_engine", None)
         if switching:
             # A new model goes with the server it is on (found now if none was sent),
             # as a running call may have to move to it.

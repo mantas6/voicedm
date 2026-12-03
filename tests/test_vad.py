@@ -60,7 +60,7 @@ async def test_version_11_database_keeps_the_pause_its_sessions_ran_with(tmp_pat
     monkeypatch.undo()
 
     s = Storage(path)
-    assert s.version == len(MIGRATIONS) == 12
+    assert s.version == len(MIGRATIONS)
     session = await s.get_session(1)
     assert (session["vad_stop_ms"], session["keep_alive"]) == (200, 300)
     assert session["updated_at"] == "u"
