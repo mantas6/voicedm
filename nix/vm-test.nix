@@ -115,6 +115,7 @@ pkgs.testers.runNixOSTest {
         assert created["ollama_server"] == "127.0.0.1:11434", created
         assert created["voice"] == "stub-voice.wav", created
         assert created["context_size"] == 4096, created
+        assert created["keep_alive"] == 7200, created
         assert created["title"] is None, created  # no messages yet
         send("PATCH", f"/api/sessions/{created['id']}", {"system_prompt": "VM test"})
         assert get(f"/api/sessions/{created['id']}")["system_prompt"] == "VM test"
@@ -129,6 +130,11 @@ pkgs.testers.runNixOSTest {
         assert (moved["model"], moved["ollama_server"]) == (
             "second-model:latest", "127.0.0.1:11435"
         ), moved
+        # The model the session left is unloaded from its server at once.
+        server.succeed(
+            "journalctl -u fake-ollama | grep -q "
+            "'/api/generate model=stub-model:latest num_ctx=None keep_alive=0'"
+        )
 
     with subtest("a context size is picked"):
         resized = send("PATCH", f"/api/sessions/{created['id']}", {"context_size": 16384})
@@ -136,6 +142,14 @@ pkgs.testers.runNixOSTest {
         client.fail(
             "curl -sf -X PATCH -H 'content-type: application/json' "
             f"-d '{{\"context_size\": 5000}}' http://server:8780/api/sessions/{created['id']}"
+        )
+
+    with subtest("a time to keep the model loaded is picked"):
+        kept = send("PATCH", f"/api/sessions/{created['id']}", {"keep_alive": 28800})
+        assert kept["keep_alive"] == 28800, kept
+        client.fail(
+            "curl -sf -X PATCH -H 'content-type: application/json' "
+            f"-d '{{\"keep_alive\": 60}}' http://server:8780/api/sessions/{created['id']}"
         )
 
     with subtest("the page is served"):
@@ -161,16 +175,35 @@ pkgs.testers.runNixOSTest {
             "journalctl -u voicedm | grep -q 'model second-model:latest on 127.0.0.1:11435'"
         )
 
-    with subtest("every request to Ollama carries the session's context size"):
+    with subtest("every request to Ollama carries the session's context size and time"):
         requests = server.succeed("journalctl -u fake-ollama-2 | grep 'ollama /api/'")
         print(requests)
-        assert "/api/generate model=second-model:latest num_ctx=16384" in requests, requests
-        assert "/api/chat model=second-model:latest num_ctx=16384" in requests, requests
+        assert (
+            "/api/generate model=second-model:latest num_ctx=16384 keep_alive=28800" in requests
+        ), requests
+        assert (
+            "/api/chat model=second-model:latest num_ctx=16384 keep_alive=28800" in requests
+        ), requests
         assert "num_ctx=None" not in requests, requests
+        assert "keep_alive=None" not in requests, requests
         # That Ollama gives the model only 8192, and the server notices.
         server.succeed(
             "journalctl -u voicedm | grep -q 'loaded with 8192 tokens of context, not the 16384'"
         )
+
+    with subtest("every loaded model is unloaded on request"):
+        server.succeed("curl -sf http://127.0.0.1:11435/api/ps | grep -q second-model")
+        results = send("POST", "/api/models/unload", {})
+        print(results)
+        assert [(r["server"], r["unloaded"]) for r in results] == [
+            ("127.0.0.1:11434", []),
+            ("127.0.0.1:11435", ["second-model:latest"]),
+            ("127.0.0.1:11439", []),
+        ], results
+        assert [r["error"] for r in results[:2]] == [None, None], results
+        assert "Cannot reach" in results[2]["error"], results
+        loaded = json.loads(server.succeed("curl -sf http://127.0.0.1:11435/api/ps"))
+        assert loaded == {"models": []}, loaded
 
     with subtest("the service ran hardened, without network access to Hugging Face"):
         print(server.succeed("systemd-analyze security voicedm.service"))

@@ -19,6 +19,26 @@ OLLAMA_WARMUP_TIMEOUT = 300.0
 # after the model is loaded, which can take minutes.
 OLLAMA_CHAT_TIMEOUT = httpx.Timeout(600.0, connect=10.0)
 WARMUP_TEXT = "Hi."
+# Seconds to wait for Ollama to unload a model: it only marks it to go and answers.
+OLLAMA_UNLOAD_TIMEOUT = 10.0
+
+
+def ollama_body(model: str, context_size: int, keep_alive: int, **fields: Any) -> dict[str, Any]:
+    """The body of every request to Ollama that uses a model (all but an unload).
+
+    Ollama keeps one copy of a model loaded with one context size, and reloads it,
+    losing the cache of what it has read, for a request that asks for another size or
+    for none (the server's default); so every request sends the session's
+    ``context_size``. ``keep_alive`` (seconds, -1 for no limit) is how long the model
+    then stays loaded after the request: each request restarts that timer with its
+    own value, and one without it would leave the previous one.
+    """
+    return {
+        "model": model,
+        **fields,
+        "keep_alive": keep_alive,
+        "options": {"num_ctx": context_size},
+    }
 
 
 OLLAMA = "the language model server (Ollama)"
@@ -260,14 +280,6 @@ class Upstreams:
             raise UpstreamError("Chatterbox lists no voices", "empty")
         return voices[0]
 
-    @staticmethod
-    def _options(context_size: int) -> dict[str, Any]:
-        """The model options of every request to Ollama. Ollama keeps one copy of a
-        model loaded with one context size, and reloads it for a request that asks
-        for another (or for none: the server's default), so every request of a call
-        sends the session's size."""
-        return {"num_ctx": context_size}
-
     async def chat(
         self,
         model: str,
@@ -276,6 +288,7 @@ class Upstreams:
         server: str | None = None,
         *,
         context_size: int,
+        keep_alive: int,
     ) -> str:
         """A one-off chat completion on Ollama's native API, not streamed; the reply text.
 
@@ -283,12 +296,7 @@ class Upstreams:
         ``limit`` bounds the whole request, in seconds.
         """
         url = f"{self.ollama_url(server)}/api/chat"
-        body = {
-            "model": model,
-            "messages": messages,
-            "stream": False,
-            "options": self._options(context_size),
-        }
+        body = ollama_body(model, context_size, keep_alive, messages=messages, stream=False)
         reply = await self._request("POST", url, limit, json=body)
         try:
             content = reply["message"]["content"]
@@ -300,7 +308,13 @@ class Upstreams:
         return content
 
     async def stream_chat(
-        self, model: str, messages: list[dict[str, str]], context_size: int, server: str | None
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        server: str | None,
+        *,
+        context_size: int,
+        keep_alive: int,
     ) -> AsyncIterator[dict]:
         """A streamed chat completion on Ollama's native API: each piece of the answer
         as Ollama sends it (``message.content``, ``message.thinking``; the last one has
@@ -311,12 +325,7 @@ class Upstreams:
         makes Ollama stop generating.
         """
         url = f"{self.ollama_url(server)}/api/chat"
-        body = {
-            "model": model,
-            "messages": messages,
-            "stream": True,
-            "options": self._options(context_size),
-        }
+        body = ollama_body(model, context_size, keep_alive, messages=messages, stream=True)
         try:
             async with self.client.stream(
                 "POST", url, json=body, timeout=OLLAMA_CHAT_TIMEOUT
@@ -330,11 +339,14 @@ class Upstreams:
         except httpx.HTTPError as e:
             raise self._failed("POST", url, e) from e
 
-    async def warm_up_ollama(self, model: str, server: str | None, context_size: int) -> None:
-        """Load ``model`` into memory with ``context_size``: a generate request without
-        a prompt does only that."""
+    async def warm_up_ollama(
+        self, model: str, server: str | None, *, context_size: int, keep_alive: int
+    ) -> None:
+        """Load ``model`` into memory with ``context_size`` for ``keep_alive``: a
+        generate request without a prompt does only that, and leaves the cache of a
+        model already loaded with that size alone."""
         url = f"{self.ollama_url(server)}/api/generate"
-        body = {"model": model, "stream": False, "options": self._options(context_size)}
+        body = ollama_body(model, context_size, keep_alive, stream=False)
         started = time.monotonic()
         await self._request("POST", url, OLLAMA_WARMUP_TIMEOUT, json=body)
         # Ollama reports no load time for a request without a prompt.
@@ -349,11 +361,15 @@ class Upstreams:
         body = {"model": "chatterbox", "input": WARMUP_TEXT, "voice": voice}
         await self._request("POST", url, self.tts_timeout, json=body)
 
-    async def warm_up_model(self, model: str, server: str | None, context_size: int) -> str | None:
-        """Load ``model`` on Ollama server ``server`` with ``context_size``. None if it
-        answered, else a message saying why not."""
+    async def warm_up_model(
+        self, model: str, server: str | None, *, context_size: int, keep_alive: int
+    ) -> str | None:
+        """Load ``model`` on Ollama server ``server`` with ``context_size`` for
+        ``keep_alive``. None if it answered, else a message saying why not."""
         try:
-            await self.warm_up_ollama(model, server, context_size)
+            await self.warm_up_ollama(
+                model, server, context_size=context_size, keep_alive=keep_alive
+            )
         except UpstreamError as e:
             logger.warning(f"Warm-up of {model} on {server or self.first_server} failed: {e}")
             return explain(e, self.service(server), model)
@@ -385,6 +401,60 @@ class Upstreams:
         except (UpstreamError, TypeError, KeyError) as e:
             logger.info(f"Cannot tell the context size {model} was loaded with: {e!r}")
         return None
+
+    async def loaded_models(self, server: str | None) -> list[str]:
+        """The models Ollama server ``server`` has loaded (``/api/ps``)."""
+        url = f"{self.ollama_url(server)}/api/ps"
+        body = await self._request("GET", url, LIST_TIMEOUT)
+        try:
+            return [entry.get("name") or entry["model"] for entry in body["models"]]
+        except (TypeError, KeyError, AttributeError) as e:
+            raise UpstreamError(f"unexpected /api/ps response: {e!r}") from e
+
+    async def unload(self, model: str, server: str | None) -> None:
+        """Unload ``model`` from Ollama server ``server`` now. A generate request
+        without a prompt and with no time to keep the model does only that; it loads
+        nothing that is not loaded."""
+        url = f"{self.ollama_url(server)}/api/generate"
+        body = {"model": model, "keep_alive": 0, "stream": False}
+        await self._request("POST", url, OLLAMA_UNLOAD_TIMEOUT, json=body)
+        logger.info(f"Ollama unloaded {model} ({server or self.first_server})")
+
+    async def release(self, model: str, server: str | None) -> bool:
+        """Unload ``model`` from ``server`` when a session leaves it; whether that
+        worked. A failure is only logged: it must not stop the switch."""
+        try:
+            await self.unload(model, server)
+        except UpstreamError as e:
+            logger.warning(f"Unloading {model} from {server or self.first_server} failed: {e}")
+            return False
+        return True
+
+    async def unload_all(self) -> dict[str, tuple[list[str], UpstreamError | None]]:
+        """Unload every model each Ollama server has loaded, whoever loaded it. By
+        server name, in the configured order: the models unloaded, and why not all
+        of them could be (or the list could not be had), if so. The servers are asked
+        at the same time."""
+
+        async def one(name: str) -> tuple[list[str], UpstreamError | None]:
+            try:
+                loaded = await self.loaded_models(name)
+            except UpstreamError as e:
+                logger.warning(f"Listing the loaded models of {name} failed: {e}")
+                return [], e
+            unloaded: list[str] = []
+            failed: UpstreamError | None = None
+            for model in loaded:
+                try:
+                    await self.unload(model, name)
+                    unloaded.append(model)
+                except UpstreamError as e:
+                    logger.warning(f"Unloading {model} from {name} failed: {e}")
+                    failed = failed or e
+            return unloaded, failed
+
+        results = await asyncio.gather(*(one(name) for name in self.ollama))
+        return dict(zip(self.ollama, results, strict=True))
 
     async def check_model(self, model: str, server: str | None) -> str | None:
         """Whether ``model`` is installed on Ollama server ``server`` or, without one,

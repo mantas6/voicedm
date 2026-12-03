@@ -164,14 +164,21 @@ def ollama_summariser(
     timeout: float,
     server: Callable[[], str | None],
     context_size: Callable[[], int],
+    keep_alive: Callable[[], int],
 ) -> Summariser:
     """Summarise with the call's current model on its server and with its context
-    size, so no second model has to be loaded and the loaded one is not reloaded."""
+    size, so no second model has to be loaded and the loaded one is not reloaded, and
+    with its keep-alive time, so the fold does not shorten how long it stays."""
 
     async def summarise(previous: str, messages: list[dict]) -> str:
         request = summary_request(prompt, previous, messages)
         return await upstreams.chat(
-            model(), request, timeout, server(), context_size=context_size()
+            model(),
+            request,
+            timeout,
+            server(),
+            context_size=context_size(),
+            keep_alive=keep_alive(),
         )
 
     return summarise

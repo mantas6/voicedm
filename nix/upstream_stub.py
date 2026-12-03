@@ -5,9 +5,12 @@ Usage: upstream_stub.py ollama PORT [MODEL [MAX_CONTEXT]] | upstream_stub.py cha
 A fake Ollama lists one model (``MODEL``, by default ``stub-model:latest``) and
 answers requests for no other, so a request sent to the wrong server fails. It also
 refuses a chat or generate request without a context size (``options.num_ctx``),
-which on a real Ollama would reload the model, and "loads" the model with at most
-``MAX_CONTEXT`` tokens of context (by default as many as asked for), as its list of
-loaded models (``/api/ps``) then says. Each request is logged with its context size.
+which on a real Ollama would reload the model, or without a time to keep the model
+loaded (``keep_alive``), and "loads" the model with at most ``MAX_CONTEXT`` tokens of
+context (by default as many as asked for), as its list of loaded models (``/api/ps``)
+then says. A generate request without a prompt and with ``keep_alive`` 0 unloads the
+model, as on a real Ollama. Each request is logged with its context size and
+``keep_alive``.
 """
 
 import io
@@ -67,7 +70,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"models": [{"name": self.model}]})
         elif self.service == "ollama" and self.path == "/api/ps":
             loaded = Handler.loaded
-            models = [{"name": self.model, "model": self.model, "context_length": loaded}]
+            models = [
+                {
+                    "name": self.model,
+                    "model": self.model,
+                    "context_length": loaded,
+                    "expires_at": "2000-01-01T00:00:00Z",
+                }
+            ]
             self.send_json({"models": models if loaded else []})
         elif self.service == "chatterbox" and self.path == "/v1/audio/voices":
             self.send_json({"voices": [VOICE]})
@@ -78,26 +88,47 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         request = json.loads(self.rfile.read(length) or b"{}")
         size = (request.get("options") or {}).get("num_ctx")
+        keep_alive = request.get("keep_alive")
         if self.service == "ollama":
-            print(f"ollama {self.path} model={request.get('model')} num_ctx={size}", flush=True)
+            print(
+                f"ollama {self.path} model={request.get('model')} num_ctx={size} "
+                f"keep_alive={keep_alive}",
+                flush=True,
+            )
         if self.service == "ollama" and request.get("model") != self.model:
             self.send(
                 404, json.dumps({"error": f"model '{request.get('model')}' not found"}).encode()
             )
+        elif (
+            self.service == "ollama"
+            and self.path == "/api/generate"
+            and keep_alive == 0
+            and not request.get("prompt")
+        ):
+            Handler.loaded = None
+            self.send_json(
+                {"model": self.model, "response": "", "done": True, "done_reason": "unload"}
+            )
         elif self.service == "ollama" and not isinstance(size, int):
             self.send(400, b'{"error": "no num_ctx: the model would be reloaded"}')
+        elif self.service == "ollama" and not isinstance(keep_alive, int):
+            self.send(400, b'{"error": "no keep_alive: the model would keep the last time"}')
         elif self.service == "ollama" and self.path == "/api/generate":
             Handler.loaded = min(size, self.max_context or size)
-            self.send_json({"model": self.model, "response": "", "done": True})
+            self.send_json(
+                {"model": self.model, "response": "", "done": True, "done_reason": "load"}
+            )
         elif (
             self.service == "ollama"
             and self.path == "/api/chat"
             and not request.get("stream", True)
         ):
+            Handler.loaded = min(size, self.max_context or size)
             self.send_json(
                 {"model": self.model, "message": {"role": "assistant", "content": REPLY}}
             )
         elif self.service == "ollama" and self.path == "/api/chat":
+            Handler.loaded = min(size, self.max_context or size)
             # Streamed reply; HTTP/1.0 without a length, so the body ends at close.
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")

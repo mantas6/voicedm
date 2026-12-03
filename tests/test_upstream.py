@@ -163,13 +163,17 @@ async def test_warm_up_loads_model_and_synthesizes_a_word():
 
     ups, client = make(handler)
     async with client:
-        assert await ups.warm_up_model("some-model", None, 8192) is None
+        assert (
+            await ups.warm_up_model("some-model", None, context_size=8192, keep_alive=7200) is None
+        )
         assert await ups.warm_up_voice("Beta.wav") is None
     by_path = dict(seen)
-    # Loaded with the call's context size, so its turns do not reload it.
+    # Loaded with the call's context size, so its turns do not reload it, and kept
+    # loaded for the session's time.
     assert by_path["/api/generate"] == {
         "model": "some-model",
         "stream": False,
+        "keep_alive": 7200,
         "options": {"num_ctx": 8192},
     }
     speech = by_path["/v1/audio/speech"]
@@ -185,7 +189,7 @@ async def test_warm_up_failures_say_which_upstream_and_why():
 
     ups, client = make(handler)
     async with client:
-        ollama = await ups.warm_up_model("missing:1b", None, 4096)
+        ollama = await ups.warm_up_model("missing:1b", None, context_size=4096, keep_alive=300)
         chatterbox = await ups.warm_up_voice("Alpha.wav")
     assert ollama == (
         "The model “missing:1b” is not available on the language model server (Ollama). "
@@ -203,7 +207,9 @@ async def test_warm_up_times_out(monkeypatch):
 
     ups, client = make(handler, tts_timeout=0.1)
     async with client:
-        ollama = await asyncio.wait_for(ups.warm_up_model("m", None, 4096), timeout=2)
+        ollama = await asyncio.wait_for(
+            ups.warm_up_model("m", None, context_size=4096, keep_alive=300), timeout=2
+        )
         chatterbox = await asyncio.wait_for(ups.warm_up_voice("v"), timeout=2)
     assert ollama == "The language model server (Ollama) did not answer in time."
     assert chatterbox == "The voice server (Chatterbox) did not answer in time."
@@ -220,8 +226,15 @@ async def test_chat_returns_the_reply_text():
     ups, client = make(handler)
     async with client:
         messages = [{"role": "user", "content": "hi"}]
-        assert await ups.chat("m", messages, limit=5, context_size=16384) == "A summary."
-    body = {"model": "m", "messages": messages, "stream": False, "options": {"num_ctx": 16384}}
+        reply = await ups.chat("m", messages, limit=5, context_size=16384, keep_alive=-1)
+        assert reply == "A summary."
+    body = {
+        "model": "m",
+        "messages": messages,
+        "stream": False,
+        "keep_alive": -1,
+        "options": {"num_ctx": 16384},
+    }
     assert requests == [("/api/chat", body)]
 
 
@@ -230,14 +243,14 @@ async def test_chat_failures_raise_upstream_error():
         ups, client = make(lambda request, r=response: r)
         async with client:
             with pytest.raises(UpstreamError):
-                await ups.chat("m", [], limit=5, context_size=4096)
+                await ups.chat("m", [], limit=5, context_size=4096, keep_alive=300)
 
 
 def ndjson(*pieces: dict) -> bytes:
     return b"".join(json.dumps(piece).encode() + b"\n" for piece in pieces)
 
 
-async def test_stream_chat_yields_each_piece_and_sends_the_context_size():
+async def test_stream_chat_yields_each_piece_and_sends_the_context_size_and_keep_alive():
     requests = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -252,14 +265,25 @@ async def test_stream_chat_yields_each_piece_and_sends_the_context_size():
     ups, client = make(handler, servers=THREE)
     messages = [{"role": "user", "content": "hi"}]
     async with client:
-        pieces = [p async for p in ups.stream_chat("m", messages, 8192, "cpu.test:11434")]
+        pieces = [
+            p
+            async for p in ups.stream_chat(
+                "m", messages, "cpu.test:11434", context_size=8192, keep_alive=1800
+            )
+        ]
     assert [p["message"]["content"] for p in pieces] == ["", "Hello.", ""]
     assert pieces[-1]["done"]
     assert requests == [
         (
             "cpu.test",
             "/api/chat",
-            {"model": "m", "messages": messages, "stream": True, "options": {"num_ctx": 8192}},
+            {
+                "model": "m",
+                "messages": messages,
+                "stream": True,
+                "keep_alive": 1800,
+                "options": {"num_ctx": 8192},
+            },
         )
     ]
 
@@ -276,7 +300,7 @@ async def test_stream_chat_failures(respond, kind, status):
     ups, client = make(respond)
     async with client:
         with pytest.raises(UpstreamError) as failure:
-            async for _ in ups.stream_chat("m", [], 4096, None):
+            async for _ in ups.stream_chat("m", [], None, context_size=4096, keep_alive=300):
                 pass
     assert (failure.value.kind, failure.value.status) == (kind, status)
 
@@ -292,7 +316,7 @@ async def test_stream_chat_unreachable_and_timeout():
         ups, client = make(handler)
         async with client:
             with pytest.raises(UpstreamError) as failure:
-                async for _ in ups.stream_chat("m", [], 4096, None):
+                async for _ in ups.stream_chat("m", [], None, context_size=4096, keep_alive=300):
                     pass
         assert failure.value.kind == kind
 
@@ -383,10 +407,17 @@ async def test_side_requests_go_to_the_named_server():
 
     ups, client = make(handler, servers=THREE)
     async with client:
-        reply = await ups.chat("small:1b", [], 5, "cpu.test:11434", context_size=4096)
+        reply = await ups.chat(
+            "small:1b", [], 5, "cpu.test:11434", context_size=4096, keep_alive=300
+        )
         assert reply == "from cpu.test"
-        assert await ups.warm_up_model("small:1b", "cpu.test:11434", 4096) is None
-        message = await ups.warm_up_model("small:1b", "gpu.test:11434", 4096)
+        assert (
+            await ups.warm_up_model("small:1b", "cpu.test:11434", context_size=4096, keep_alive=300)
+            is None
+        )
+        message = await ups.warm_up_model(
+            "small:1b", "gpu.test:11434", context_size=4096, keep_alive=300
+        )
     assert seen == [
         ("cpu.test", "/api/chat"),
         ("cpu.test", "/api/generate"),

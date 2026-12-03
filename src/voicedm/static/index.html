@@ -85,6 +85,29 @@
                 sizes need more memory and are slower; a change reloads the model.</small>
             </div>
           </div>
+          <div class="wide size-field">
+            <label for="keep-alive">Keep the model loaded</label>
+            <div class="size-row">
+              <select id="keep-alive" aria-describedby="keep-alive-hint">
+                <option value="300">5 minutes</option>
+                <option value="1800">30 minutes</option>
+                <option value="7200">2 hours</option>
+                <option value="28800">8 hours</option>
+                <option value="-1">No limit</option>
+              </select>
+              <small id="keep-alive-hint">The model and its cache stay in the server's
+                memory for this long after the last reply.</small>
+            </div>
+          </div>
+          <div class="wide size-field">
+            <div class="size-row">
+              <button id="unload-models" type="button" class="button"
+                      aria-describedby="unload-hint">Unload all models</button>
+              <small id="unload-hint">Frees the memory of every Ollama server now, also
+                from models other programs loaded.</small>
+            </div>
+            <p id="unload-note" class="prompt-note" role="status"></p>
+          </div>
           <label class="wide check">
             <input id="expressions" type="checkbox">
             <span>Voice actions as sounds

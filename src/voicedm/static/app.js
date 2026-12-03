@@ -17,6 +17,9 @@ const els = {
   settingsSummary: $("settings-summary"),
   model: $("model"),
   contextSize: $("context-size"),
+  keepAlive: $("keep-alive"),
+  unloadModels: $("unload-models"),
+  unloadNote: $("unload-note"),
   voice: $("voice"),
   expressions: $("expressions"),
   prompt: $("system-prompt"),
@@ -97,6 +100,7 @@ const state = {
   // selected while the text is edited, so the edits can be saved over it.
   promptChoice: null,
   promptBusy: false, // a change to the saved prompts is being sent
+  unloading: false, // an "Unload all models" request is on its way
   naming: null, // "new" or "rename" while the name field is shown
   // A press (mouse button or finger) in the settings panel is held. The note at the
   // top of the panel waits for it to end: showing it moves everything below down,
@@ -443,6 +447,7 @@ function renderSettings() {
   renderModels(s);
   fillSelect(els.voice, state.voices, s.voice, shortVoice);
   els.contextSize.value = String(s.context_size);
+  els.keepAlive.value = String(s.keep_alive);
   els.expressions.checked = s.expressions;
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   renderSavedPrompts();
@@ -764,8 +769,53 @@ function openSettings() {
   if (state.promptDraft?.sessionId !== state.session?.id) setSettingsNote(null);
   state.naming = null;
   setPromptNote(null);
+  if (!state.unloading) setUnloadNote(null);
   renderSavedPrompts();
   els.settings.showModal();
+}
+
+// -- unloading models --
+
+function setUnloadNote(text, error = false) {
+  els.unloadNote.textContent = text ?? "";
+  els.unloadNote.classList.toggle("error", error);
+}
+
+// "a", "a and b", "a, b and c"
+function joined(items) {
+  return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+}
+
+// What an unload did, from the server's answer: one entry per Ollama server with the
+// models it unloaded and, if something failed there, why (naming the server).
+function unloadOutcome(results) {
+  const parts = [];
+  for (const { server, unloaded } of results) {
+    if (!unloaded.length) continue;
+    const where = manyServers() ? ` from ${serverLabel(server)}` : "";
+    parts.push(`Unloaded ${joined(unloaded.map(shortModel))}${where}.`);
+  }
+  const errors = results.filter((entry) => entry.error).map((entry) => entry.error);
+  if (!parts.length && !errors.length) return { text: "Nothing was loaded.", error: false };
+  if (parts.length && inCall()) parts.push("The next reply loads the model again.");
+  if (!parts.length) parts.push("Nothing was unloaded.");
+  return { text: [...parts, ...errors].join(" "), error: errors.length > 0 };
+}
+
+async function unloadModels() {
+  if (state.unloading) return;
+  state.unloading = true;
+  els.unloadModels.disabled = true;
+  setUnloadNote("Unloading…");
+  try {
+    const { text, error } = unloadOutcome(await api("POST", "/api/models/unload"));
+    setUnloadNote(text, error);
+  } catch (err) {
+    setUnloadNote(`Could not unload: ${err.message}`, true);
+  } finally {
+    state.unloading = false;
+    els.unloadModels.disabled = false;
+  }
 }
 
 // -- transcript --
@@ -1503,6 +1553,10 @@ els.voice.addEventListener("change", () => patchSession({ voice: els.voice.value
 els.contextSize.addEventListener("change", () =>
   patchSession({ context_size: Number(els.contextSize.value) }),
 );
+els.keepAlive.addEventListener("change", () =>
+  patchSession({ keep_alive: Number(els.keepAlive.value) }),
+);
+els.unloadModels.addEventListener("click", unloadModels);
 els.expressions.addEventListener("change", () =>
   patchSession({ expressions: els.expressions.checked }),
 );

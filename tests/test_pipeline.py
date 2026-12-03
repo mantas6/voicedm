@@ -118,6 +118,7 @@ class FakeOllama:
                 "model": body["model"],
                 "stream": body["stream"],
                 "options": body["options"],
+                "keep_alive": body["keep_alive"],
                 "system": system,
                 "messages": messages[1:] if system is not None else messages,
             }
@@ -189,6 +190,7 @@ class Call:
                 model=session["model"],
                 system_instruction=session["system_prompt"],
                 context_size=session["context_size"],
+                keep_alive=session["keep_alive"],
             ),
         )
         self.tts = ChatterboxTTSService(
@@ -475,16 +477,21 @@ async def test_a_model_on_another_server_takes_the_call_there_from_the_next_turn
 
 async def test_requests_carry_the_context_size_and_a_new_one_applies_next_turn(store):
     session = await store.create_session("model-a", "Alpha.wav", "Be brief.")
-    assert session["context_size"] == 4096
-    async with Call(store, session, [], [["One."], ["Two."]]) as call:
+    assert (session["context_size"], session["keep_alive"]) == (4096, 7200)
+    async with Call(store, session, [], [["One."], ["Two."], ["Three."]]) as call:
         await call.say("First")
         await call.wait_for_messages(2)
         await call.worker.queue_frames(settings_frames({"context_size": 8192}))
         await call.say("Second")
         await call.wait_for_messages(4)
-    assert [(r["stream"], r["options"]) for r in call.ollama.requests] == [
-        (True, {"num_ctx": 4096}),
-        (True, {"num_ctx": 8192}),
+        await call.worker.queue_frames(settings_frames({"keep_alive": -1}))
+        await call.say("Third")
+        await call.wait_for_messages(6)
+    # The keep-alive time goes with every request, as the context size does.
+    assert [(r["stream"], r["options"], r["keep_alive"]) for r in call.ollama.requests] == [
+        (True, {"num_ctx": 4096}, 7200),
+        (True, {"num_ctx": 8192}, 7200),
+        (True, {"num_ctx": 8192}, -1),
     ]
     first = call.ollama.requests[0]
     assert (first["system"], first["messages"]) == (
@@ -588,6 +595,8 @@ def test_settings_frames_only_for_changed_services():
     # The context size goes to the LLM service with its other settings.
     (frame,) = settings_frames({"context_size": 8192, "system_prompt": "p"})
     assert (frame.delta.context_size, frame.delta.system_instruction) == (8192, "p")
+    (frame,) = settings_frames({"keep_alive": 1800})
+    assert frame.delta.keep_alive == 1800
 
 
 # -- summary memory --

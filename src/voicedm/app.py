@@ -36,7 +36,14 @@ from starlette.staticfiles import NotModifiedResponse
 from starlette.types import Scope
 
 from voicedm import __version__
-from voicedm.config import CONTEXT_SIZES, DEFAULT_CONTEXT_SIZE, DEFAULT_SYSTEM_PROMPT, Config
+from voicedm.config import (
+    CONTEXT_SIZES,
+    DEFAULT_CONTEXT_SIZE,
+    DEFAULT_KEEP_ALIVE,
+    DEFAULT_SYSTEM_PROMPT,
+    KEEP_ALIVES,
+    Config,
+)
 from voicedm.storage import NameTaken, Storage
 from voicedm.upstream import CHATTERBOX, UpstreamError, Upstreams, explain
 
@@ -220,6 +227,15 @@ def offered_context_size(size: int) -> int:
 ContextSize = Annotated[StrictInt, AfterValidator(offered_context_size)]
 
 
+def offered_keep_alive(seconds: int) -> int:
+    if seconds not in KEEP_ALIVES:
+        raise ValueError(f"the keep-alive time must be one of {', '.join(map(str, KEEP_ALIVES))}")
+    return seconds
+
+
+KeepAlive = Annotated[StrictInt, AfterValidator(offered_keep_alive)]
+
+
 class NewPrompt(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -260,6 +276,9 @@ class SessionPatch(BaseModel):
     expressions: StrictBool = Field(default=None)
     # Tokens of context Ollama loads the model with; one of ``CONTEXT_SIZES``.
     context_size: ContextSize = Field(default=None)
+    # Seconds Ollama keeps the model loaded after a request, -1 for no limit; one of
+    # ``KEEP_ALIVES``.
+    keep_alive: KeepAlive = Field(default=None)
     # The saved prompt the system prompt was picked from or saved as; null for none.
     # The page keeps it so that it can offer to save the text over that prompt.
     prompt_id: StrictInt | None = None
@@ -398,10 +417,12 @@ def create_app(
         else:
             source = await store.latest_session()
         expressions, context_size, prompt_id = False, DEFAULT_CONTEXT_SIZE, None
+        keep_alive = DEFAULT_KEEP_ALIVE
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
             server, expressions = source["ollama_server"], source["expressions"]
             context_size, prompt_id = source["context_size"], source["prompt_id"]
+            keep_alive = source["keep_alive"]
         else:
             upstreams = upstreams_of(request)
             try:
@@ -420,6 +441,7 @@ def create_app(
             expressions=expressions,
             ollama_server=server,
             context_size=context_size,
+            keep_alive=keep_alive,
             prompt_id=prompt_id,
         )
         return {**with_call_state(session), "messages": []}
@@ -438,6 +460,10 @@ def create_app(
         A model is checked on the server sent with it, or without one on all of them
         (and the server is then found when the model is used). A server sent alone
         moves the session's model there.
+
+        When the model or its server changes, the model the session used is unloaded
+        from its server at once (before a call loads the new one), unless the running
+        call of another session uses it there too.
         """
         current = await existing_session(request, session_id)
         changes = body.model_dump(exclude_unset=True)
@@ -454,6 +480,12 @@ def create_app(
             problem = await upstreams.check_voice(changes["voice"])
         if problem:
             raise HTTPException(status_code=422, detail=problem)
+        switching = "model" in changes or "ollama_server" in changes
+        if switching:
+            before = (
+                current["model"],
+                await upstreams.resolve_server(current["model"], current["ollama_server"]),
+            )
         store = store_of(request)
         # A saved prompt deleted meanwhile (from another page, say) is no longer the
         # session's; that does not stop the rest of the change.
@@ -469,18 +501,48 @@ def create_app(
         call = active_call(session_id)
         # Which saved prompt the text came from is nothing to the call.
         changes.pop("prompt_id", None)
+        if switching:
+            # A new model goes with the server it is on (found now if none was sent),
+            # as a running call may have to move to it.
+            server = await upstreams.resolve_server(session["model"], session["ollama_server"])
+            changes.update(model=session["model"], ollama_server=server)
+            if (session["model"], server) != before:
+                await release(request, session_id, *before)
         if call and changes:
-            await call.update_settings(await call_changes(upstreams, session, changes))
+            await call.update_settings(changes)
         messages = await store.messages(session_id)
         return {**with_call_state(session), "messages": messages}
 
-    async def call_changes(upstreams: Upstreams, session: dict, changes: dict) -> dict:
-        """The changes for a running call: a new model goes with the server it is on
-        (found now if none was sent), as the call may have to move to it."""
-        if "model" not in changes and "ollama_server" not in changes:
-            return changes
-        server = await upstreams.resolve_server(session["model"], session["ollama_server"])
-        return {**changes, "model": session["model"], "ollama_server": server}
+    async def release(request: Request, session_id: int, model: str, server: str) -> None:
+        """Unload ``model`` from ``server``, which session ``session_id`` has just left,
+        unless the running call of another session uses it there: that call would
+        have to load it again."""
+        upstreams, running = upstreams_of(request), slot.call
+        if running and running.session_id != session_id:
+            other = await store_of(request).get_session(running.session_id)
+            if other and other["model"] == model:
+                where = await upstreams.resolve_server(other["model"], other["ollama_server"])
+                if where == server:
+                    logger.info(f"Keeping {model} on {server} loaded: another call uses it")
+                    return
+        await upstreams.release(model, server)
+
+    @app.post("/api/models/unload")
+    async def unload_models(request: Request) -> list[dict]:
+        """Unload every model each Ollama server has loaded, also those other programs
+        loaded. For each server, in the configured order: the models unloaded and,
+        if not all could be or the server could not be asked, why. A running call
+        loads its model again for its next reply."""
+        upstreams = upstreams_of(request)
+        results = await upstreams.unload_all()
+        return [
+            {
+                "server": name,
+                "unloaded": unloaded,
+                "error": explain(error, upstreams.service(name)) if error else None,
+            }
+            for name, (unloaded, error) in results.items()
+        ]
 
     def name_taken(e: NameTaken) -> HTTPException:
         return HTTPException(

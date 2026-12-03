@@ -379,16 +379,16 @@ async def test_closing_cancels_a_running_fold(store):
     assert (await store.get_session(memory.session_id))["summary"] == ""
 
 
-async def test_summariser_asks_the_call_s_current_model_server_and_context_size():
+async def test_summariser_asks_the_call_s_current_model_server_context_size_and_keep_alive():
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        seen.append((request.url.host, body["model"], body["options"]))
+        seen.append((request.url.host, body["model"], body["options"], body["keep_alive"]))
         return httpx.Response(200, json={"message": {"role": "assistant", "content": "S"}})
 
     servers = {"gpu.test": "http://gpu.test", "cpu.test": "http://cpu.test"}
-    current = {"model": "big:70b", "server": "gpu.test", "size": 8192}
+    current = {"model": "big:70b", "server": "gpu.test", "size": 8192, "keep": 7200}
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         upstreams = Upstreams(servers, "http://tts.test", client)
         summarise = ollama_summariser(
@@ -398,13 +398,15 @@ async def test_summariser_asks_the_call_s_current_model_server_and_context_size(
             5,
             lambda: current["server"],
             lambda: current["size"],
+            lambda: current["keep"],
         )
         await summarise("", msgs(("u", 3)))
-        current.update(model="small:1b", server="cpu.test", size=4096)  # changed mid-call
+        # changed mid-call
+        current.update(model="small:1b", server="cpu.test", size=4096, keep=-1)
         await summarise("S", msgs(("u", 3)))
     assert seen == [
-        ("gpu.test", "big:70b", {"num_ctx": 8192}),
-        ("cpu.test", "small:1b", {"num_ctx": 4096}),
+        ("gpu.test", "big:70b", {"num_ctx": 8192}, 7200),
+        ("cpu.test", "small:1b", {"num_ctx": 4096}, -1),
     ]
 
 

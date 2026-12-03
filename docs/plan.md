@@ -46,7 +46,7 @@ External services, all reached over HTTP and configured by URL:
 
 | Service | API used | Notes |
 |---|---|---|
-| Ollama | `/api/chat` (streamed replies, and summaries), `/api/generate` (warm-up), `/api/ps` (context size loaded), `/api/tags` | Native API only: the OpenAI-compatible one ignores the context size. One or more servers (see Several Ollama servers). May run on CPU only; prompt prefix caching matters a lot (see Memory). |
+| Ollama | `/api/chat` (streamed replies, and summaries), `/api/generate` (warm-up, unload), `/api/ps` (context size loaded, models to unload), `/api/tags` | Native API only: the OpenAI-compatible one ignores the context size. One or more servers (see Several Ollama servers). May run on CPU only; prompt prefix caching matters a lot (see Memory). |
 | Chatterbox TTS Server | `/v1/audio/speech`, `/v1/audio/voices` | OpenAI-style endpoint, but returns `wav`/`mp3`/`opus`, not raw PCM. May stop when idle, so the first request can take tens of seconds. |
 
 Speech-to-text runs inside the voicedm process.
@@ -80,10 +80,13 @@ transport.input()
   which ignores a context size. Ollama keeps one loaded copy of a model with one
   context size and reloads it (seconds to minutes) for a request that asks for another
   or for none, so every request of a call (turns, warm-up, summaries) sends the
-  session's context size as `options.num_ctx`.
+  session's context size as `options.num_ctx`. Each of them also sends the session's
+  `keep_alive` (see Keeping models loaded); one body builder (`ollama_body` in
+  `upstream.py`) puts the two into every request that uses a model.
   The service works like Pipecat's own: each context frame is answered with the
   streamed text between `LLMFullResponseStartFrame` and `LLMFullResponseEndFrame`; the
-  model, system instruction and context size change through update-settings frames;
+  model, system instruction, context size and keep-alive time change through
+  update-settings frames;
   it reports time to first byte, processing time and token usage, and logs one line
   per reply (prompt and reply tokens, load time). An interruption cancels the request,
   which closes the connection, and Ollama stops generating. A failure (unreachable,
@@ -149,12 +152,13 @@ transport.input()
 
 ### Settings and mid-call changes
 
-Each session stores its own model, context size, voice, system prompt and whether
-actions are voiced as sounds (below). The UI can change them at any time:
+Each session stores its own model, context size, keep-alive time, voice, system prompt
+and whether actions are voiced as sounds (below). The UI can change them at any time:
 
 - Between calls, the new values apply to the next call.
 - During a call, the server pushes Pipecat update-settings frames (LLM model, system
-  instruction and context size, TTS voice) into the running pipeline. These take
+  instruction, context size and keep-alive time, TTS voice) into the running
+  pipeline. These take
   effect from the next turn. (The system prompt is the LLM service's `system_instruction` setting, not a
   message in the context: Pipecat deprecates system messages in `LLMContext`.)
   Voicing actions as sounds switches from the next sentence.
@@ -165,11 +169,36 @@ to voicedm.
 
 A new session copies the settings of a session named in the request (the page sends the
 one it shows), else of the most recently used session, including the Ollama server its
-model is on and its context size. The very first session gets a context size of 4096
-and `VOICEDM_DEFAULT_MODEL` (on the first server
+model is on, its context size and its keep-alive time. The very first session gets a
+context size of 4096, a keep-alive time of 2 hours and `VOICEDM_DEFAULT_MODEL` (on the first server
 that lists it) or else the first model of the first server that answers,
 `VOICEDM_DEFAULT_VOICE` or else the first listed voice, and a built-in default system
 prompt. An empty system prompt is a valid value: no system message.
+
+### Keeping models loaded
+
+Ollama unloads a model five minutes after its last request by default, and the cache
+of the conversation it has read goes with it; on a CPU-only server re-reading a long
+conversation then takes minutes. So each session has a keep-alive time (5 minutes, 30
+minutes, 2 hours, 8 hours or no limit; 2 hours by default, also for sessions from
+before the setting), sent as `keep_alive` (seconds, -1 for no limit) on every request
+voicedm makes for the session: the streamed chat, the summary (fold) and the warm-up.
+Each request restarts Ollama's timer with its own value; one without `keep_alive`
+would keep the previous timer, and one without `options.num_ctx` would reload the
+model at the server's default size, so the two always travel together. A change during
+a call applies from the next request; it does not warm the model up again.
+
+When a session's model or its Ollama server changes (in a call or not), the model it
+left is unloaded from its server at once, before a running call warms the new one
+up: a generate request without a prompt and with `keep_alive: 0`, which loads nothing
+that is not loaded. It is skipped when the running call of another session uses that
+model on that server. A context size change alone needs no unload: Ollama reloads the
+model itself. A failed unload is logged and never stops the change.
+
+"Unload all models" in Settings (`POST /api/models/unload`) reads each configured
+server's `/api/ps` and unloads every model listed there, including ones other
+programs loaded. It may be used during a call; the call's next reply loads its model
+again.
 
 ### Several Ollama servers
 
@@ -237,6 +266,7 @@ sessions (
   summary_upto  INTEGER,         -- last message id folded into the summary
   expressions   INTEGER NOT NULL DEFAULT 0, -- voice actions such as *laughs* as sounds
   context_size  INTEGER NOT NULL DEFAULT 4096, -- tokens Ollama loads the model with
+  keep_alive    INTEGER NOT NULL DEFAULT 7200, -- seconds Ollama keeps it loaded; -1: no limit
   prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL
                                  -- saved prompt the text was picked from or saved as
 )
@@ -412,7 +442,8 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/api/sessions` | List sessions |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
+| `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -429,7 +460,8 @@ first. Sessions carry `in_call` while a call runs on them, and `/api/health` rep
 true while at least one Ollama server answers, and `ollama_servers` with each server's
 answer by name (the page warns about the one its session uses). `PATCH` validates its
 fields (422 for unknown fields, nulls, an empty model or voice, a `context_size` that
-is not one of 4096, 8192, 16384, 32768, 65536 and 131072, an `ollama_server` that is
+is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is not
+one of 300, 1800, 7200, 28800 and -1, an `ollama_server` that is
 not configured, and a model or voice that the server or Chatterbox does not list; a
 model sent without a server is looked for on all of them, and one sent alone moves the
 current model to that server; a service that cannot be asked right now does not block
@@ -472,7 +504,14 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   With one server there is no label. The context size is a
   select (4k to 128k) under the model and voice, with a hint that larger sizes need
   more memory and are slower and that a change reloads the model; on a wider screen
-  the hint sits beside the select.
+  the hint sits beside the select. Under it, "Keep the model loaded" (5 minutes, 30
+  minutes, 2 hours, 8 hours, no limit) with the note that the model and its cache stay
+  in the server's memory for this long after the last reply, and an "Unload all
+  models" button with a one-line note on what it does (no confirmation). The button
+  is disabled while its request runs; the outcome shows under it in plain words (what
+  was unloaded, and from which server when there are several; "Nothing was loaded.";
+  or why a server failed, in red), and during a call that the next reply loads the
+  model again.
 - Saved prompts, above the system prompt field: a picker that shows the session's
   saved prompt: the one last picked, saved as new or updated for the session (the
   session stores it as `prompt_id`, so it survives closing the panel, a reload, a
@@ -630,7 +669,8 @@ docs/
 - **VM test** (`checks.<system>.vm-test`, `nix/vm-test.nix`): a server with the
   module, its firewall on and `openFirewall`, fake Ollama and Chatterbox
   (`nix/upstream_stub.py`; two Ollama servers with a model each, which refuse any
-  other model and any chat or warm-up request without a context size, the second of
+  other model and any chat or warm-up request without a context size or `keep_alive`,
+  unload their model for a generate request with `keep_alive` 0, the second of
   which loads its model with at most 8192 tokens, and a third configured one that is
   down), and a pinned `faster-whisper-tiny.en` model (about 75 MB,
   fetched as fixed-output derivations); a client machine checks `/api/health`, the
@@ -638,8 +678,12 @@ docs/
   server's model with a 16k context size (and a refused size), the page, and makes one
   WebRTC call with `scripts/call_client.py` (a question synthesised with espeak-ng),
   which must be transcribed, answered (by the second server, streamed from its native
-  chat API) and stored; every request to that server must carry `num_ctx=16384`, and
-  the server must log that the model got only 8192. Other checks:
+  chat API) and stored; every request to that server must carry `num_ctx=16384` and
+  the session's `keep_alive` (8 hours, picked before the call), and the server must
+  log that the model got only 8192. Moving the session off the first server's model
+  must unload it there, a refused keep-alive time is checked, and "unload all" after
+  the call must report the second server's model unloaded, its `/api/ps` empty, and
+  the third server as unreachable. Other checks:
   the package, `pytest` and `ruff` from the locked environment, and
   `module-ollama-url`, which evaluates a configuration that sets the old `ollamaUrl`.
 - **Wiring:** the NixOS configuration that hosts the app adds this flake as an input,

@@ -20,6 +20,12 @@ DEFAULT_SYSTEM_PROMPT = (
 CONTEXT_SIZES = (4096, 8192, 16384, 32768, 65536, 131072)
 DEFAULT_CONTEXT_SIZE = 4096
 
+# How long (seconds) Ollama keeps a session's model, and with it the cache of the
+# conversation it has read, in memory after the last request (``keep_alive``); -1
+# means for good. Re-reading a long conversation can take minutes without a GPU.
+KEEP_ALIVES = (300, 1800, 7200, 28800, -1)
+DEFAULT_KEEP_ALIVE = 7200
+
 # Instructions for folding older messages into a session's summary (see memory.py).
 DEFAULT_SUMMARY_PROMPT = (
     "You keep the memory of a spoken conversation between a user and an assistant. "

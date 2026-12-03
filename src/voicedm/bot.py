@@ -316,6 +316,8 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
         llm["system_instruction"] = changes["system_prompt"]
     if "context_size" in changes:
         llm["context_size"] = changes["context_size"]
+    if "keep_alive" in changes:
+        llm["keep_alive"] = changes["keep_alive"]
     if llm:
         frames.append(LLMUpdateSettingsFrame(delta=OllamaChatLLMService.Settings(**llm)))
     if "voice" in changes:
@@ -460,11 +462,14 @@ class Bot:
         # What every request to Ollama asks the model to be loaded with: a request
         # with another size would make Ollama reload it.
         context_size = session["context_size"]
+        # How long Ollama keeps the model loaded after each request; every request
+        # sends it, as one without it would keep whatever time the last one set.
+        keep_alive = session["keep_alive"]
         context = LLMContext(messages=build_context(session, history))
         logger.info(
             f"Call {pc_id} on session {call.session_id}: model {model} on {server}, context "
-            f"{context_size}, voice {voice}, {len(history)} earlier messages, "
-            f"{len(context.messages)} of them after the summary "
+            f"{context_size}, kept loaded {keep_alive}s, voice {voice}, {len(history)} "
+            f"earlier messages, {len(context.messages)} of them after the summary "
             f"({len(session['summary'])} characters)"
         )
 
@@ -496,7 +501,10 @@ class Bot:
             upstreams=upstreams,
             server=server,
             settings=MemoryLLMService.Settings(
-                model=model, system_instruction=session["system_prompt"], context_size=context_size
+                model=model,
+                system_instruction=session["system_prompt"],
+                context_size=context_size,
+                keep_alive=keep_alive,
             ),
         )
         tts = ChatterboxTTSService(
@@ -514,8 +522,9 @@ class Bot:
                 user_turn_strategies=UserTurnStrategies(stop=[SpeechTimeoutUserTurnStopStrategy()]),
             ),
         )
-        # Summarises with the call's current model, server and context size, as the
-        # session has them, so no second model gets loaded and none is reloaded.
+        # Summarises with the call's current model, server, context size and keep-alive
+        # time, as the session has them, so no second model gets loaded and none is
+        # reloaded.
         summarise = ollama_summariser(
             upstreams,
             lambda: model,
@@ -523,6 +532,7 @@ class Bot:
             config.summary_timeout,
             lambda: server,
             lambda: context_size,
+            lambda: keep_alive,
         )
         # The budget follows the context window and the system instruction; the page
         # is told when a fold starts, ends and is switched in.
@@ -586,7 +596,7 @@ class Bot:
             await worker.cancel(reason=reason)
 
         async def update_settings(changes: dict[str, Any]) -> None:
-            nonlocal server, model, context_size
+            nonlocal server, model, context_size, keep_alive
             logger.info(f"Call {pc_id}: settings changed: {sorted(changes)}")
             moved = changes.get("ollama_server") or server
             if moved != server:
@@ -594,6 +604,7 @@ class Bot:
                 logger.info(f"Call {pc_id}: the model is now on {server}")
             model = changes.get("model", model)
             context_size = changes.get("context_size", context_size)
+            keep_alive = changes.get("keep_alive", keep_alive)
             if "expressions" in changes:
                 tts.expressions = changes["expressions"]
             frames = settings_frames(changes)
@@ -635,7 +646,9 @@ class Bot:
         async def warm_up_model(name: str) -> str | None:
             """Load the model with the call's context size, then see what size it got."""
             where, size = server, context_size
-            error = await upstreams.warm_up_model(name, where, size)
+            error = await upstreams.warm_up_model(
+                name, where, context_size=size, keep_alive=keep_alive
+            )
             if error is None:
                 await check_loaded_context(name, where, size)
             return error

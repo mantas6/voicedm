@@ -39,6 +39,11 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
 - Each session picks the context size Ollama loads its model with (4k to 128k
   tokens) in Settings; older parts of a conversation are summarised to stay within
   it. Larger sizes need more memory on the Ollama host and are slower.
+- Each session also picks how long Ollama keeps its model loaded after the last
+  reply (5 minutes to no limit; 2 hours by default), so a pause does not cost a full
+  re-read of the conversation. Switching a session to another model unloads the one
+  it left, and Settings has a button that unloads every model on every configured
+  Ollama server, also models other programs loaded.
 - To run it as a service instead, use the NixOS module below.
 
 ## Development

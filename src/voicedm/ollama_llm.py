@@ -4,11 +4,13 @@ Pipecat's own Ollama service talks to Ollama's OpenAI-compatible endpoint, which
 ignores any context size. Ollama keeps one loaded copy of a model with one context
 size and reloads it (seconds to minutes) for a request that asks for another, so
 every request of a call has to send the session's size: only the native API takes
-it (``options.num_ctx``).
+it (``options.num_ctx``). Each request also says how long Ollama keeps the model
+loaded afterwards (``keep_alive``).
 
 The service is a plain Pipecat LLM service: it answers each context frame with the
 reply text between ``LLMFullResponseStartFrame`` and ``LLMFullResponseEndFrame``,
-takes the model, system instruction and context size from update-settings frames,
+takes the model, system instruction, context size and keep-alive time from
+update-settings frames,
 reports time to first byte, processing time and token usage, and pushes an error
 frame when Ollama fails. An interruption cancels the request, which closes the
 connection and makes Ollama stop generating.
@@ -41,7 +43,7 @@ from pipecat.services.settings import LLMSettings
 from pipecat.utils.errors import ErrorCategory, classify_http_status_code
 from pipecat.utils.types import NOT_GIVEN, NotGiven
 
-from voicedm.config import DEFAULT_CONTEXT_SIZE
+from voicedm.config import DEFAULT_CONTEXT_SIZE, DEFAULT_KEEP_ALIVE
 from voicedm.upstream import UpstreamError, Upstreams, usage
 
 
@@ -57,9 +59,12 @@ class OllamaChatSettings(LLMSettings):
 
     Parameters:
         context_size: Tokens of context Ollama loads the model with (``num_ctx``).
+        keep_alive: Seconds Ollama keeps the model loaded after a request, -1 for
+            no limit (``keep_alive``).
     """
 
     context_size: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    keep_alive: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -113,6 +118,7 @@ class OllamaChatLLMService(LLMService):
             filter_incomplete_user_turns=False,
             user_turn_completion_config=None,
             context_size=DEFAULT_CONTEXT_SIZE,
+            keep_alive=DEFAULT_KEEP_ALIVE,
         )
         if settings is not None:
             store.apply_update(settings)
@@ -156,7 +162,13 @@ class OllamaChatLLMService(LLMService):
         model, size, window = self._settings.model, self._settings.context_size, self.window
         await self.start_ttfb_metrics()
         done: dict | None = None
-        stream = self.upstreams.stream_chat(model, messages, size, self.server)
+        stream = self.upstreams.stream_chat(
+            model,
+            messages,
+            self.server,
+            context_size=size,
+            keep_alive=self._settings.keep_alive,
+        )
         async with aclosing(stream) as pieces:
             async for piece in pieces:
                 # Reasoning counts as the first byte, as on the OpenAI-compatible API.

@@ -23,7 +23,7 @@ def test_fresh_database_gets_the_schema(tmp_path):
     assert columns == {
         "id", "created_at", "updated_at", "model", "ollama_server", "voice",
         "system_prompt", "summary", "summary_upto", "expressions", "context_size",
-        "prompt_id",
+        "prompt_id", "keep_alive",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     assert columns == {
@@ -435,6 +435,36 @@ async def test_version_9_database_gets_sessions_from_no_saved_prompt(tmp_path, m
     )
     assert session["updated_at"] == "u"
     s.close()
+
+
+async def test_version_10_database_keeps_models_loaded_for_two_hours(tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:10])
+    assert migrate(conn) == 10
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, voice, system_prompt,"
+        " context_size) VALUES ('c', 'u', 'm', 'v', 'Be brief.', 8192)"
+    )
+    conn.close()
+    monkeypatch.undo()
+
+    s = Storage(path)
+    assert s.version == len(MIGRATIONS)
+    session = await s.get_session(1)
+    assert (session["keep_alive"], session["context_size"]) == (7200, 8192)
+    assert session["updated_at"] == "u"
+    s.close()
+
+
+async def test_a_session_stores_its_keep_alive_time(store):
+    session = await store.create_session("m", "v", "p")
+    assert session["keep_alive"] == 7200
+    forever = await store.create_session("m", "v", "p", keep_alive=-1)
+    assert forever["keep_alive"] == -1
+    changed = await store.update_session(session["id"], keep_alive=300)
+    assert changed["keep_alive"] == 300
+    assert (await store.get_session(session["id"]))["keep_alive"] == 300
 
 
 async def test_a_session_names_its_saved_prompt_until_that_is_deleted(store):
