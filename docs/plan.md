@@ -70,7 +70,8 @@ transport.input()
   interruptions enabled, and an explicit silence-based end of turn
   (`SpeechTimeoutUserTurnStopStrategy`); Pipecat's default stop strategy is the
   smart-turn model, which needs torch. Smart turn is a later improvement if the
-  silence-based end-of-turn feels too eager or too slow.
+  silence-based end-of-turn feels too eager or too slow. The VAD's `stop_secs` is the
+  session's speech pause (see Speech pause); its other values are Pipecat's defaults.
 - **STT:** Pipecat `WhisperSTTService` (faster-whisper), English-only model, CPU, `int8`.
   The default model is `base.en`; `small.en` is configurable if the CPU keeps up. The
   model is loaded once at startup.
@@ -152,13 +153,13 @@ transport.input()
 
 ### Settings and mid-call changes
 
-Each session stores its own model, context size, keep-alive time, voice, system prompt
-and whether actions are voiced as sounds (below). The UI can change them at any time:
+Each session stores its own model, context size, keep-alive time, speech pause, voice,
+system prompt and whether actions are voiced as sounds (below). The UI can change them at any time:
 
 - Between calls, the new values apply to the next call.
 - During a call, the server pushes Pipecat update-settings frames (LLM model, system
   instruction, context size and keep-alive time, TTS voice) into the running
-  pipeline. These take
+  pipeline, and a `VADParamsUpdateFrame` for the speech pause. These take
   effect from the next turn. (The system prompt is the LLM service's `system_instruction` setting, not a
   message in the context: Pipecat deprecates system messages in `LLMContext`.)
   Voicing actions as sounds switches from the next sentence.
@@ -169,11 +170,38 @@ to voicedm.
 
 A new session copies the settings of a session named in the request (the page sends the
 one it shows), else of the most recently used session, including the Ollama server its
-model is on, its context size and its keep-alive time. The very first session gets a
-context size of 4096, a keep-alive time of 2 hours and `VOICEDM_DEFAULT_MODEL` (on the first server
+model is on, its context size, its keep-alive time and its speech pause. The very first
+session gets a context size of 4096, a keep-alive time of 2 hours, a speech pause of
+0.2 s and `VOICEDM_DEFAULT_MODEL` (on the first server
 that lists it) or else the first model of the first server that answers,
 `VOICEDM_DEFAULT_VOICE` or else the first listed voice, and a built-in default system
 prompt. An empty system prompt is a valid value: no system message.
+
+### Speech pause
+
+Silero VAD ends a piece of the user's speech after `stop_secs` of silence, and
+`WhisperSTTService` (a segmented STT service) transcribes each piece on its own. With
+Pipecat's 0.2 s a sentence is cut at short pauses, and stray background speech
+becomes a piece of its own; both cost words. So each session picks the pause: 0.2,
+0.4, 0.6, 0.8 or 1.0 s (`vad_stop_ms`: 200 to 1000; 200 by default, also for sessions
+from before the setting). As rough guidance only: on synthetic clips with added
+background voices and a simulated distant microphone, 0.8 s cut the share of wrong
+words from about 40% to about 28% with `base.en`; real rooms will differ.
+
+The cost is latency, one for one. The end of the turn is decided after the piece
+ends: `SpeechTimeoutUserTurnStopStrategy` starts its `user_speech_timeout` (0.6 s)
+only when the VAD reports the stop, and the transcript only starts then too, so the
+reply starts `stop_secs + max(0.6 s, transcription time)` after the user falls silent.
+Going from 0.2 to 0.8 s makes every reply start 0.6 s later. (Pipecat logs a warning
+once per call when `stop_secs` is not 0.2, as its STT latency figures assume that.)
+
+The analyzer gets `VADParams(stop_secs=...)` at call start. A change during a call is
+sent as a `VADParamsUpdateFrame`: it passes the input transport and the STT service,
+and the user aggregator's VAD controller calls `set_params` on the running analyzer.
+That replaces all VAD values, so the frame carries Pipecat's defaults for the others,
+built by the same function as at call start. `set_params` also resets the analyzer's
+speech state: a change that arrives while the user is mid-phrase may end that piece
+early if it lands in a short pause; from the next phrase on, the new pause holds.
 
 ### Keeping models loaded
 
@@ -267,6 +295,7 @@ sessions (
   expressions   INTEGER NOT NULL DEFAULT 0, -- voice actions such as *laughs* as sounds
   context_size  INTEGER NOT NULL DEFAULT 4096, -- tokens Ollama loads the model with
   keep_alive    INTEGER NOT NULL DEFAULT 7200, -- seconds Ollama keeps it loaded; -1: no limit
+  vad_stop_ms   INTEGER NOT NULL DEFAULT 200,  -- silence that ends a piece of speech (VAD)
   prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL
                                  -- saved prompt the text was picked from or saved as
 )
@@ -443,7 +472,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -461,7 +490,8 @@ true while at least one Ollama server answers, and `ollama_servers` with each se
 answer by name (the page warns about the one its session uses). `PATCH` validates its
 fields (422 for unknown fields, nulls, an empty model or voice, a `context_size` that
 is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is not
-one of 300, 1800, 7200, 28800 and -1, an `ollama_server` that is
+one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 400,
+600, 800 and 1000, an `ollama_server` that is
 not configured, and a model or voice that the server or Chatterbox does not list; a
 model sent without a server is looked for on all of them, and one sent alone moves the
 current model to that server; a service that cannot be asked right now does not block

@@ -26,6 +26,14 @@ DEFAULT_CONTEXT_SIZE = 4096
 KEEP_ALIVES = (300, 1800, 7200, 28800, -1)
 DEFAULT_KEEP_ALIVE = 7200
 
+# How long (milliseconds) the user must be silent before voice detection ends a piece
+# of speech (the VAD's ``stop_secs``), and the pause of the first session; later
+# sessions copy theirs. Each piece is transcribed on its own, so a longer pause keeps
+# a sentence with short breaks in it together, at the cost of answering later by the
+# same time. 200 ms is Pipecat's default.
+VAD_STOP_PAUSES = (200, 400, 600, 800, 1000)
+DEFAULT_VAD_STOP_MS = 200
+
 # Instructions for folding older messages into a session's summary (see memory.py).
 DEFAULT_SUMMARY_PROMPT = (
     "You keep the memory of a spoken conversation between a user and an assistant. "

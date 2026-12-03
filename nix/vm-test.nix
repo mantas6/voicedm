@@ -152,6 +152,15 @@ pkgs.testers.runNixOSTest {
             f"-d '{{\"keep_alive\": 60}}' http://server:8780/api/sessions/{created['id']}"
         )
 
+    with subtest("a speech pause is picked"):
+        assert created["vad_stop_ms"] == 200, created
+        paused = send("PATCH", f"/api/sessions/{created['id']}", {"vad_stop_ms": 800})
+        assert paused["vad_stop_ms"] == 800, paused
+        client.fail(
+            "curl -sf -X PATCH -H 'content-type: application/json' "
+            f"-d '{{\"vad_stop_ms\": 300}}' http://server:8780/api/sessions/{created['id']}"
+        )
+
     with subtest("the page is served"):
         page = client.succeed("curl -sf http://server:8780/")
         assert "<html" in page.lower(), page[:200]
@@ -169,6 +178,8 @@ pkgs.testers.runNixOSTest {
         assert any("france" in text.lower() for text in user), messages
         assert bot == ["Paris is the capital of France."], messages
         server.succeed("journalctl -u voicedm | grep -q 'Turn timing (session'")
+        # The call ran with the session's speech pause.
+        server.succeed("journalctl -u voicedm | grep -q 'speech pause 800 ms'")
         # The fake servers refuse models they do not have, so the answer came from
         # the second one.
         server.succeed(

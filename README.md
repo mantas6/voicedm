@@ -44,6 +44,10 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   re-read of the conversation. Switching a session to another model unloads the one
   it left, and Settings has a button that unloads every model on every configured
   Ollama server, also models other programs loaded.
+- Each session picks the pause that ends what you said (0.2 to 1 second; 0.2 by
+  default): how long you must be quiet before your speech is transcribed. When
+  background voices or a distant microphone cause misheard words, 0.6 to 0.8 seconds
+  helps; the bot then starts answering later by the time added.
 - To run it as a service instead, use the NixOS module below.
 
 ## Development

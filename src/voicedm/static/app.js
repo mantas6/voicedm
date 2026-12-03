@@ -18,6 +18,7 @@ const els = {
   model: $("model"),
   contextSize: $("context-size"),
   keepAlive: $("keep-alive"),
+  vadStop: $("vad-stop"),
   unloadModels: $("unload-models"),
   unloadNote: $("unload-note"),
   voice: $("voice"),
@@ -448,6 +449,7 @@ function renderSettings() {
   fillSelect(els.voice, state.voices, s.voice, shortVoice);
   els.contextSize.value = String(s.context_size);
   els.keepAlive.value = String(s.keep_alive);
+  els.vadStop.value = String(s.vad_stop_ms);
   els.expressions.checked = s.expressions;
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   renderSavedPrompts();
@@ -1555,6 +1557,9 @@ els.contextSize.addEventListener("change", () =>
 );
 els.keepAlive.addEventListener("change", () =>
   patchSession({ keep_alive: Number(els.keepAlive.value) }),
+);
+els.vadStop.addEventListener("change", () =>
+  patchSession({ vad_stop_ms: Number(els.vadStop.value) }),
 );
 els.unloadModels.addEventListener("click", unloadModels);
 els.expressions.addEventListener("change", () =>

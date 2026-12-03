@@ -108,6 +108,22 @@
             </div>
             <p id="unload-note" class="prompt-note" role="status"></p>
           </div>
+          <div class="wide size-field">
+            <label for="vad-stop">Pause that ends what you said</label>
+            <div class="size-row">
+              <select id="vad-stop" aria-describedby="vad-stop-hint">
+                <option value="200">0.2 seconds (default)</option>
+                <option value="400">0.4 seconds</option>
+                <option value="600">0.6 seconds</option>
+                <option value="800">0.8 seconds</option>
+                <option value="1000">1 second</option>
+              </select>
+              <small id="vad-stop-hint">How long you must be quiet before what you said is
+                written down. If background voices or a distant microphone cause misheard
+                words, 0.6 to 0.8 seconds helps, but the bot then starts answering later
+                by the time added: 0.6 seconds later at 0.8.</small>
+            </div>
+          </div>
           <label class="wide check">
             <input id="expressions" type="checkbox">
             <span>Voice actions as sounds

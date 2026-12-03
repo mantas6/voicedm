@@ -41,7 +41,9 @@ from voicedm.config import (
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_KEEP_ALIVE,
     DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_VAD_STOP_MS,
     KEEP_ALIVES,
+    VAD_STOP_PAUSES,
     Config,
 )
 from voicedm.storage import NameTaken, Storage
@@ -236,6 +238,17 @@ def offered_keep_alive(seconds: int) -> int:
 KeepAlive = Annotated[StrictInt, AfterValidator(offered_keep_alive)]
 
 
+def offered_vad_stop(milliseconds: int) -> int:
+    if milliseconds not in VAD_STOP_PAUSES:
+        raise ValueError(
+            f"the speech pause must be one of {', '.join(map(str, VAD_STOP_PAUSES))} ms"
+        )
+    return milliseconds
+
+
+VadStop = Annotated[StrictInt, AfterValidator(offered_vad_stop)]
+
+
 class NewPrompt(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -279,6 +292,9 @@ class SessionPatch(BaseModel):
     # Seconds Ollama keeps the model loaded after a request, -1 for no limit; one of
     # ``KEEP_ALIVES``.
     keep_alive: KeepAlive = Field(default=None)
+    # Milliseconds of silence after which voice detection ends a piece of the user's
+    # speech; one of ``VAD_STOP_PAUSES``.
+    vad_stop_ms: VadStop = Field(default=None)
     # The saved prompt the system prompt was picked from or saved as; null for none.
     # The page keeps it so that it can offer to save the text over that prompt.
     prompt_id: StrictInt | None = None
@@ -417,12 +433,12 @@ def create_app(
         else:
             source = await store.latest_session()
         expressions, context_size, prompt_id = False, DEFAULT_CONTEXT_SIZE, None
-        keep_alive = DEFAULT_KEEP_ALIVE
+        keep_alive, vad_stop_ms = DEFAULT_KEEP_ALIVE, DEFAULT_VAD_STOP_MS
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
             server, expressions = source["ollama_server"], source["expressions"]
             context_size, prompt_id = source["context_size"], source["prompt_id"]
-            keep_alive = source["keep_alive"]
+            keep_alive, vad_stop_ms = source["keep_alive"], source["vad_stop_ms"]
         else:
             upstreams = upstreams_of(request)
             try:
@@ -442,6 +458,7 @@ def create_app(
             ollama_server=server,
             context_size=context_size,
             keep_alive=keep_alive,
+            vad_stop_ms=vad_stop_ms,
             prompt_id=prompt_id,
         )
         return {**with_call_state(session), "messages": []}

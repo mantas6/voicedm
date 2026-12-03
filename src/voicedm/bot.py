@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     CancelFrame,
@@ -25,6 +26,7 @@ from pipecat.frames.frames import (
     TTSUpdateSettingsFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
+    VADParamsUpdateFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.metrics.metrics import TTFBMetricsData
@@ -299,14 +301,37 @@ class TurnRecorder:
                 self._on_saved()
 
 
+def vad_params(vad_stop_ms: int) -> VADParams:
+    """Voice detection settings for a session: its pause (milliseconds of silence that
+    end a piece of speech), everything else at Pipecat's defaults.
+
+    A ``VADParamsUpdateFrame`` replaces all of the analyzer's settings, so the call
+    start and a change mid-call both build them here, and only the pause differs.
+    """
+    return VADParams(stop_secs=vad_stop_ms / 1000)
+
+
+def user_aggregator_params(vad_stop_ms: int) -> LLMUserAggregatorParams:
+    """The user aggregator's settings: voice detection with the session's pause, and
+    a silence-based end of turn (the default smart-turn model needs torch)."""
+    return LLMUserAggregatorParams(
+        vad_analyzer=SileroVADAnalyzer(params=vad_params(vad_stop_ms)),
+        user_turn_strategies=UserTurnStrategies(stop=[SpeechTimeoutUserTurnStopStrategy()]),
+    )
+
+
 def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     """Update-settings frames for changed session settings, to queue into a running call.
 
     The LLM and TTS services apply them when the frames reach them, between turns.
     ``ollama_server`` (the Ollama server a newly picked model is on) goes ahead of the
-    model, so no request pairs the new model with the old server.
+    model, so no request pairs the new model with the old server. A new speech pause
+    goes to the user aggregator's voice detection, which applies it as the frame
+    passes, so from the next piece of speech on.
     """
     frames: list[Frame] = []
+    if "vad_stop_ms" in changes:
+        frames.append(VADParamsUpdateFrame(params=vad_params(changes["vad_stop_ms"])))
     if changes.get("ollama_server"):
         frames.append(OllamaServerFrame(server=changes["ollama_server"]))
     llm: dict[str, Any] = {}
@@ -465,12 +490,13 @@ class Bot:
         # How long Ollama keeps the model loaded after each request; every request
         # sends it, as one without it would keep whatever time the last one set.
         keep_alive = session["keep_alive"]
+        vad_stop_ms = session["vad_stop_ms"]
         context = LLMContext(messages=build_context(session, history))
         logger.info(
             f"Call {pc_id} on session {call.session_id}: model {model} on {server}, context "
-            f"{context_size}, kept loaded {keep_alive}s, voice {voice}, {len(history)} "
-            f"earlier messages, {len(context.messages)} of them after the summary "
-            f"({len(session['summary'])} characters)"
+            f"{context_size}, kept loaded {keep_alive}s, voice {voice}, speech pause "
+            f"{vad_stop_ms} ms, {len(history)} earlier messages, {len(context.messages)} of "
+            f"them after the summary ({len(session['summary'])} characters)"
         )
 
         def background(coro: Coroutine) -> None:
@@ -515,12 +541,7 @@ class Bot:
             expressions=session["expressions"],
         )
         aggregators = LLMContextAggregatorPair(
-            context,
-            user_params=LLMUserAggregatorParams(
-                vad_analyzer=SileroVADAnalyzer(),
-                # Silence-based end of turn; the default smart-turn model needs torch.
-                user_turn_strategies=UserTurnStrategies(stop=[SpeechTimeoutUserTurnStopStrategy()]),
-            ),
+            context, user_params=user_aggregator_params(vad_stop_ms)
         )
         # Summarises with the call's current model, server, context size and keep-alive
         # time, as the session has them, so no second model gets loaded and none is

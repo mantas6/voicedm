@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
-from voicedm.config import DEFAULT_CONTEXT_SIZE, DEFAULT_KEEP_ALIVE
+from voicedm.config import DEFAULT_CONTEXT_SIZE, DEFAULT_KEEP_ALIVE, DEFAULT_VAD_STOP_MS
 
 T = TypeVar("T")
 
@@ -119,6 +119,11 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions ADD COLUMN keep_alive INTEGER NOT NULL DEFAULT 7200;
     """,
+    # How long (milliseconds) the user must be silent before voice detection ends a
+    # piece of speech. Older sessions get 200, the pause they ran with.
+    """
+    ALTER TABLE sessions ADD COLUMN vad_stop_ms INTEGER NOT NULL DEFAULT 200;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -129,6 +134,7 @@ SESSION_FIELDS = (
     "expressions",
     "context_size",
     "keep_alive",
+    "vad_stop_ms",
     "prompt_id",
 )
 
@@ -242,13 +248,14 @@ class Storage:
         ollama_server: str | None,
         context_size: int,
         keep_alive: int,
+        vad_stop_ms: int,
         prompt_id: int | None,
     ) -> dict:
         stamp = now()
         cursor = self._conn.execute(
             "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
-            " system_prompt, expressions, context_size, keep_alive, prompt_id)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " system_prompt, expressions, context_size, keep_alive, vad_stop_ms, prompt_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 stamp,
                 stamp,
@@ -259,6 +266,7 @@ class Storage:
                 int(expressions),
                 context_size,
                 keep_alive,
+                vad_stop_ms,
                 prompt_id,
             ),
         )
@@ -316,6 +324,7 @@ class Storage:
         ollama_server: str | None = None,
         context_size: int = DEFAULT_CONTEXT_SIZE,
         keep_alive: int = DEFAULT_KEEP_ALIVE,
+        vad_stop_ms: int = DEFAULT_VAD_STOP_MS,
         prompt_id: int | None = None,
     ) -> dict:
         return await self._run(
@@ -327,12 +336,13 @@ class Storage:
             ollama_server,
             context_size,
             keep_alive,
+            vad_stop_ms,
             prompt_id,
         )
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
         """Change some of model, Ollama server, voice, system prompt, expressions,
-        context size, keep-alive time and saved prompt id. None if no such session;
+        context size, keep-alive time, speech pause and saved prompt id. None if no such session;
         IntegrityError for the id of a saved prompt that does not exist."""
         return await self._run(self._update_session, session_id, changes)
 
