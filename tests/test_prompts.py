@@ -1,5 +1,5 @@
 import httpx
-from fakes import FakeBot, fake_upstreams
+from fakes import FakeBot, fake_upstreams, make_offer
 from fastapi.testclient import TestClient
 
 from voicedm.app import create_app
@@ -103,3 +103,63 @@ def test_sessions_keep_their_own_copy_of_a_prompt():
         assert client.get(url).json()["system_prompt"] == "Be brief."
         client.delete(f"/api/prompts/{prompt['id']}")
         assert client.get(url).json()["system_prompt"] == "Be brief."
+
+
+def test_a_session_remembers_the_saved_prompt_its_text_came_from():
+    with client_for() as client:
+        prompt = client.post("/api/prompts", json={"name": "Brief", "text": "Be brief."}).json()
+        session = client.post("/api/sessions").json()
+        assert session["prompt_id"] is None
+        url = f"/api/sessions/{session['id']}"
+        picked = client.patch(url, json={"system_prompt": "Be brief.", "prompt_id": prompt["id"]})
+        assert picked.json()["prompt_id"] == prompt["id"]
+        # Editing the text keeps it, so the page can still offer to save over it.
+        edited = client.patch(url, json={"system_prompt": "Be brief and kind."}).json()
+        assert edited["prompt_id"] == prompt["id"]
+        client.patch(f"/api/prompts/{prompt['id']}", json={"name": "Short"})
+        assert client.get(url).json()["prompt_id"] == prompt["id"]  # renamed: same prompt
+        # A new session copies it with the text.
+        assert client.post("/api/sessions").json()["prompt_id"] == prompt["id"]
+        assert client.patch(url, json={"prompt_id": None}).json()["prompt_id"] is None
+
+
+def test_a_deleted_saved_prompt_is_forgotten_by_its_sessions():
+    with client_for() as client:
+        prompt = client.post("/api/prompts", json={"name": "Brief", "text": "Be brief."}).json()
+        session = client.post("/api/sessions").json()
+        url = f"/api/sessions/{session['id']}"
+        client.patch(url, json={"system_prompt": "Be brief.", "prompt_id": prompt["id"]})
+        updated_at = client.get(url).json()["updated_at"]
+        client.delete(f"/api/prompts/{prompt['id']}")
+        after = client.get(url).json()
+        assert (after["prompt_id"], after["system_prompt"]) == (None, "Be brief.")
+        assert after["updated_at"] == updated_at  # not counted as a use
+        # A page that has not heard of the delete yet still gets its text stored.
+        response = client.patch(url, json={"system_prompt": "Be kind.", "prompt_id": prompt["id"]})
+        assert response.status_code == 200
+        assert (response.json()["system_prompt"], response.json()["prompt_id"]) == (
+            "Be kind.",
+            None,
+        )
+
+
+def test_bad_prompt_ids_are_rejected():
+    with client_for() as client:
+        url = f"/api/sessions/{client.post('/api/sessions').json()['id']}"
+        for value in ("1", 1.5, True, [1]):
+            assert client.patch(url, json={"prompt_id": value}).status_code == 422, value
+
+
+def test_the_saved_prompt_of_a_session_is_not_sent_to_its_call():
+    bot = FakeBot()
+    with TestClient(
+        create_app(CONFIG, transport=httpx.MockTransport(fake_upstreams), bot=bot)
+    ) as client:
+        prompt = client.post("/api/prompts", json={"name": "Brief", "text": "Be brief."}).json()
+        sid = client.post("/api/sessions").json()["id"]
+        offer = {**make_offer(), "session_id": sid}
+        assert client.post("/api/offer", json=offer).status_code == 200
+        url = f"/api/sessions/{sid}"
+        client.patch(url, json={"system_prompt": "Be brief.", "prompt_id": prompt["id"]})
+        client.patch(url, json={"prompt_id": None})
+    assert bot.settings_changes == [{"system_prompt": "Be brief."}]

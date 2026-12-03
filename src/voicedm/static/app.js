@@ -29,6 +29,7 @@ const els = {
   nameForm: $("name-form"),
   promptName: $("prompt-name"),
   cancelName: $("cancel-name"),
+  nameSave: $("save-name"),
   promptNote: $("prompt-note"),
   settingsNote: $("settings-note"),
   transcript: $("transcript"),
@@ -88,12 +89,20 @@ const state = {
   // System prompt text typed but not stored yet: { sessionId, text }. It is kept in
   // the field even when the session is shown again, so a failed save loses nothing.
   promptDraft: null,
-  promptSaving: null, // the prompt text being sent to the server
+  promptSaving: null, // the prompt changes being sent to the server, as JSON
   prompts: [], // the saved prompts, by name: [{ id, name, text, ... }]
-  // The saved prompt last picked or saved for a session: { sessionId, id }. It stays
-  // selected while its text is edited, so it can be updated with the new text.
+  promptsLoaded: false, // whether `prompts` came from the server
+  // The saved prompt the session's text belongs to: { sessionId, id }, id null for
+  // none. It starts as the one the session remembers (its prompt_id) and stays
+  // selected while the text is edited, so the edits can be saved over it.
   promptChoice: null,
+  promptBusy: false, // a change to the saved prompts is being sent
   naming: null, // "new" or "rename" while the name field is shown
+  // A press (mouse button or finger) in the settings panel is held. The note at the
+  // top of the panel waits for it to end: showing it moves everything below down,
+  // and a button that moves away between press and release gets no click. Leaving
+  // the prompt field for one of its buttons saves the prompt, and shows "Saved.".
+  pressing: false,
 };
 
 // -- helpers --
@@ -282,6 +291,7 @@ async function loadSessions() {
 async function selectSession(id) {
   const session = await api("GET", `/api/sessions/${id}`);
   state.session = session;
+  state.promptChoice = { sessionId: session.id, id: session.prompt_id };
   history.replaceState(null, "", `#${session.id}`);
   renderSession();
   renderSessions();
@@ -453,7 +463,9 @@ function promptText(session) {
 }
 
 // The outcome of the last change if there is one, else a reminder during a call.
+// While a press in the panel is held it waits (see `pressing`).
 function renderSettingsNote() {
+  if (state.pressing) return;
   const note = state.settingsNote ?? {
     text: inCall() ? "Changes apply from the next turn." : "",
     error: false,
@@ -537,23 +549,32 @@ async function patchSession(changes) {
   }
 }
 
-// Store the system prompt as typed, if it differs from the session's. Called when the
-// field loses focus and when the panel closes; both can happen at once.
+// Store the system prompt as typed and the saved prompt it belongs to, where they
+// differ from the session's. Called when the field loses focus, when the panel closes
+// (both can happen at once) and after a saved prompt is picked, saved or updated.
 async function savePrompt() {
   const session = state.session;
+  if (!session) return;
   const text = els.prompt.value;
-  if (!session || text === state.promptSaving) return;
-  if (text === session.system_prompt) {
+  const changes = {};
+  if (text !== session.system_prompt) changes.system_prompt = text;
+  // Only once the saved prompts are known: before that none can be told apart.
+  const promptId = chosenPrompt()?.id ?? null;
+  if (state.promptsLoaded && promptId !== session.prompt_id) changes.prompt_id = promptId;
+  const key = JSON.stringify(changes);
+  if (key === state.promptSaving) return;
+  if (!("system_prompt" in changes)) {
     if (state.promptDraft?.sessionId === session.id) state.promptDraft = null;
-    return;
+    if (!("prompt_id" in changes)) return;
+  } else {
+    state.promptDraft = { sessionId: session.id, text };
   }
-  state.promptDraft = { sessionId: session.id, text };
-  state.promptSaving = text;
-  const saved = await patchSession({ system_prompt: text });
+  state.promptSaving = key;
+  const saved = await patchSession(changes);
   state.promptSaving = null;
   if (saved && state.promptDraft?.text === text) {
     state.promptDraft = null;
-  } else if (!saved && state.promptDraft?.text === text) {
+  } else if (!saved && "system_prompt" in changes && state.promptDraft?.text === text) {
     setSettingsNote(
       `${els.settingsNote.textContent.replace(/[.\s]*$/, ".")} Your text is kept and saved when you leave the field or close Settings.`,
       true,
@@ -563,21 +584,21 @@ async function savePrompt() {
 
 // -- saved prompts --
 
-// The saved prompt to show as selected: one whose text is the text in the field
-// (the one picked last if several are), else the one picked last, if any.
+// The saved prompt the text in the field belongs to: the one picked, saved or updated
+// last for this session (the session remembers it), else one with that same text.
 function chosenPrompt() {
-  const text = els.prompt.value;
+  const session = state.session;
+  if (!session) return null;
   const choice = state.promptChoice;
-  const picked =
-    choice && choice.sessionId === state.session?.id
-      ? state.prompts.find((p) => p.id === choice.id)
-      : null;
-  if (picked?.text === text) return picked;
-  return state.prompts.find((p) => p.text === text) ?? picked ?? null;
+  const id = choice?.sessionId === session.id ? choice.id : session.prompt_id;
+  const picked = state.prompts.find((p) => p.id === id);
+  return picked ?? state.prompts.find((p) => p.text === els.prompt.value) ?? null;
 }
 
 function renderSavedPrompts() {
   const chosen = chosenPrompt();
+  // A prompt found by its text stays the chosen one as the text is edited.
+  if (chosen && state.promptChoice?.id !== chosen.id) choosePrompt(chosen.id);
   const changed = chosen !== null && chosen.text !== els.prompt.value;
   els.savedPrompt.replaceChildren();
   if (!chosen) {
@@ -591,10 +612,15 @@ function renderSavedPrompts() {
     els.savedPrompt.append(option);
   }
   els.savedPrompt.value = chosen ? String(chosen.id) : "";
-  els.savedPrompt.disabled = !state.prompts.length;
-  els.updatePrompt.hidden = !changed;
-  if (changed) els.updatePrompt.textContent = `Update “${chosen.name}”`;
+  els.savedPrompt.disabled = !state.prompts.length || state.promptBusy;
+  // Offered whenever there is a saved prompt to save over; usable once the text differs.
+  els.updatePrompt.hidden = !chosen;
+  els.updatePrompt.disabled = !changed || state.promptBusy;
+  if (chosen) els.updatePrompt.textContent = `Update “${chosen.name}”`;
   els.renamePrompt.hidden = els.deletePrompt.hidden = !chosen;
+  for (const button of [els.saveNewPrompt, els.renamePrompt, els.deletePrompt, els.nameSave]) {
+    button.disabled = state.promptBusy;
+  }
   els.promptActions.hidden = state.naming !== null;
   els.nameForm.hidden = state.naming === null;
 }
@@ -602,6 +628,7 @@ function renderSavedPrompts() {
 async function loadPrompts() {
   try {
     state.prompts = await api("GET", "/api/prompts");
+    state.promptsLoaded = true;
   } catch (err) {
     setSettingsNote(`Cannot load the saved prompts: ${err.message}`, true);
   }
@@ -615,7 +642,7 @@ function setPromptNote(text, error = false) {
 }
 
 function choosePrompt(id) {
-  state.promptChoice = id === null ? null : { sessionId: state.session.id, id };
+  state.promptChoice = { sessionId: state.session.id, id };
 }
 
 // Picking a saved prompt copies its text into the session's prompt.
@@ -648,8 +675,12 @@ function stopNaming() {
   renderSavedPrompts();
 }
 
-// Run a change to the saved prompts and show how it went; true if it worked.
+// Run a change to the saved prompts and show how it went; true if it worked. One at a
+// time: the buttons are disabled meanwhile, so a double click sends it once.
 async function changePrompts(request, done) {
+  if (state.promptBusy) return false;
+  state.promptBusy = true;
+  renderSavedPrompts();
   try {
     const result = await request();
     await loadPrompts();
@@ -660,6 +691,9 @@ async function changePrompts(request, done) {
     setPromptNote(err.status === 409 ? err.message : `Not saved: ${err.message}`, true);
     await loadPrompts();
     return false;
+  } finally {
+    state.promptBusy = false;
+    renderSavedPrompts();
   }
 }
 
@@ -686,17 +720,24 @@ async function submitName(event) {
       },
     );
   }
-  if (ok) stopNaming();
+  if (ok) {
+    stopNaming();
+    savePrompt(); // the session now belongs to the new prompt
+  }
 }
 
 async function updateChosenPrompt() {
   const chosen = chosenPrompt();
   if (!chosen) return;
   const text = els.prompt.value;
-  await changePrompts(
+  const ok = await changePrompts(
     () => api("PATCH", `/api/prompts/${chosen.id}`, { text }),
-    (p) => `Updated “${p.name}”.`,
+    (p) => {
+      choosePrompt(p.id);
+      return `Updated “${p.name}”.`;
+    },
   );
+  if (ok) savePrompt();
 }
 
 async function deleteChosenPrompt() {
@@ -708,6 +749,8 @@ async function deleteChosenPrompt() {
     () => api("DELETE", `/api/prompts/${chosen.id}`),
     () => {
       choosePrompt(null);
+      // The server forgot it for the session too.
+      if (state.session.prompt_id === chosen.id) state.session.prompt_id = null;
       return `Deleted “${chosen.name}”.`;
     },
   );
@@ -1493,7 +1536,18 @@ els.settings.addEventListener("cancel", (event) => {
 let pressedOutside = false;
 els.settings.addEventListener("pointerdown", (event) => {
   pressedOutside = event.target === els.settings;
+  state.pressing = true;
 });
+// After the click that follows the release, if there is one.
+for (const type of ["pointerup", "pointercancel"]) {
+  window.addEventListener(type, () => {
+    if (!state.pressing) return;
+    setTimeout(() => {
+      state.pressing = false;
+      renderSettingsNote();
+    });
+  });
+}
 els.settings.addEventListener("click", (event) => {
   if (pressedOutside && event.target === els.settings) els.settings.close();
   pressedOutside = false;

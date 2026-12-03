@@ -236,7 +236,9 @@ sessions (
   summary       TEXT NOT NULL DEFAULT '',
   summary_upto  INTEGER,         -- last message id folded into the summary
   expressions   INTEGER NOT NULL DEFAULT 0, -- voice actions such as *laughs* as sounds
-  context_size  INTEGER NOT NULL DEFAULT 4096 -- tokens Ollama loads the model with
+  context_size  INTEGER NOT NULL DEFAULT 4096, -- tokens Ollama loads the model with
+  prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL
+                                 -- saved prompt the text was picked from or saved as
 )
 
 messages (
@@ -281,7 +283,10 @@ prompts (                        -- saved system prompts, never pruned
 - Saved prompts are a library of named system prompts that outlives the sessions. A
   session keeps its own copy of the prompt text: picking a saved prompt copies its
   text into the session, and changing or deleting a saved prompt later changes no
-  session. Names are trimmed, at most 100 characters, and unique regardless of
+  session's text. The session also remembers which saved prompt that was
+  (`prompt_id`), so the page can offer to save edited text over it; a new session
+  copies it with the text, and deleting the saved prompt clears it (not counted as a
+  use of the session). Names are trimmed, at most 100 characters, and unique regardless of
   letter case.
 - Session ids are never reused, so a page still open on a session that is gone gets
   "not found" instead of another session. The page then reloads the list and shows the
@@ -407,7 +412,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/api/sessions` | List sessions |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, voice, system prompt or `expressions` |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -468,12 +473,21 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   select (4k to 128k) under the model and voice, with a hint that larger sizes need
   more memory and are slower and that a change reloads the model; on a wider screen
   the hint sits beside the select.
-- Saved prompts, above the system prompt field: a picker that shows the saved prompt
-  whose text is in the field ("Custom text (not saved)" if none; "(changed)" after
-  the picked one's text was edited). Picking one copies its text into the session
-  (asking first if the text in the field is not saved anywhere). Buttons: Save as new
-  (asks for a name in place), Update "name" (only when the text differs), Rename, and
-  Delete (after a confirmation).
+- Saved prompts, above the system prompt field: a picker that shows the session's
+  saved prompt: the one last picked, saved as new or updated for the session (the
+  session stores it as `prompt_id`, so it survives closing the panel, a reload, a
+  switch of session and a new session copied from it), else one whose text is the
+  text in the field, which then stays chosen as the text is edited. "Custom text (not
+  saved)" if there is none; "(changed)" once the field differs from its text. Picking
+  one copies its text into the session (asking first if the text in the field is not
+  saved anywhere). Buttons: Save as new (asks for a name in place; always there),
+  Update "name" (there whenever a saved prompt is chosen, usable once the text
+  differs), Rename, and Delete (after a confirmation). A change to the saved prompts
+  disables these buttons until it is answered, so a double click sends it once.
+  Leaving the field for one of these buttons stores the session's prompt, and the
+  "Saved." note at the top of the panel would push the buttons down between press and
+  release, losing the click; the note therefore waits until a press in the panel is
+  let go.
 - Call / Hang up button with state: connecting, warming up, listening, thinking,
   speaking.
 - Compaction (see Memory) is added to the state, never shown instead of it, and the

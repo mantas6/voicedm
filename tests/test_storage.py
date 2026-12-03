@@ -23,6 +23,7 @@ def test_fresh_database_gets_the_schema(tmp_path):
     assert columns == {
         "id", "created_at", "updated_at", "model", "ollama_server", "voice",
         "system_prompt", "summary", "summary_upto", "expressions", "context_size",
+        "prompt_id",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     assert columns == {
@@ -406,6 +407,50 @@ async def test_version_8_database_gets_the_context_size_it_ran_with(tmp_path, mo
     assert [m["content"] for m in await s.messages(1)] == ["hi"]
     assert [p["name"] for p in await s.list_prompts()] == ["P"]
     s.close()
+
+
+async def test_version_9_database_gets_sessions_from_no_saved_prompt(tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:9])
+    assert migrate(conn) == 9
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, voice, system_prompt,"
+        " context_size) VALUES ('c', 'u', 'm', 'v', 'Be brief.', 8192)"
+    )
+    conn.execute(
+        "INSERT INTO prompts (name, text, created_at, updated_at)"
+        " VALUES ('Brief', 'Be brief.', 'c', 'u')"
+    )
+    conn.close()
+    monkeypatch.undo()
+
+    s = Storage(path)
+    assert s.version == len(MIGRATIONS)
+    session = await s.get_session(1)
+    assert (session["prompt_id"], session["system_prompt"], session["context_size"]) == (
+        None,
+        "Be brief.",
+        8192,
+    )
+    assert session["updated_at"] == "u"
+    s.close()
+
+
+async def test_a_session_names_its_saved_prompt_until_that_is_deleted(store):
+    brief = await store.create_prompt("Brief", "Be brief.")
+    session = await store.create_session("m", "v", "Be brief.", prompt_id=brief["id"])
+    assert session["prompt_id"] == brief["id"]
+    other = await store.create_session("m", "v", "p")
+    assert other["prompt_id"] is None
+    assert (await store.update_session(other["id"], prompt_id=brief["id"]))["prompt_id"] == brief[
+        "id"
+    ]
+    with pytest.raises(sqlite3.IntegrityError):
+        await store.update_session(other["id"], prompt_id=brief["id"] + 1)
+    assert await store.delete_prompt(brief["id"])
+    for s in await store.list_sessions():
+        assert (s["prompt_id"], s["system_prompt"]) in ((None, "Be brief."), (None, "p"))
 
 
 async def test_a_session_stores_its_context_size(store):

@@ -76,7 +76,8 @@ Sessions and their messages are kept in `voicedm.db` in `VOICEDM_DATA_DIR`. A se
 not used for two weeks is deleted with its messages (`VOICEDM_SESSION_MAX_AGE_DAYS`, `0`
 keeps them all). System prompts worth keeping can be saved by name in Settings; saved
 prompts are never deleted automatically, and picking one copies its text into the
-session.
+session. The session remembers the saved prompt its text came from, so edits can be
+saved back over it later with Update.
 
 Test and lint:
 

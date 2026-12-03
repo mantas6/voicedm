@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
@@ -244,7 +245,8 @@ class NewSession(BaseModel):
 
 class SessionPatch(BaseModel):
     """Fields to change. ``None`` defaults are never validated, so an explicit null is
-    rejected; an empty system prompt is a valid prompt (no system message)."""
+    rejected (except for ``prompt_id``, where null means none); an empty system prompt
+    is a valid prompt (no system message)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -258,6 +260,9 @@ class SessionPatch(BaseModel):
     expressions: StrictBool = Field(default=None)
     # Tokens of context Ollama loads the model with; one of ``CONTEXT_SIZES``.
     context_size: ContextSize = Field(default=None)
+    # The saved prompt the system prompt was picked from or saved as; null for none.
+    # The page keeps it so that it can offer to save the text over that prompt.
+    prompt_id: StrictInt | None = None
 
 
 def create_app(
@@ -392,11 +397,11 @@ def create_app(
             source = await existing_session(request, body.copy_from)
         else:
             source = await store.latest_session()
-        expressions, context_size = False, DEFAULT_CONTEXT_SIZE
+        expressions, context_size, prompt_id = False, DEFAULT_CONTEXT_SIZE, None
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
             server, expressions = source["ollama_server"], source["expressions"]
-            context_size = source["context_size"]
+            context_size, prompt_id = source["context_size"], source["prompt_id"]
         else:
             upstreams = upstreams_of(request)
             try:
@@ -415,6 +420,7 @@ def create_app(
             expressions=expressions,
             ollama_server=server,
             context_size=context_size,
+            prompt_id=prompt_id,
         )
         return {**with_call_state(session), "messages": []}
 
@@ -449,8 +455,20 @@ def create_app(
         if problem:
             raise HTTPException(status_code=422, detail=problem)
         store = store_of(request)
-        session = await store.update_session(session_id, **changes)
+        # A saved prompt deleted meanwhile (from another page, say) is no longer the
+        # session's; that does not stop the rest of the change.
+        if changes.get("prompt_id") is not None and not await store.get_prompt(
+            changes["prompt_id"]
+        ):
+            changes["prompt_id"] = None
+        try:
+            session = await store.update_session(session_id, **changes)
+        except sqlite3.IntegrityError:  # deleted just now
+            changes["prompt_id"] = None
+            session = await store.update_session(session_id, **changes)
         call = active_call(session_id)
+        # Which saved prompt the text came from is nothing to the call.
+        changes.pop("prompt_id", None)
         if call and changes:
             await call.update_settings(await call_changes(upstreams, session, changes))
         messages = await store.messages(session_id)

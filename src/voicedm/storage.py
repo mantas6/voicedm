@@ -108,6 +108,12 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions ADD COLUMN context_size INTEGER NOT NULL DEFAULT 4096;
     """,
+    # The saved prompt the session's text was last picked from or saved as, so the page
+    # can offer to save over it however much the text was changed since. Null when there
+    # is none, and again when that saved prompt is deleted.
+    """
+    ALTER TABLE sessions ADD COLUMN prompt_id INTEGER REFERENCES prompts(id) ON DELETE SET NULL;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -117,6 +123,7 @@ SESSION_FIELDS = (
     "system_prompt",
     "expressions",
     "context_size",
+    "prompt_id",
 )
 
 # A session's columns (``s``) with its last message, from which its title is made.
@@ -228,11 +235,13 @@ class Storage:
         expressions: bool,
         ollama_server: str | None,
         context_size: int,
+        prompt_id: int | None,
     ) -> dict:
         stamp = now()
         cursor = self._conn.execute(
             "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
-            " system_prompt, expressions, context_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " system_prompt, expressions, context_size, prompt_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 stamp,
                 stamp,
@@ -242,6 +251,7 @@ class Storage:
                 system_prompt,
                 int(expressions),
                 context_size,
+                prompt_id,
             ),
         )
         return self._get_session(cursor.lastrowid)
@@ -297,6 +307,7 @@ class Storage:
         expressions: bool = False,
         ollama_server: str | None = None,
         context_size: int = DEFAULT_CONTEXT_SIZE,
+        prompt_id: int | None = None,
     ) -> dict:
         return await self._run(
             self._create_session,
@@ -306,11 +317,13 @@ class Storage:
             expressions,
             ollama_server,
             context_size,
+            prompt_id,
         )
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
-        """Change some of model, Ollama server, voice, system prompt, expressions and
-        context size. None if no such session."""
+        """Change some of model, Ollama server, voice, system prompt, expressions,
+        context size and saved prompt id. None if no such session; IntegrityError for
+        the id of a saved prompt that does not exist."""
         return await self._run(self._update_session, session_id, changes)
 
     async def delete_session(self, session_id: int) -> bool:
@@ -447,7 +460,8 @@ class Storage:
         return await self._run(self._update_prompt, prompt_id, changes)
 
     async def delete_prompt(self, prompt_id: int) -> bool:
-        """Delete a saved prompt. False if there is no such prompt."""
+        """Delete a saved prompt; sessions that came from it no longer name it (their
+        text stays). False if there is no such prompt."""
 
         def delete() -> bool:
             return self._conn.execute("DELETE FROM prompts WHERE id = ?", (prompt_id,)).rowcount > 0
