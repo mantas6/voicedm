@@ -86,6 +86,8 @@ class PageFiles(StaticFiles):
 SettingsHandler = Callable[[dict[str, Any]], Awaitable[None]]
 # (reason, message for the page, whether the page should call again)
 EndHandler = Callable[[str, str | None, bool], Awaitable[None]]
+# Text the user typed, to go to the model as their turn
+TextHandler = Callable[[str], Awaitable[None]]
 
 # Seconds a call has to end once asked to (shutdown, replaced by a reconnect) before
 # its task is cancelled outright.
@@ -131,6 +133,7 @@ class ActiveCall:
         self.task: asyncio.Task | None = None
         self._handler: SettingsHandler | None = None
         self._end: EndHandler | None = None
+        self._text: TextHandler | None = None
         self._pending: dict[str, Any] = {}
 
     async def update_settings(self, changes: dict[str, Any]) -> None:
@@ -139,10 +142,16 @@ class ActiveCall:
         else:
             await self._handler(changes)
 
-    async def attach(self, handler: SettingsHandler, end: EndHandler | None = None) -> None:
+    async def attach(
+        self,
+        handler: SettingsHandler,
+        end: EndHandler | None = None,
+        text: TextHandler | None = None,
+    ) -> None:
         """Called by the bot once its pipeline can take settings changes."""
         self._handler = handler
         self._end = end
+        self._text = text
         pending, self._pending = self._pending, {}
         if pending:
             await handler(pending)
@@ -150,6 +159,15 @@ class ActiveCall:
     def detach(self) -> None:
         self._handler = None
         self._end = None
+        self._text = None
+
+    async def send_text(self, text: str) -> bool:
+        """Give typed text to the call as the user's turn; False if it cannot take
+        it (still being set up, or over)."""
+        if self._text is None:
+            return False
+        await self._text(text)
+        return True
 
     async def end(self, reason: str, message: str | None = None, retry: bool = False) -> None:
         """End the call and wait for it to be over: through the pipeline, which tells
@@ -220,6 +238,12 @@ class Offer(BaseModel):
 
 # Characters of a system prompt, for a session's and a saved one alike.
 PROMPT_LENGTH = 20000
+# Characters of a message typed during a call; spaces around it are dropped, and
+# something must be left.
+MESSAGE_LENGTH = 2000
+TypedText = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MESSAGE_LENGTH)
+]
 # A saved prompt's name: spaces around it are dropped, and something must be left.
 PromptName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 
@@ -276,6 +300,12 @@ class PromptPatch(BaseModel):
 
     name: PromptName = Field(default=None)
     text: str = Field(default=None, max_length=PROMPT_LENGTH)
+
+
+class TypedMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: TypedText
 
 
 class NewSession(BaseModel):
@@ -578,6 +608,16 @@ def create_app(
                     logger.info(f"Keeping {model} on {server} loaded: another call uses it")
                     return
         await upstreams.release(model, server)
+
+    @app.post("/api/sessions/{session_id}/messages", status_code=204)
+    async def type_message(request: Request, session_id: int, body: TypedMessage) -> Response:
+        """A message typed during a call: the call running on the session takes it
+        as the user's turn, as if it had been spoken, and answers by voice."""
+        await existing_session(request, session_id)
+        call = active_call(session_id)
+        if call is None or not await call.send_text(body.text):
+            raise HTTPException(status_code=409, detail="No call is running on this session.")
+        return Response(status_code=204)
 
     @app.post("/api/models/unload")
     async def unload_models(request: Request) -> list[dict]:

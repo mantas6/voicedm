@@ -48,6 +48,7 @@ from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
+from pipecat.utils.time import time_now_iso8601
 from pipecat.workers.runner import WorkerRunner
 
 from voicedm.config import PARAKEET, WHISPER, Config
@@ -296,6 +297,31 @@ class TurnRecorder:
                 return
             if self._on_saved:
                 self._on_saved()
+
+
+class UserTextInput(FrameProcessor):
+    """Puts text into a call as the user's words, as if spoken and recognised.
+
+    It sits between the speech recogniser and the user aggregator and passes every
+    frame on. ``send(text)`` hands the aggregator a transcription of ``text``, so the
+    turn takes the path a recognised utterance takes: it starts a user turn, which
+    interrupts a reply under way; the turn ends once no more words come for the
+    usual pause, and its text goes to the model, the session's history (and so the
+    summary) and the page's transcript. Text sent while the user is speaking joins
+    that turn, which ends when they stop. It is queued after the recogniser, which
+    would otherwise count it in its own timing and mark it as the end of an
+    utterance. An interruption must not drop it: the one its own turn starts would,
+    for a second message sent right after the first.
+    """
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+
+    async def send(self, text: str) -> None:
+        frame = TranscriptionFrame(text, "", time_now_iso8601())
+        frame.interruptible = False
+        await self.queue_frame(frame)
 
 
 def vad_params(vad_stop_ms: int) -> VADParams:
@@ -594,8 +620,18 @@ class Bot:
         ).attach(aggregators)
 
         output = transport.output()
+        typed = UserTextInput()
         pipeline = Pipeline(
-            [transport.input(), stt, aggregators.user(), llm, tts, output, aggregators.assistant()]
+            [
+                transport.input(),
+                stt,
+                typed,
+                aggregators.user(),
+                llm,
+                tts,
+                output,
+                aggregators.assistant(),
+            ]
         )
         audio_in = InputAudioWatch()
         timing = TurnTimingObserver(
@@ -712,8 +748,12 @@ class Bot:
                 memory.request_fold()
             send({"type": "notice", "key": "context", "message": message})
 
+        async def type_text(text: str) -> None:
+            logger.info(f"Call {pc_id}: a typed message of {len(text)} characters")
+            await typed.send(text)
+
         # Settings changed while the pipeline was being set up are applied now.
-        await call.attach(update_settings, end_call)
+        await call.attach(update_settings, end_call, type_text)
 
         connected = asyncio.Event()
 

@@ -293,3 +293,49 @@ def test_a_model_picked_mid_call_goes_to_the_call_with_its_server(offer):
         {"voice": "Beta.wav"},
         {"context_size": 8192},
     ]
+
+
+# -- messages typed during a call --
+
+
+def test_a_typed_message_goes_to_the_call_on_the_session(offer):
+    bot = FakeBot()
+    with TestClient(
+        create_app(CONFIG, transport=httpx.MockTransport(fake_upstreams), bot=bot)
+    ) as client:
+        sid = client.post("/api/sessions").json()["id"]
+        other = client.post("/api/sessions").json()["id"]
+        assert client.post("/api/offer", json={**offer, "session_id": sid}).status_code == 200
+        sent = client.post(f"/api/sessions/{sid}/messages", json={"text": "  Hello there\n"})
+        assert sent.status_code == 204
+        # Another session has no call to take it.
+        elsewhere = client.post(f"/api/sessions/{other}/messages", json={"text": "Hi"})
+        assert (elsewhere.status_code, elsewhere.json()["detail"]) == (
+            409,
+            "No call is running on this session.",
+        )
+    assert bot.typed == ["Hello there"]
+
+
+@pytest.mark.parametrize("text", ["", "  \n ", "x" * 2001, None, 5])
+def test_a_typed_message_must_have_text_within_the_limit(offer, text):
+    bot = FakeBot()
+    with TestClient(
+        create_app(CONFIG, transport=httpx.MockTransport(fake_upstreams), bot=bot)
+    ) as client:
+        sid = client.post("/api/sessions").json()["id"]
+        client.post("/api/offer", json={**offer, "session_id": sid})
+        response = client.post(f"/api/sessions/{sid}/messages", json={"text": text})
+        assert response.status_code == 422
+        longest = client.post(f"/api/sessions/{sid}/messages", json={"text": "x" * 2000})
+        assert longest.status_code == 204
+    assert bot.typed == ["x" * 2000]
+
+
+def test_a_typed_message_needs_a_call():
+    with client_for() as client:
+        sid = client.post("/api/sessions").json()["id"]
+        response = client.post(f"/api/sessions/{sid}/messages", json={"text": "Hi"})
+        assert response.status_code == 409
+        assert client.post("/api/sessions/999/messages", json={"text": "Hi"}).status_code == 404
+        assert client.get(f"/api/sessions/{sid}").json()["messages"] == []

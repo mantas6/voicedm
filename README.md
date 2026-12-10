@@ -93,12 +93,14 @@ uv run voicedm            # or: uv run python -m voicedm
 curl http://localhost:8780/api/health
 ```
 
-Open the page, press **Call** and talk. The first start downloads the Whisper model
+Open the page, press **Call** and talk. During a call, **Type** sends a typed message
+to the model instead, as if you had said it; the bot answers by voice. The first start downloads the Whisper model
 into `VOICEDM_DATA_DIR`. Outside the dev shell, the binary wheels in uv's `.venv` need
 `libstdc++` and `zlib` on `LD_LIBRARY_PATH` (the Nix package below does not).
 
-A headless test call (speaks WAV files, can talk over the bot, records the reply,
-then prints the session's stored messages; without `--session` it starts a new one):
+A headless test call (speaks WAV files, can talk over the bot, can send typed messages
+with `--type` and `--type-barge-in`, records the reply, then prints the session's
+stored messages; without `--session` it starts a new one):
 
 ```sh
 uv run python scripts/call_client.py --url http://localhost:8780 --session 1 \

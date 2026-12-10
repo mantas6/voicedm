@@ -3,7 +3,8 @@
 # gives its model at most 8192 tokens of context, and a third configured one that is
 # down), and a client machine that checks the API and makes one real
 # WebRTC call (Silero VAD and Whisper run on the server, so the hardened unit is
-# shown to run inference, not just to start).
+# shown to run inference, not just to start), with a typed message after the spoken
+# question.
 {
   pkgs,
   module,
@@ -182,17 +183,20 @@ pkgs.testers.runNixOSTest {
         assert "<html" in page.lower(), page[:200]
         client.succeed("curl -sf http://server:8780/app.js > /dev/null")
 
-    with subtest("a call is heard, transcribed and answered"):
+    with subtest("a call is heard, transcribed and answered, and so is a typed message"):
         client.succeed(
             "${callClientPython} ${../scripts/call_client.py} --url http://server:8780 "
-            f"--session {created['id']} --say ${question} --duration 25 >&2"
+            f"--session {created['id']} --say ${question} --wait-reply --quiet 2 "
+            "--type 'And of Germany?' --duration 35 >&2"
         )
         messages = get(f"/api/sessions/{created['id']}")["messages"]
         print(messages)
         user = [m["content"] for m in messages if m["role"] == "user"]
         bot = [m["content"] for m in messages if m["role"] == "assistant"]
         assert any("france" in text.lower() for text in user), messages
-        assert bot == ["Paris is the capital of France."], messages
+        assert user[-1] == "And of Germany?", messages
+        assert bot == ["Paris is the capital of France."] * 2, messages
+        server.succeed("journalctl -u voicedm | grep -q 'a typed message of 15 characters'")
         server.succeed("journalctl -u voicedm | grep -q 'Turn timing (session'")
         # The call ran with the session's speech pause.
         server.succeed("journalctl -u voicedm | grep -q 'speech pause 800 ms'")

@@ -152,6 +152,35 @@ transport.input()
   After a reconnect the page reloads the stored messages and starts a fresh live
   transcript.
 
+### Typed messages
+
+A message typed during a call (`POST /api/sessions/{id}/messages`) is the user's
+turn, as if it had been spoken and recognised. It joins the path of speech where the
+recogniser leaves it: a small processor between the recogniser and the user
+aggregator (`UserTextInput` in `bot.py`, the one entry point for putting text into a
+call as the user's words) hands the aggregator a transcription of the text. The
+recogniser itself is passed by, as it would count the text in its timing and mark it
+as the end of an utterance. From there it is speech: a transcription starts a user
+turn (Pipecat's transcription start strategy), which interrupts the bot; the turn
+ends once no more words have come for the end-of-turn pause (0.6 s); the text goes
+into the context, the stored history (and so the summary and folds), the turn timing
+log (with no times measured from the end of speech) and the page's transcript
+(`user-transcription`). The microphone stays on throughout. The frame is marked
+uninterruptible, as an interruption drops frames still queued, and the one its own
+turn starts would drop a second message sent right behind it. So:
+
+- **The bot is speaking or thinking:** it is interrupted as by speech; a reply cut off
+  is kept as far as it was spoken (marked interrupted) and comes before the typed
+  message in the context and the history.
+- **The user is speaking:** the text joins the turn under way, before the words still
+  being recognised, and the turn ends when they stop talking: one user message.
+- **Two messages in quick succession** (within the pause): one turn, one message.
+  Later than that, the second is a new turn and interrupts the reply to the first,
+  as speech would.
+- **A fold is running:** nothing special; the turn waits for or runs beside it as a
+  spoken one does (see Memory).
+- **No call, or a call still being set up:** 409; nothing is stored.
+
 ### Settings and mid-call changes
 
 Each session stores its own model, context size, keep-alive time, speech pause, voice,
@@ -534,6 +563,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
 | `DELETE` | `/api/prompts/{id}` | Delete a saved prompt (204) |
+| `POST` | `/api/sessions/{id}/messages` | A message typed during a call: `{"text": ...}` goes to the call running on the session as the user's turn (see Typed messages); 204, 409 if no call runs on it, 422 for text that is empty after trimming or over 2000 characters |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
 | `GET` | `/api/health` | Liveness, plus reachability of Ollama and Chatterbox, and of each Ollama server, and the speech recognisers offered (`stt_engines`) |
 
@@ -648,6 +678,16 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   follows "bot stopped speaking" only after a short delay, because Pipecat reports a
   stop between sentences whenever synthesis is slower than playback.
 - Mute toggle.
+- Type: a button in the call controls, there only during a call (disabled while it
+  connects or reconnects), opens a small dialog like Settings (a centred dialog, a
+  sheet from the bottom on a phone) with a text field and Send. Enter sends,
+  Shift+Enter starts a new line; an empty field cannot be sent; the field takes at
+  most 2000 characters. Send is disabled while the message is on its way, so it goes
+  once however often it is pressed; the dialog then closes and the field is cleared,
+  or, if it was refused, stays open with the text and the reason. The message shows in
+  the transcript when the server reports it as the user's words, as speech does. On a
+  phone the sheet sits above the on-screen keyboard: the page lifts it by the part of
+  the screen the visual viewport says is covered. Hanging up closes it.
 - Works on a phone-width screen. Pinch and double-tap zoom are off, as an accidental
   zoom during a call breaks the single-screen layout: the viewport limits zooming,
   `touch-action: pan-x pan-y` on the page covers iOS Safari (which ignores those
@@ -841,7 +881,7 @@ service to a faster host; only the URLs change.
   the Chatterbox service (WAV parsing, errors, timeouts) against a fake HTTP server, the
   API routes with fake upstreams.
 - **Pipeline:** a Pipecat pipeline test with fake STT/LLM/TTS services to check turn
-  persistence and interruption handling.
+  persistence and interruption handling, by speech and by typed messages.
 - **End to end (manual, recorded in the PR):** a call from a desktop browser and from a
   phone; time from end of speech to first audio, from the metrics log; barge-in;
   changing voice and model mid-call; a cold start of both upstreams.

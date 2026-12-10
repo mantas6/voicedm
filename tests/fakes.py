@@ -14,6 +14,7 @@ class FakeBot:
         self.loaded = False
         self.calls: list[tuple[str, int]] = []
         self.settings_changes: list[dict[str, str]] = []
+        self.typed: list[str] = []  # messages typed during its calls
         self.ended: list[tuple[str, str | None, bool]] = []
         self.fail = fail  # raised when a call starts, as a broken pipeline would
         self.crash = asyncio.Event()  # set to make the running call fail
@@ -34,7 +35,10 @@ class FakeBot:
             self.ended.append((reason, message, retry))
             done.set()
 
-        await call.attach(apply, end)
+        async def typed(text: str) -> None:
+            self.typed.append(text)
+
+        await call.attach(apply, end, typed)
         try:
             crash = asyncio.create_task(self.crash.wait())
             finished = asyncio.create_task(done.wait())

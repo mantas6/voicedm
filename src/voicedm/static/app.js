@@ -47,6 +47,13 @@ const els = {
   call: $("call"),
   remote: $("remote"),
   notices: $("notices"),
+  openMessage: $("open-message"),
+  messageDialog: $("message-dialog"),
+  messageForm: $("message-form"),
+  messageText: $("message-text"),
+  messageNote: $("message-note"),
+  sendMessage: $("send-message"),
+  closeMessage: $("close-message"),
 };
 
 // Pause after "bot stopped speaking" before showing "Listening": the server reports
@@ -118,6 +125,7 @@ const state = {
   // and a button that moves away between press and release gets no click. Leaving
   // the prompt field for one of its buttons saves the prompt, and shows "Saved.".
   pressing: false,
+  sending: false, // a typed message is on its way to the server
 };
 
 // -- helpers --
@@ -203,6 +211,7 @@ function setCallState(name, text) {
   state.statusText = text ?? null;
   els.dot.dataset.state = name;
   renderStatus();
+  renderMessageControls();
 }
 
 // The status line; while upstreams warm up (which can take tens of seconds on a cold
@@ -1523,6 +1532,8 @@ async function reconnect(call) {
 }
 
 function renderCallControls() {
+  renderMessageControls();
+  if (!inCall() && els.messageDialog.open) els.messageDialog.close();
   els.call.textContent = inCall() ? "Hang up" : "Call";
   els.call.classList.toggle("active", inCall());
   els.mute.disabled = !inCall();
@@ -1580,6 +1591,65 @@ function applyMute() {
   for (const track of state.mic?.getAudioTracks() ?? []) track.enabled = !state.muted;
   els.mute.setAttribute("aria-pressed", String(state.muted));
   els.mute.textContent = state.muted ? "Unmute" : "Mute";
+}
+
+// -- typed messages: text that goes to the model as the user's turn --
+
+// The call can take a typed message: it is connected (or warming up), not being set
+// up or reconnecting.
+function canType() {
+  return inCall() && !state.reconnect && state.callState !== "connecting";
+}
+
+function renderMessageControls() {
+  els.openMessage.hidden = !inCall();
+  els.openMessage.disabled = !canType();
+  els.messageText.disabled = state.sending;
+  els.sendMessage.disabled = state.sending || !canType() || !els.messageText.value.trim();
+  els.sendMessage.textContent = state.sending ? "Sending…" : "Send";
+}
+
+function setMessageNote(text, error = false) {
+  els.messageNote.textContent = text ?? "";
+  els.messageNote.classList.toggle("error", error);
+}
+
+function openMessage() {
+  if (!canType()) return;
+  setMessageNote(null);
+  renderMessageControls();
+  els.messageDialog.showModal();
+  followKeyboard();
+}
+
+async function sendMessage(event) {
+  event.preventDefault();
+  const text = els.messageText.value.trim();
+  if (!text || state.sending || !canType()) return;
+  const call = state.call;
+  state.sending = true;
+  setMessageNote(null);
+  renderMessageControls();
+  try {
+    await api("POST", `/api/sessions/${call.sessionId}/messages`, { text });
+    els.messageText.value = "";
+    els.messageDialog.close();
+  } catch (err) {
+    setMessageNote(`Not sent: ${err.message}`, true);
+  } finally {
+    state.sending = false;
+    renderMessageControls();
+    // The field was disabled while sending, which took the focus away.
+    if (els.messageDialog.open) els.messageText.focus();
+  }
+}
+
+// On a phone the dialog is a sheet at the bottom of the screen; lift it above the
+// on-screen keyboard, which covers the bottom of the page without resizing it.
+function followKeyboard() {
+  const view = window.visualViewport;
+  const covered = view ? Math.max(0, window.innerHeight - view.height - view.offsetTop) : 0;
+  els.messageDialog.style.setProperty("--keyboard", `${Math.round(covered)}px`);
 }
 
 // -- upstream health --
@@ -1778,6 +1848,29 @@ els.settings.addEventListener("click", (event) => {
   if (pressedOutside && event.target === els.settings) els.settings.close();
   pressedOutside = false;
 });
+
+els.openMessage.addEventListener("click", openMessage);
+els.closeMessage.addEventListener("click", () => els.messageDialog.close());
+els.messageForm.addEventListener("submit", sendMessage);
+els.messageText.addEventListener("input", renderMessageControls);
+// Enter sends; Shift+Enter starts a new line (and Enter while composing a character
+// in an input method finishes it).
+els.messageText.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  els.messageForm.requestSubmit();
+});
+// A press on the backdrop closes it, as for the settings.
+let messagePressedOutside = false;
+els.messageDialog.addEventListener("pointerdown", (event) => {
+  messagePressedOutside = event.target === els.messageDialog;
+});
+els.messageDialog.addEventListener("click", (event) => {
+  if (messagePressedOutside && event.target === els.messageDialog) els.messageDialog.close();
+  messagePressedOutside = false;
+});
+window.visualViewport?.addEventListener("resize", followKeyboard);
+window.visualViewport?.addEventListener("scroll", followKeyboard);
 
 window.addEventListener("hashchange", () => {
   const id = Number(location.hash.slice(1));

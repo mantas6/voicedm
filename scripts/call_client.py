@@ -12,10 +12,13 @@ answered the previous one (its audio started and then stayed quiet for ``--quiet
 seconds). ``--patch`` is a JSON body sent as a PATCH to the session after the first
 reply, before the next ``--say``, to check mid-call settings changes. ``--barge-in``
 is spoken ``--barge-in-after`` seconds after the bot's audio first starts, to check
-that talking over the bot stops it. The client logs RTVI events from the data channel
-and when the bot's audio starts and stops, with times relative to the start of the
-call, and prints the session's stored messages at the end. Input WAVs must be 16-bit
-PCM.
+that talking over the bot stops it. ``--type`` messages are sent as typed text
+(``POST /api/sessions/{id}/messages``) after the ``--say`` files, in the same way;
+``--type-barge-in`` is typed ``--barge-in-after`` seconds after the bot's audio first
+starts, to check that a typed message stops it too. The client logs RTVI events from
+the data channel and when the bot's audio starts and stops, with times relative to the
+start of the call, and prints the session's stored messages at the end. Input WAVs
+must be 16-bit PCM.
 """
 
 from __future__ import annotations
@@ -184,6 +187,8 @@ async def main() -> None:
     parser.add_argument("--patch", type=json.loads, help="JSON PATCH body after the 1st reply")
     parser.add_argument("--barge-in", type=Path)
     parser.add_argument("--barge-in-after", type=float, default=2.0)
+    parser.add_argument("--type", action="append", default=[], help="a typed message")
+    parser.add_argument("--type-barge-in", help="a message typed while the bot speaks")
     parser.add_argument("--record", type=Path)
     parser.add_argument("--duration", type=float, default=60.0)
     args = parser.parse_args()
@@ -254,26 +259,37 @@ async def main() -> None:
             ):
                 return
 
+    async def type_text(text: str) -> None:
+        response = await http.post(f"/api/sessions/{session_id}/messages", json={"text": text})
+        log(f"typed {text!r} -> HTTP {response.status_code}")
+
     async def speak() -> None:
         await asyncio.sleep(args.delay)
         stretches = 0
-        for number, (path, samples) in enumerate(says):
+        turns = [*says, *((None, text) for text in args.type)]
+        for number, (path, what) in enumerate(turns):
             if number and args.wait_reply:
                 await reply_done(stretches)
             if number == 1 and args.patch is not None:
                 response = await http.patch(f"/api/sessions/{session_id}", json=args.patch)
                 log(f"PATCH {args.patch} -> HTTP {response.status_code}")
             stretches = len(recorder.stretches)
-            mic.say(samples, path.name)
-            await asyncio.sleep(len(samples) / RATE + 0.1)
+            if path is None:
+                await type_text(what)
+            else:
+                mic.say(what, path.name)
+                await asyncio.sleep(len(what) / RATE + 0.1)
 
     async def interrupt() -> None:
         await recorder.first_audio.wait()
         await asyncio.sleep(args.barge_in_after)
-        mic.say(barge_in, f"{args.barge_in.name} (barge-in)")
+        if barge_in is not None:
+            mic.say(barge_in, f"{args.barge_in.name} (barge-in)")
+        else:
+            await type_text(args.type_barge_in)
 
     tasks.append(asyncio.create_task(speak()))
-    if barge_in is not None:
+    if barge_in is not None or args.type_barge_in:
         tasks.append(asyncio.create_task(interrupt()))
     await asyncio.sleep(args.duration)
 

@@ -1,5 +1,5 @@
 """The call pipeline with fake STT/LLM/TTS: turn persistence, interruptions, history,
-mid-call settings changes and summary folding.
+mid-call settings changes, typed messages and summary folding.
 
 The pipeline is the real one minus the transport and speech-to-text: the real context
 aggregators with the bot's turn recorder, the Ollama LLM service against a fake Ollama
@@ -35,7 +35,13 @@ from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
-from voicedm.bot import ErrorReporter, TurnRecorder, TurnTimingObserver, settings_frames
+from voicedm.bot import (
+    ErrorReporter,
+    TurnRecorder,
+    TurnTimingObserver,
+    UserTextInput,
+    settings_frames,
+)
 from voicedm.memory import SUMMARY_HEADER, CallMemory, MemoryLLMService, build_context
 from voicedm.storage import Storage
 from voicedm.tts_chatterbox import ChatterboxTTSService
@@ -234,8 +240,9 @@ class Call:
             on_saved=self._count_saved,
         ).attach(aggregators)
         output = PlaybackOutput()
+        self.typed = UserTextInput()
         pipeline = Pipeline(
-            [aggregators.user(), self.llm, self.tts, output, aggregators.assistant()]
+            [self.typed, aggregators.user(), self.llm, self.tts, output, aggregators.assistant()]
         )
         self.timing = TurnTimingObserver({"llm": self.llm, "tts": self.tts}, output)
         self.worker = PipelineWorker(
@@ -302,6 +309,10 @@ class Call:
         await asyncio.sleep(0.05)
         await self.worker.queue_frame(TranscriptionFrame(text, "user", "2026-01-01T00:00:00Z"))
         await self.worker.queue_frame(VADUserStoppedSpeakingFrame())
+
+    async def type(self, text: str) -> None:
+        """A message typed on the page during the call."""
+        await self.typed.send(text)
 
     async def wait_for_messages(self, count: int) -> list[dict]:
         messages: list[dict] = []
@@ -421,6 +432,90 @@ async def test_hang_up_mid_reply_saves_the_spoken_part(store):
         ("user", "Go on", None, False),
         ("assistant", "The first sentence.", "model-a", True),
     ]
+
+
+# -- typed messages --
+
+
+async def test_a_typed_message_is_a_user_turn_like_speech(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    replies = [["Paris."], ["Berlin."]]
+    async with Call(store, session, [], replies) as call:
+        await call.say("Capital of France?")
+        await call.wait_for_messages(2)
+        await call.type("And of Germany?")
+        messages = await call.wait_for_messages(4)
+    assert summary(messages) == [
+        ("user", "Capital of France?", None, False),
+        ("assistant", "Paris.", "model-a", False),
+        ("user", "And of Germany?", None, False),
+        ("assistant", "Berlin.", "model-a", False),
+    ]
+    # The model gets it as the user's turn, after what was said before.
+    assert call.ollama.requests[1]["messages"][-2:] == [
+        {"role": "assistant", "content": "Paris."},
+        {"role": "user", "content": "And of Germany?"},
+    ]
+    assert {r["input"] for r in call.tts_requests} == {"Paris.", "Berlin."}
+    assert call.saved == 4
+
+
+async def test_a_typed_message_interrupts_the_bot_like_speech(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    hold = asyncio.Event()  # never set: the reply stalls in its third sentence
+    replies = [[hold if c == "hold" else c for c in STALLING_REPLY], ["Sure."]]
+    async with Call(store, session, [], replies) as call:
+        await call.say("Tell me a story")
+        await into_second_sentence(call)
+        await call.type("Stop, something else")
+        messages = await call.wait_for_messages(4)
+    assert summary(messages) == [
+        ("user", "Tell me a story", None, False),
+        ("assistant", "The first sentence.", "model-a", True),
+        ("user", "Stop, something else", None, False),
+        ("assistant", "Sure.", "model-a", False),
+    ]
+    # The interrupted reply goes into the context, as far as it was spoken, before
+    # the typed message.
+    assert call.ollama.requests[1]["messages"][1:] == [
+        {"role": "assistant", "content": "The first sentence."},
+        {"role": "user", "content": "Stop, something else"},
+    ]
+    first, second = call.ollama.streams
+    assert (first.closed_early, second.closed_early) == (True, False)
+
+
+async def test_a_message_typed_while_the_user_speaks_joins_their_turn(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    async with Call(store, session, [], [["Both heard."]]) as call:
+        await call.worker.queue_frame(VADUserStartedSpeakingFrame())
+        await asyncio.sleep(0.05)
+        await call.type("Typed while talking.")
+        # The turn does not end while the user is still speaking.
+        await asyncio.sleep(0.3)
+        assert call.ollama.requests == []
+        await call.worker.queue_frame(TranscriptionFrame("Spoken words.", "user", "t"))
+        await call.worker.queue_frame(VADUserStoppedSpeakingFrame())
+        messages = await call.wait_for_messages(2)
+    assert summary(messages) == [
+        ("user", "Typed while talking. Spoken words.", None, False),
+        ("assistant", "Both heard.", "model-a", False),
+    ]
+    assert len(call.ollama.requests) == 1
+
+
+async def test_messages_typed_in_quick_succession_are_one_turn(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    async with Call(store, session, [], [["Got both."], ["Unexpected."]]) as call:
+        await call.type("One.")
+        await call.type("Two.")
+        await call.wait_for_messages(2)
+        await asyncio.sleep(0.3)  # time enough for a second turn, which must not come
+    assert summary(await store.messages(session["id"])) == [
+        ("user", "One. Two.", None, False),
+        ("assistant", "Got both.", "model-a", False),
+    ]
+    assert len(call.ollama.requests) == 1
 
 
 async def test_settings_changes_apply_from_the_next_turn(store):
@@ -673,6 +768,27 @@ async def test_fold_mid_call_between_turns_keeps_the_prefix_stable(store):
     assert len(messages) == 8
     stored = await store.get_session(sid)
     assert (stored["summary"], stored["summary_upto"]) == ("S1", messages[1]["id"])
+
+
+async def test_typed_messages_are_folded_like_spoken_ones(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    summarise = Summariser()
+    replies = [[FIRST[1]], [SECOND[1]], ["Three."]]
+    async with Call(store, session, [], replies, summarise=summarise, budget=200) as call:
+        await call.type(FIRST[0])
+        await call.wait_for_messages(2)
+        await call.type(SECOND[0])
+        await call.wait_for_messages(4)
+
+        async def folded() -> bool:
+            return await stored_summary(store, session["id"]) == "S1"
+
+        await eventually(folded)
+        await call.memory.wait()
+        await call.type("Third?")
+        await call.wait_for_messages(6)
+    assert summarise.calls == [("", list(FIRST))]
+    assert [m["content"] for m in call.ollama.requests[2]["messages"]] == [*SECOND, "Third?"]
 
 
 async def test_fold_finishing_during_a_turn_switches_after_it(store):
