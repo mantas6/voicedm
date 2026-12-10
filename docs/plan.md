@@ -628,6 +628,17 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   is not answering, when the session's model or voice is not installed, when a call
   runs elsewhere (another tab or device), explains a missing or denied microphone, and
   says when the model got less context than the session asks for.
+- Screen kept on: while the page is visible it holds a screen wake lock
+  (`navigator.wakeLock.request("screen")`), call or not, as it is used hands-free.
+  The browser drops the lock when the page is hidden, so it is taken again on
+  `visibilitychange` (and on a back/forward-cache restore), and released on
+  `pagehide`. A refused request (power saving, a browser that wants a tap first) is
+  tried once more on the next tap or key press, then not until the page is shown
+  again; a lock the system takes away while the page is shown is likewise taken again
+  on the next tap. Without the API (not a secure origin, older browser) nothing
+  happens and nothing is logged; the first refusal per page load is logged at debug
+  level. No setting or control. Support: Chrome 84 (Android too), Firefox 126,
+  Safari 16.4; on iOS/iPadOS from a home-screen icon only since 18.4.
 
 The browser's echo cancellation and noise suppression are requested on the mic track,
 which is what makes barge-in work on a phone speaker.

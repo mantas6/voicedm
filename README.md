@@ -63,6 +63,11 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   it writes down what they say, where Whisper mostly drops them. The model is
   published by NVIDIA under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/);
   the ONNX export used is `istupakov/parakeet-tdt-0.6b-v2-onnx` at a fixed revision.
+- While the page is shown it keeps the screen from dimming or locking (the Screen
+  Wake Lock API), call or not. Like the microphone it needs HTTPS or `localhost`.
+  It works in current Chrome (also on Android), Firefox and Safari (iOS/iPadOS 16.4
+  and later; from a home-screen icon only from iOS 18.4). Where it is missing or
+  refused (some battery savers), the screen turns off as usual.
 - To run it as a service instead, use the NixOS module below.
 
 ## Development

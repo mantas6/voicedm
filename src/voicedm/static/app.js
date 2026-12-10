@@ -1670,6 +1670,48 @@ for (const type of ["gesturestart", "gesturechange"]) {
   document.addEventListener(type, (event) => event.preventDefault(), { passive: false });
 }
 
+// Keep the screen on while the page is visible, call or not. Browsers drop the
+// lock when the page is hidden, so it is taken again when the page shows. A
+// refused request (power saving, or a browser that wants a tap first) is tried
+// once more on the next tap or key press, then not until the page shows again.
+const wakeLock = { sentinel: null, pending: false, retryOnInput: false, noted: false };
+
+async function keepScreenOn(fromInput = false) {
+  if (fromInput && !wakeLock.retryOnInput) return;
+  if (!navigator.wakeLock || document.visibilityState !== "visible") return;
+  if (wakeLock.sentinel || wakeLock.pending) return;
+  wakeLock.pending = true;
+  try {
+    const sentinel = await navigator.wakeLock.request("screen");
+    wakeLock.sentinel = sentinel;
+    wakeLock.retryOnInput = false;
+    sentinel.addEventListener("release", () => {
+      if (wakeLock.sentinel !== sentinel) return;
+      wakeLock.sentinel = null;
+      // Taken away while still shown (for example the battery ran low).
+      wakeLock.retryOnInput = document.visibilityState === "visible";
+    });
+  } catch (err) {
+    wakeLock.retryOnInput = !fromInput;
+    if (!wakeLock.noted) console.debug("voicedm: screen may turn off:", err.message);
+    wakeLock.noted = true;
+  } finally {
+    wakeLock.pending = false;
+  }
+}
+
+for (const type of ["pointerup", "keydown"]) {
+  document.addEventListener(type, () => keepScreenOn(true), { capture: true, passive: true });
+}
+document.addEventListener("visibilitychange", () => keepScreenOn());
+window.addEventListener("pageshow", (event) => event.persisted && keepScreenOn());
+window.addEventListener("pagehide", () => {
+  const sentinel = wakeLock.sentinel;
+  wakeLock.sentinel = null;
+  sentinel?.release().catch(() => {});
+});
+keepScreenOn();
+
 // Check the upstreams again when the page comes back into view.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && !inCall()) refreshHealth();
