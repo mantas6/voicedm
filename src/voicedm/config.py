@@ -43,6 +43,12 @@ PARAKEET = "parakeet"
 STT_ENGINES = (WHISPER, PARAKEET)
 DEFAULT_STT_ENGINE = WHISPER
 
+# How long (seconds) the user may say nothing after the bot has spoken before the
+# model is told so (see ``silence``); 0 is off, the default. Later sessions copy
+# theirs.
+SILENCE_TIMEOUTS = (0, 15, 30, 60, 120, 300)
+DEFAULT_SILENCE_TIMEOUT = 0
+
 # The builds of the Parakeet model the server can run (``VOICEDM_PARAKEET``), and the
 # default. On noisy test speech the full-precision build (2.5 GB, about 2.5 GB of
 # memory once loaded) got about a sixth fewer words wrong than the quantised one

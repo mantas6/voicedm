@@ -153,6 +153,22 @@
                 it downloads its model. A change applies from the next call.</small>
             </div>
           </div>
+          <div class="wide size-field">
+            <label for="silence-timeout">When you say nothing</label>
+            <div class="size-row">
+              <select id="silence-timeout" aria-describedby="silence-timeout-hint">
+                <option value="0">Wait for me (default)</option>
+                <option value="15">Go on after 15 seconds</option>
+                <option value="30">Go on after 30 seconds</option>
+                <option value="60">Go on after 1 minute</option>
+                <option value="120">Go on after 2 minutes</option>
+                <option value="300">Go on after 5 minutes</option>
+              </select>
+              <small id="silence-timeout-hint">If you stay quiet this long after the bot
+                has spoken, the bot is told you said nothing and answers that. After three
+                times in a row it waits until you speak again.</small>
+            </div>
+          </div>
           <label class="wide check">
             <input id="expressions" type="checkbox">
             <span>Voice actions as sounds

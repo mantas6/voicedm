@@ -37,6 +37,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     AssistantTurnStoppedMessage,
     LLMContextAggregatorPair,
+    LLMUserAggregator,
     LLMUserAggregatorParams,
     UserTurnMessageAddedMessage,
 )
@@ -60,7 +61,8 @@ from voicedm.memory import (
     ollama_summariser,
 )
 from voicedm.ollama_llm import OllamaChatLLMService
-from voicedm.storage import Storage
+from voicedm.silence import SILENCE_MESSAGE, SilenceTimer
+from voicedm.storage import SILENCE, Storage
 from voicedm.stt import (
     PARAKEET_SIZES,
     SAMPLE_RATE,
@@ -237,6 +239,9 @@ class TurnRecorder:
     a lock keeps the writes in the order the turns finished. ``after_reply`` is called
     once each reply has ended and been saved: between turns. ``on_saved`` is called
     after each message is saved, so the page can show the session's new title.
+
+    ``add_user_turn`` puts a user message into the call that is not the user's words
+    (a silence); those, spoken or typed, come as transcriptions.
     """
 
     def __init__(
@@ -256,9 +261,11 @@ class TurnRecorder:
         self._on_saved = on_saved
         self._reply_model: str | None = None
         self._lock = asyncio.Lock()
+        self._user: LLMUserAggregator | None = None
 
     def attach(self, aggregators: LLMContextAggregatorPair) -> None:
         user, assistant = aggregators.user(), aggregators.assistant()
+        self._user = user
 
         @user.event_handler("on_user_turn_message_added")
         async def on_user_turn(aggregator, message: UserTurnMessageAddedMessage) -> None:
@@ -276,8 +283,28 @@ class TurnRecorder:
             if self._after_reply:
                 self._after_reply()
 
+    async def add_user_turn(self, text: str, kind: str | None = None) -> None:
+        """A user message that is no user turn: ``text`` joins the call's context,
+        is stored (as a message of ``kind``) and gets a reply as speech does, without
+        interrupting anything or counting as the user speaking.
+
+        The context frame comes from the user aggregator, as a spoken turn's does, so
+        everything that watches for a turn sees this one too. The message is in the
+        context before anything is awaited, so no turn can come in between.
+        """
+        if self._user is None:
+            raise RuntimeError("TurnRecorder.attach() has not run")
+        self._user.add_messages([{"role": "user", "content": text}])
+        await self._save("user", text, kind=kind)
+        await self._user.push_context_frame()
+
     async def _save(
-        self, role: str, content: str, model: str | None = None, interrupted: bool = False
+        self,
+        role: str,
+        content: str,
+        model: str | None = None,
+        interrupted: bool = False,
+        kind: str | None = None,
     ) -> None:
         # The aggregators join transcript segments and sentences with runs of spaces.
         content = " ".join(content.split())
@@ -287,7 +314,7 @@ class TurnRecorder:
                 return
             try:
                 await self.store.add_message(
-                    self.session_id, role, content, model=model, interrupted=interrupted
+                    self.session_id, role, content, model=model, interrupted=interrupted, kind=kind
                 )
             except Exception:
                 # The call goes on; the page is told the history has a gap.
@@ -507,6 +534,7 @@ class Bot:
         # sends it, as one without it would keep whatever time the last one set.
         keep_alive = session["keep_alive"]
         vad_stop_ms = session["vad_stop_ms"]
+        silence_timeout = session["silence_timeout"]
         # The speech recogniser is the session's at the start of the call; a change
         # applies from the next call. One the server does not offer (any more) gives
         # way to Whisper.
@@ -521,15 +549,17 @@ class Bot:
         logger.info(
             f"Call {pc_id} on session {call.session_id}: model {model} on {server}, context "
             f"{context_size}, kept loaded {keep_alive}s, voice {voice}, speech pause "
-            f"{vad_stop_ms} ms, speech recognition {engine}, {len(history)} earlier "
+            f"{vad_stop_ms} ms, speech recognition {engine}, silence timer "
+            f"{f'{silence_timeout}s' if silence_timeout else 'off'}, {len(history)} earlier "
             f"messages, {len(context.messages)} of them after the summary "
             f"({len(session['summary'])} characters)"
         )
 
-        def background(coro: Coroutine) -> None:
+        def background(coro: Coroutine) -> asyncio.Task:
             task = asyncio.create_task(coro)
             tasks.add(task)
             task.add_done_callback(tasks.discard)
+            return task
 
         def send(data: dict) -> None:
             """A server message to the page, straight onto the data channel (queued
@@ -594,9 +624,18 @@ class Bot:
             lambda: context_size,
             lambda: keep_alive,
         )
+
+        def memory_news(message: dict) -> None:
+            send(message)
+            # No silence is counted while a summary is written: a reply would wait.
+            if message["state"] == "started":
+                silence.hold(True)
+            elif message["state"] in ("done", "failed"):
+                silence.hold(False)
+
         # The budget follows the context window and the system instruction; the page
         # is told when a fold starts, ends and is switched in.
-        memory = CallMemory(store, session, context, llm, summarise, notify=send)
+        memory = CallMemory(store, session, context, llm, summarise, notify=memory_news)
 
         @llm.event_handler("on_context_changed")
         async def on_context_changed(llm) -> None:
@@ -609,7 +648,7 @@ class Bot:
                 "may miss what was just said.",
             )
 
-        TurnRecorder(
+        recorder = TurnRecorder(
             store,
             call.session_id,
             lambda: llm.settings.model,
@@ -617,10 +656,28 @@ class Bot:
             on_save_error=save_failed,
             # The page reloads the session list then: the title is the last message.
             on_saved=lambda: send({"type": "saved"}),
-        ).attach(aggregators)
+        )
+        recorder.attach(aggregators)
+
+        async def on_silence() -> None:
+            """Tell the model the user said nothing. Not as a typed message is put in:
+            that starts a user turn, which would interrupt, count as the user saying
+            something and be stored as their words."""
+            send({"type": "silence"})  # the page shows a marker in the transcript
+            silence.reply_requested()
+            await recorder.add_user_turn(SILENCE_MESSAGE, SILENCE)
 
         output = transport.output()
         typed = UserTextInput()
+        silence = SilenceTimer(
+            silence_timeout, on_silence, user=aggregators.user(), output=output, spawn=background
+        )
+
+        # Words from the user, spoken or typed (which go in as a transcription).
+        @aggregators.user().event_handler("on_user_turn_message_added")
+        async def on_user_message(aggregator, message: UserTurnMessageAddedMessage) -> None:
+            silence.user_spoke()
+
         pipeline = Pipeline(
             [
                 transport.input(),
@@ -648,7 +705,7 @@ class Bot:
                 enable_metrics=True,
                 enable_usage_metrics=True,
             ),
-            observers=[timing, audio_in],
+            observers=[timing, audio_in, silence],
             # A call ends when the client hangs up, not after a quiet spell.
             idle_timeout_secs=None,
         )
@@ -677,6 +734,8 @@ class Bot:
             keep_alive = changes.get("keep_alive", keep_alive)
             if "expressions" in changes:
                 tts.expressions = changes["expressions"]
+            if "silence_timeout" in changes:
+                silence.set_seconds(changes["silence_timeout"])
             frames = settings_frames(changes)
             if frames:
                 await worker.queue_frames(frames)

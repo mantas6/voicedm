@@ -566,6 +566,14 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+/* The user said nothing for a while: a quiet note on the user's side. */
+.silence {
+  align-self: flex-end;
+  font-size: 0.8rem;
+  font-style: italic;
+  color: var(--muted);
+}
+
 .message {
   max-width: min(36rem, 85%);
   padding: 0.55rem 0.8rem;

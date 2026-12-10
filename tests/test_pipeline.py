@@ -232,14 +232,16 @@ class Call:
                 ),
             ),
         )
-        TurnRecorder(
+        self.aggregators = aggregators
+        self.recorder = TurnRecorder(
             store,
             self.session_id,
             lambda: self.llm.settings.model,
             after_reply=self.memory.request_fold,
             on_saved=self._count_saved,
-        ).attach(aggregators)
-        output = PlaybackOutput()
+        )
+        self.recorder.attach(aggregators)
+        self.output = output = PlaybackOutput()
         self.typed = UserTextInput()
         pipeline = Pipeline(
             [self.typed, aggregators.user(), self.llm, self.tts, output, aggregators.assistant()]

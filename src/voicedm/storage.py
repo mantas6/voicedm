@@ -18,6 +18,7 @@ from typing import Any, TypeVar
 from voicedm.config import (
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_KEEP_ALIVE,
+    DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_STT_ENGINE,
     DEFAULT_VAD_STOP_MS,
 )
@@ -134,6 +135,16 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions ADD COLUMN stt_engine TEXT NOT NULL DEFAULT 'whisper';
     """,
+    # How long (seconds) the user may say nothing after a reply before the model is
+    # told so; 0 is off, as for older sessions.
+    """
+    ALTER TABLE sessions ADD COLUMN silence_timeout INTEGER NOT NULL DEFAULT 0;
+    """,
+    # What a message stands for when it is not what was said: null for speech and
+    # replies, 'silence' for the message that told the model the user said nothing.
+    """
+    ALTER TABLE messages ADD COLUMN kind TEXT;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -146,13 +157,21 @@ SESSION_FIELDS = (
     "keep_alive",
     "vad_stop_ms",
     "stt_engine",
+    "silence_timeout",
     "prompt_id",
 )
 
+# The kinds a message can have besides plain speech or reply (``kind`` null): a user
+# message that told the model the user said nothing (see ``silence``).
+SILENCE = "silence"
+MESSAGE_KINDS = (SILENCE,)
+
 # A session's columns (``s``) with its last message, from which its title is made.
-# Worked out on each read rather than stored, so it never goes stale.
+# Worked out on each read rather than stored, so it never goes stale. A silence is
+# not something said, so it is neither a title nor counted as a message.
+SPOKEN = f"m.session_id = s.id AND m.kind IS NOT '{SILENCE}'"
 SESSION_COLUMNS = (
-    "s.*, (SELECT m.content FROM messages m WHERE m.session_id = s.id"
+    f"s.*, (SELECT m.content FROM messages m WHERE {SPOKEN}"
     " ORDER BY m.id DESC LIMIT 1) AS last_message"
 )
 
@@ -261,13 +280,15 @@ class Storage:
         keep_alive: int,
         vad_stop_ms: int,
         stt_engine: str,
+        silence_timeout: int,
         prompt_id: int | None,
     ) -> dict:
         stamp = now()
         cursor = self._conn.execute(
             "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
             " system_prompt, expressions, context_size, keep_alive, vad_stop_ms,"
-            " stt_engine, prompt_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " stt_engine, silence_timeout, prompt_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 stamp,
                 stamp,
@@ -280,6 +301,7 @@ class Storage:
                 keep_alive,
                 vad_stop_ms,
                 stt_engine,
+                silence_timeout,
                 prompt_id,
             ),
         )
@@ -307,7 +329,7 @@ class Storage:
     def _list_sessions(self) -> list[dict]:
         rows = self._conn.execute(
             f"SELECT {SESSION_COLUMNS}, (SELECT count(*) FROM messages m"
-            " WHERE m.session_id = s.id) AS message_count"
+            f" WHERE {SPOKEN}) AS message_count"
             " FROM sessions s ORDER BY s.updated_at DESC, s.id DESC"
         )
         return [session_from(row) for row in rows]
@@ -339,6 +361,7 @@ class Storage:
         keep_alive: int = DEFAULT_KEEP_ALIVE,
         vad_stop_ms: int = DEFAULT_VAD_STOP_MS,
         stt_engine: str = DEFAULT_STT_ENGINE,
+        silence_timeout: int = DEFAULT_SILENCE_TIMEOUT,
         prompt_id: int | None = None,
     ) -> dict:
         return await self._run(
@@ -352,14 +375,15 @@ class Storage:
             keep_alive,
             vad_stop_ms,
             stt_engine,
+            silence_timeout,
             prompt_id,
         )
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
         """Change some of model, Ollama server, voice, system prompt, expressions,
-        context size, keep-alive time, speech pause, speech recogniser and saved prompt
-        id. None if no such session; IntegrityError for the id of a saved prompt that
-        does not exist."""
+        context size, keep-alive time, speech pause, speech recogniser, silence timer
+        and saved prompt id. None if no such session; IntegrityError for the id of a
+        saved prompt that does not exist."""
         return await self._run(self._update_session, session_id, changes)
 
     async def delete_session(self, session_id: int) -> bool:
@@ -391,17 +415,26 @@ class Storage:
         return [{**dict(row), "interrupted": bool(row["interrupted"])} for row in rows]
 
     def _add_message(
-        self, session_id: int, role: str, content: str, model: str | None, interrupted: bool
+        self,
+        session_id: int,
+        role: str,
+        content: str,
+        model: str | None,
+        interrupted: bool,
+        kind: str | None,
     ) -> dict:
         if role not in ("user", "assistant"):
             raise ValueError(f"invalid role {role!r}")
+        if kind is not None and kind not in MESSAGE_KINDS:
+            raise ValueError(f"invalid message kind {kind!r}")
         stamp = now()
         with self._conn:  # one transaction: the message and the session timestamp
             self._conn.execute("BEGIN")
             cursor = self._conn.execute(
-                "INSERT INTO messages (session_id, role, content, model, interrupted, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (session_id, role, content, model, int(interrupted), stamp),
+                "INSERT INTO messages"
+                " (session_id, role, content, model, interrupted, kind, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session_id, role, content, model, int(interrupted), kind, stamp),
             )
             self._conn.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?", (stamp, session_id)
@@ -437,10 +470,13 @@ class Storage:
         *,
         model: str | None = None,
         interrupted: bool = False,
+        kind: str | None = None,
     ) -> dict:
         """Append a message and mark the session as used; it is now the session's
-        title."""
-        return await self._run(self._add_message, session_id, role, content, model, interrupted)
+        title, unless it is a silence (``kind``, one of ``MESSAGE_KINDS``)."""
+        return await self._run(
+            self._add_message, session_id, role, content, model, interrupted, kind
+        )
 
     # -- saved prompts --
 

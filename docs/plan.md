@@ -184,7 +184,7 @@ turn starts would drop a second message sent right behind it. So:
 ### Settings and mid-call changes
 
 Each session stores its own model, context size, keep-alive time, speech pause, voice,
-system prompt and whether actions are voiced as sounds (below). The UI can change them at any time:
+system prompt, silence timer and whether actions are voiced as sounds (below). The UI can change them at any time:
 
 - Between calls, the new values apply to the next call.
 - During a call, the server pushes Pipecat update-settings frames (LLM model, system
@@ -192,7 +192,8 @@ system prompt and whether actions are voiced as sounds (below). The UI can chang
   pipeline, and a `VADParamsUpdateFrame` for the speech pause. These take
   effect from the next turn. (The system prompt is the LLM service's `system_instruction` setting, not a
   message in the context: Pipecat deprecates system messages in `LLMContext`.)
-  Voicing actions as sounds switches from the next sentence.
+  Voicing actions as sounds switches from the next sentence, and the silence timer
+  at once.
   The speech recogniser is the exception: it applies from the next call.
 
 The model list comes from each Ollama server's `/api/tags` and the voice list from
@@ -201,9 +202,9 @@ to voicedm.
 
 A new session copies the settings of a session named in the request (the page sends the
 one it shows), else of the most recently used session, including the Ollama server its
-model is on, its context size, its keep-alive time and its speech pause. The very first
-session gets a context size of 4096, a keep-alive time of 2 hours, a speech pause of
-0.2 s and `VOICEDM_DEFAULT_MODEL` (on the first server
+model is on, its context size, its keep-alive time, its speech pause and its silence
+timer. The very first session gets a context size of 4096, a keep-alive time of 2 hours,
+a speech pause of 0.2 s, no silence timer and `VOICEDM_DEFAULT_MODEL` (on the first server
 that lists it) or else the first model of the first server that answers,
 `VOICEDM_DEFAULT_VOICE` or else the first listed voice, and a built-in default system
 prompt. An empty system prompt is a valid value: no system message.
@@ -269,6 +270,45 @@ got 40% (8% with a 0.8 s speech pause), at about the speed of `small.en`.
   `int8` got about a sixth more words wrong (15.3% against 12.9% at a 0.2 s pause,
   7.9% against 6.9% at 0.8 s) for about 10% less time per clip, so `fp32` is the
   default. Each loads in about 3 s once on disk.
+
+### Silence timer
+
+Each session can have the bot go on when the user says nothing (`silence_timeout`, in
+seconds: 0 for off, the default and what older sessions get, or 15, 30, 60, 120 or
+300). In a call, `SilenceTimer` (`silence.py`) counts once a reply has been played to
+its end and the bot has stopped speaking; when the time is up it adds a user message,
+`[The user has said nothing for a while.]`, and the model answers it as it would
+speech. The message says only that, no instruction, so the character decides what to
+make of it. (Tried on a role-play model against `(silence)`, `*says nothing*` and
+`(Nothing is said for a while.)`: the bare ones were at times taken for no cue, and
+the model copied the parentheses into its spoken reply; the bracketed note was
+answered in character every time and never copied.)
+
+- The timer stops when the user starts speaking, while a reply is asked for and not
+  yet played (from the user aggregator's context frame to the reply's end passing the
+  output transport, so a pause between two sentences does not count), and while a
+  summary is being written (a reply asked for then would wait for it). It starts from
+  nothing each time all that is over, also after speech that gave no words.
+- After `MAX_SILENCES_IN_A_ROW` (3) silence messages with nothing from the user in
+  between, it waits until the user says something (speech with words, or a typed
+  message): nobody may be listening.
+- Pipecat's own idle timer (`UserIdleController` in the user aggregator) starts on
+  every `BotStoppedSpeakingFrame`, which also comes between sentences when speech
+  synthesis is slower than playback, and knows nothing of folds, so voicedm has its
+  own, an observer of the pipeline's frames.
+- A change during a call applies at once: a timer that is counting starts again with
+  the new time, and one switched on while the bot waits starts counting.
+- The message is put in by `TurnRecorder.add_user_turn`: it is added to the context,
+  stored, and the user aggregator pushes the context frame, as for speech. Not the
+  way a typed message goes in (a transcription, below): that starts a user turn,
+  which would interrupt, count as the user saying something and be stored as their
+  words. A typed message does count: like speech it stops the timer and starts the
+  count of silences in a row again. It is stored as a `user` message with
+  `kind` `'silence'` (null for everything else), with the text the model saw, so the
+  context of later calls and the fold's transcript have it as the model had it. The
+  page shows such a message as a quiet note ("You said nothing for a while") and is
+  told of a new one with `{"type": "silence"}`; a session's title and message count
+  leave them out.
 
 ### Keeping models loaded
 
@@ -381,6 +421,7 @@ sessions (
   keep_alive    INTEGER NOT NULL DEFAULT 7200, -- seconds Ollama keeps it loaded; -1: no limit
   vad_stop_ms   INTEGER NOT NULL DEFAULT 200,  -- silence that ends a piece of speech (VAD)
   stt_engine    TEXT NOT NULL DEFAULT 'whisper', -- speech recogniser: whisper or parakeet
+  silence_timeout INTEGER NOT NULL DEFAULT 0, -- seconds of silence the model is told of; 0: off
   prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL
                                  -- saved prompt the text was picked from or saved as
 )
@@ -392,7 +433,8 @@ messages (
   content     TEXT NOT NULL,
   model       TEXT,              -- model that produced an assistant message
   interrupted INTEGER NOT NULL DEFAULT 0,
-  created_at  TEXT NOT NULL
+  created_at  TEXT NOT NULL,
+  kind        TEXT               -- 'silence': stood for the user saying nothing; else NULL
 )
 
 prompts (                        -- saved system prompts, never pruned
@@ -558,7 +600,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -578,7 +620,8 @@ answer by name (the page warns about the one its session uses). `PATCH` validate
 fields (422 for unknown fields, nulls, an empty model or voice, a `context_size` that
 is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is not
 one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 400,
-600, 800 and 1000, an `stt_engine` that the server does not offer, an `ollama_server` that is
+600, 800 and 1000, a `silence_timeout` that is not one of 0, 15, 30, 60, 120 and 300,
+an `stt_engine` that the server does not offer, an `ollama_server` that is
 not configured, and a model or voice that the server or Chatterbox does not list; a
 model sent without a server is looked for on all of them, and one sent alone moves the
 current model to that server; a service that cannot be asked right now does not block
@@ -600,7 +643,7 @@ Plain HTML, CSS and JavaScript served by the app, with no build step. It talks t
 `RTCPeerConnection` and the RTVI data-channel messages directly. If that gets awkward, it
 can switch to Pipecat's JS client SDK vendored as ES modules.
 
-- Session list, new session. The session's title (its last message) shows in the top
+- Session list, new session. The session's title (its last message, silences left out) shows in the top
   bar as plain text, "Untitled session" while it has no messages. During a call the
   server sends `{"type": "saved"}` after storing each message, and the page reloads the
   session list and the title from it.

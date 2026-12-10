@@ -21,6 +21,7 @@ const els = {
   vadStop: $("vad-stop"),
   sttEngine: $("stt-engine"),
   sttHint: $("stt-engine-hint"),
+  silenceTimeout: $("silence-timeout"),
   unloadModels: $("unload-models"),
   unloadNote: $("unload-note"),
   memory: $("memory"),
@@ -480,6 +481,7 @@ function renderSettings() {
   els.keepAlive.value = String(s.keep_alive);
   els.vadStop.value = String(s.vad_stop_ms);
   renderSttEngine(s);
+  els.silenceTimeout.value = String(s.silence_timeout);
   els.expressions.checked = s.expressions;
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   renderSavedPrompts();
@@ -593,8 +595,9 @@ async function patchSession(changes) {
     const { messages, ...fields } = updated;
     Object.assign(state.session, fields);
     if (!inCall()) state.session.messages = messages;
-    const next = "stt_engine" in changes ? "call" : "turn";
-    setSettingsNote(inCall() ? `Saved; applies from the next ${next}.` : "Saved.");
+    const next = "stt_engine" in changes ? "from the next call" : "from the next turn";
+    const when = "silence_timeout" in changes ? "now" : next;
+    setSettingsNote(inCall() ? `Saved; applies ${when}.` : "Saved.");
     renderSettings();
     await loadSessions().catch(() => {});
     return true;
@@ -1016,7 +1019,9 @@ function renderTranscript() {
   if (state.session?.summary) els.transcript.append(summaryNode(state.session.summary));
   for (const m of messages) {
     els.transcript.append(
-      messageNode(m.role, m.content, { interrupted: m.interrupted, model: m.model }),
+      m.kind === "silence"
+        ? silenceNode()
+        : messageNode(m.role, m.content, { interrupted: m.interrupted, model: m.model }),
     );
   }
   scrollTranscript();
@@ -1047,6 +1052,11 @@ function summaryNode(text) {
   details.append(el("summary", null, "Earlier conversation summary"), el("p", null, text));
   item.append(details);
   return item;
+}
+
+// Where the bot was told that the user said nothing for a while.
+function silenceNode() {
+  return el("li", "silence", "You said nothing for a while");
 }
 
 function scrollTranscript() {
@@ -1298,6 +1308,15 @@ function onAppMessage(call, data) {
       break;
     case "saved":
       showSaved(call);
+      break;
+    case "silence":
+      // The bot is told the user said nothing, and answers that.
+      if (state.live.bot) finishBotReply(false);
+      state.live.user = null;
+      removeEmptyHint();
+      els.transcript.append(silenceNode());
+      scrollTranscript();
+      setCallState("thinking");
       break;
     case "notice":
       // Something about the call worth knowing, such as a model that got less
@@ -1795,6 +1814,9 @@ els.vadStop.addEventListener("change", () =>
   patchSession({ vad_stop_ms: Number(els.vadStop.value) }),
 );
 els.sttEngine.addEventListener("change", () => patchSession({ stt_engine: els.sttEngine.value }));
+els.silenceTimeout.addEventListener("change", () =>
+  patchSession({ silence_timeout: Number(els.silenceTimeout.value) }),
+);
 els.unloadModels.addEventListener("click", unloadModels);
 els.refreshMemory.addEventListener("click", refreshMemory);
 els.expressions.addEventListener("change", () =>

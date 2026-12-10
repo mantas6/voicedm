@@ -98,7 +98,7 @@ async def test_version_12_database_keeps_whisper_for_its_sessions(tmp_path, monk
     monkeypatch.undo()
 
     s = Storage(path)
-    assert s.version == len(MIGRATIONS) == 13
+    assert s.version == len(MIGRATIONS)
     session = await s.get_session(1)
     assert (session["stt_engine"], session["vad_stop_ms"]) == ("whisper", 800)
     assert session["updated_at"] == "u"

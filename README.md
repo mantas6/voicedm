@@ -72,6 +72,11 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   It works in current Chrome (also on Android), Firefox and Safari (iOS/iPadOS 16.4
   and later; from a home-screen icon only from iOS 18.4). Where it is missing or
   refused (some battery savers), the screen turns off as usual.
+- Each session can let the bot go on when you say nothing (Settings, "When you say
+  nothing"; off by default): 15 seconds to 5 minutes after the bot has finished
+  speaking, the model is told you said nothing for a while and answers that. The
+  transcript shows it as a quiet note, and it never becomes the session's title.
+  After three in a row it waits until you speak again. A change applies at once.
 - To run it as a service instead, use the NixOS module below.
 
 ## Development

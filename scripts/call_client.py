@@ -306,6 +306,7 @@ async def main() -> None:
     log(f"session {session_id} ({session['title']!r}) now has:")
     for m in session["messages"]:
         flags = " [interrupted]" if m["interrupted"] else ""
+        flags += f" [{m['kind']}]" if m.get("kind") else ""
         model = f" ({m['model']})" if m["model"] else ""
         print(f"  #{m['id']} {m['role']}{model}{flags}: {m['content']}", flush=True)
 

@@ -178,25 +178,44 @@ pkgs.testers.runNixOSTest {
         server.fail("ls -d /var/lib/voicedm/models/*parakeet*")
         server.fail("journalctl -u voicedm | grep -i parakeet")
 
+    with subtest("a silence timer is picked"):
+        assert created["silence_timeout"] == 0, created
+        timed = send("PATCH", f"/api/sessions/{created['id']}", {"silence_timeout": 15})
+        assert timed["silence_timeout"] == 15, timed
+        client.fail(
+            "curl -sf -X PATCH -H 'content-type: application/json' "
+            f"-d '{{\"silence_timeout\": 10}}' http://server:8780/api/sessions/{created['id']}"
+        )
+
     with subtest("the page is served"):
         page = client.succeed("curl -sf http://server:8780/")
         assert "<html" in page.lower(), page[:200]
         client.succeed("curl -sf http://server:8780/app.js > /dev/null")
 
-    with subtest("a call is heard, transcribed and answered, and so is a typed message"):
+    with subtest("a call is heard, transcribed and answered, so is a typed message, and a silence"):
         client.succeed(
             "${callClientPython} ${../scripts/call_client.py} --url http://server:8780 "
             f"--session {created['id']} --say ${question} --wait-reply --quiet 2 "
-            "--type 'And of Germany?' --duration 35 >&2"
+            "--type 'And of Germany?' --duration 50 >&2"
         )
         messages = get(f"/api/sessions/{created['id']}")["messages"]
         print(messages)
-        user = [m["content"] for m in messages if m["role"] == "user"]
+        user = [m["content"] for m in messages if m["role"] == "user" and not m["kind"]]
+        silent = [m for m in messages if m["kind"] == "silence"]
         bot = [m["content"] for m in messages if m["role"] == "assistant"]
         assert any("france" in text.lower() for text in user), messages
         assert user[-1] == "And of Germany?", messages
-        assert bot == ["Paris is the capital of France."] * 2, messages
+        assert len(user) == 2, messages
+        # 15 s after the answer to the typed message, the model was told of the
+        # silence, and answered.
+        assert 1 <= len(silent) <= 2, messages
+        assert all(m["role"] == "user" for m in silent), messages
+        assert messages[4]["kind"] == "silence", messages
+        assert set(bot) == {"Paris is the capital of France."}, messages
+        assert len(bot) >= 3, messages
         server.succeed("journalctl -u voicedm | grep -q 'a typed message of 15 characters'")
+        server.succeed("journalctl -u voicedm | grep -q 'silence timer 15s'")
+        server.succeed("journalctl -u voicedm | grep -q 'The user said nothing for 15s'")
         server.succeed("journalctl -u voicedm | grep -q 'Turn timing (session'")
         # The call ran with the session's speech pause.
         server.succeed("journalctl -u voicedm | grep -q 'speech pause 800 ms'")
