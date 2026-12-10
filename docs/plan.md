@@ -479,7 +479,11 @@ itself, for models that do so when told to. Either setting, both or neither can 
   (`spoken_system_prompt`, used when a call starts and when one of the three settings
   changes mid-call); the summary still comes after it. The built-in instruction lists
   the nine tags, built from the ones `expressions.py` knows, and asks for one only
-  where a person would really make that sound, and for no other stage directions.
+  where a person would really make that sound, and for no other stage directions. It
+  also says that a tag adds to the words, so the model still says "oh" or "wow" where
+  it would: without that, a test with expressive prompts had about a quarter fewer
+  spoken exclamations with the instruction than without it, and some tags took the
+  place of an "Oh!"; with it, they were as many as without the instruction.
   Each session can have its own text (`sound_tag_prompt`, at most 2000 characters);
   null stands for the built-in one, and text that is empty or equal to it is stored
   as null, so a better built-in text later reaches the sessions that never changed

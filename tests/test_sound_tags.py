@@ -41,8 +41,9 @@ CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.
 DEFAULT = (
     "You can make a sound with your voice by writing one of these exact tags: [laugh], "
     "[chuckle], [sigh], [gasp], [cough], [clear throat], [sniff], [groan], [shush]. Use "
-    "one only where a person would really make that sound, and write no other stage "
-    "directions or actions."
+    "one only where a person would really make that sound; it adds to your words, so "
+    'still say "oh" or "wow" where you would, and write no other stage directions or '
+    "actions."
 )
 
 

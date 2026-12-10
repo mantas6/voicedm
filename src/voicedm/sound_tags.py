@@ -38,11 +38,14 @@ _SINGLE = list(SOUNDS)
 _AFTER_COUGH = _SINGLE.index("cough") + 1
 TAGS: tuple[str, ...] = (*_SINGLE[:_AFTER_COUGH], "clear throat", *_SINGLE[_AFTER_COUGH:])
 
+# Without the part about "oh" and "wow", replies in a test had about a quarter fewer
+# spoken exclamations with the instruction than without it; with it, as many.
 DEFAULT_SOUND_TAG_PROMPT = (
     "You can make a sound with your voice by writing one of these exact tags: "
     + ", ".join(f"[{tag}]" for tag in TAGS)
-    + ". Use one only where a person would really make that sound, and write no other "
-    "stage directions or actions."
+    + ". Use one only where a person would really make that sound; it adds to your "
+    'words, so still say "oh" or "wow" where you would, and write no other stage '
+    "directions or actions."
 )
 # Characters a session's own instruction may have.
 SOUND_TAG_PROMPT_LENGTH = 2000
