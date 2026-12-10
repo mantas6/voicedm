@@ -439,16 +439,12 @@ Chatterbox has each such action replaced by its tag:
   `*moans*` (`[groan]`), `*shhh*`.
 - A longer action becomes the sounds that start its clauses, and the rest of it is not
   read: `*laughs and puts a hand over her mouth*`, `*She sighs, leaning on the counter*`,
-  `*lets out a sigh, rubbing her eyes*`, `*waves a hand, then coughs into it*`. After
-  "lets out", "gives" and the like, the sound may end a list of words split by commas:
-  `*I let out a long, weary, but honest sigh, and sit down*`. One that only
+  `*lets out a sigh, rubbing her eyes*`, `*waves a hand, then coughs into it*`. One that only
   mentions a sound stays as it is (`*waits for him to stop laughing*`, `*Her laughter
   fades*`), and so does one with a question in it, which is speech.
 - Each sentence is rewritten as it is spoken, and an action with a full stop inside is
   cut in two (`*She sniffs.` and `* Fine.`), so an action still open where a sentence
-  ends counts as one. Where such an action ends a line, its closing `*` is a sentence of
-  its own; a sentence with no word in it is not sent to Chatterbox, which returns a
-  second or more of audio even for a lone `*`.
+  ends counts as one.
 - A single word that sits inside a sentence is emphasis, not an action, and is read
   aloud: `Don't *laugh* at me`.
 - Everything else stays exactly as it is: actions with no matching sound (`*smiles*`,

@@ -685,17 +685,6 @@ async def test_an_action_cut_by_the_end_of_a_sentence_is_voiced(store):
     assert [r["input"].strip() for r in call.tts_requests] == ["[sniff]", "* I'm fine, really."]
 
 
-async def test_the_closing_asterisk_of_an_action_on_its_own_line_is_not_spoken(store):
-    session = await store.create_session("model-a", "Alpha.wav", "", expressions=True)
-    reply = ["*She", " sighs", " deeply", ".*", "\n\n", "Fine", ".", " Go", " on", "."]
-    async with Call(store, session, [], [reply]) as call:
-        await call.say("Well?")
-        messages = await call.wait_for_messages(2)
-    # The sentence ends at the full stop, and the line break ends the next one: "*".
-    assert [r["input"].strip() for r in call.tts_requests] == ["[sigh]", "Fine. Go on."]
-    assert messages[1]["content"] == "*She sighs deeply. * Fine. Go on."
-
-
 async def test_actions_are_read_as_written_by_default(store):
     session = await store.create_session("model-a", "Alpha.wav", "")
     async with Call(store, session, [], [ACTED]) as call:
