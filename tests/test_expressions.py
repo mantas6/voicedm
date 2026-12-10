@@ -1,6 +1,6 @@
 import pytest
 
-from voicedm.expressions import with_sound_tags
+from voicedm.expressions import says_nothing, with_sound_tags
 
 
 @pytest.mark.parametrize(
@@ -109,6 +109,33 @@ def test_long_action_with_a_clause_that_starts_with_a_sound_becomes_it(action, s
 
 
 @pytest.mark.parametrize(
+    ("action", "spoken"),
+    [
+        ("*I let out a long, weary, but honest sigh, and I sit down next to you*", "[sigh]"),
+        ("*(I let out a sharp, startled gasp, pressing a hand to my chest.", "[gasp]"),
+        ("*She gives a small, nervous laugh*", "[laugh]"),
+        ("*He lets out a low, pained groan - the stairs again*", "[groan]"),
+        ("*Sam gives a quick, dry, almost silent chuckle, then shrugs*", "[chuckle]"),
+    ],
+)
+def test_sound_after_describing_words_split_by_commas_becomes_it(action, spoken):
+    assert with_sound_tags(action) == spoken
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "*I let out a soft, playful huff and roll my eyes at you*",
+        "*She lets out a breath, her laughter long gone*",
+        "*He gives a slow, tired nod, the sigh never coming*",
+        "*She gives a small, crooked smile, and the room goes quiet*",
+    ],
+)
+def test_describing_words_before_something_else_are_not_a_sound(text):
+    assert with_sound_tags(text) == text
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "*Her laughter fades, and she smiles at you*",
@@ -149,3 +176,13 @@ def test_action_cut_off_at_the_end_of_a_sentence_still_counts(said, spoken):
 )
 def test_open_asterisk_without_a_sound_or_a_sentence_end_is_left_as_it_is(text):
     assert with_sound_tags(text) == text
+
+
+@pytest.mark.parametrize("text", ["*", ")*", " * ", "...", "—", ""])
+def test_a_sentence_with_no_word_says_nothing(text):
+    assert says_nothing(text)
+
+
+@pytest.mark.parametrize("text", ["[sigh]", "* Fine.", "*Sighs.", "2", "Oh."])
+def test_a_sentence_with_a_word_or_tag_says_something(text):
+    assert not says_nothing(text)

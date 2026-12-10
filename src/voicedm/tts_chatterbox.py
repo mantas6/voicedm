@@ -7,8 +7,10 @@ Pipecat's sentence aggregation feeds it text, and the base class resamples the
 frames if the server's rate differs from the pipeline's output rate.
 
 With ``expressions`` on, actions the model wrote such as ``*laughs*`` go to the server
-as its sound tags (``[laugh]``). Only the request changes: the text the pipeline
-records as spoken, and so the transcript and the history, stay as the model wrote it.
+as its sound tags (``[laugh]``), and a sentence with no word in it, such as the asterisk
+that closes an action cut at a full stop, is not sent at all. Only the request changes:
+the text the pipeline records as spoken, and so the transcript and the history, stay as
+the model wrote it.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from pipecat.frames.frames import ErrorFrame, Frame, TTSAudioRawFrame
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 
-from voicedm.expressions import with_sound_tags
+from voicedm.expressions import says_nothing, with_sound_tags
 from voicedm.upstream import CHATTERBOX, UpstreamError, error_detail, explain
 
 SPEECH_PATH = "/v1/audio/speech"
@@ -140,6 +142,8 @@ class ChatterboxTTSService(TTSService):
         return parse_wav(response.content)
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        if self.expressions and says_nothing(text):
+            return
         # The error frames carry a message for the page; the details go to the log.
         # They have no exception attached, so Pipecat does not classify them as
         # permanent: one failed sentence does not write the service off.

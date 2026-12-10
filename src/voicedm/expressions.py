@@ -8,7 +8,9 @@ Everything else, including actions with no matching tag, is left exactly as it i
 
 Each sentence of a reply is rewritten on its own, as it is spoken. An action with a full
 stop inside, ``*sighs.* Fine.``, reaches it cut in two (``*sighs.`` and ``* Fine.``), so
-an action that is still open where the text ends counts as one.
+an action that is still open where the text ends counts as one. Where the action ends a
+line, its closing asterisk is a sentence of its own, with nothing to say
+(``says_nothing``); Chatterbox still returns a second or more of audio for it.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ CLAUSE_BREAK = re.compile(r"[,;:.!?…()\"“”]+|\s[-–—]+\s|[–—]+|\b(?
 # A word, with its inner apostrophes and hyphens: ``don't`` and ``well-known`` are one.
 WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
 SHH = re.compile(r"sh{2,}")
+LETTER_OR_DIGIT = re.compile(r"[^\W_]")
 VOWELS = "aeiou"
 
 
@@ -89,6 +92,17 @@ SUBJECTS = {"she", "he", "they", "i"}
 # laugh``, ``breaks into a coughing fit``.
 LEAD_INS = set().union(*map(verb_forms, ("let", "give", "break", "burst"))) | {"gave", "broke"}
 LEAD_IN_REACH = 4  # words from the lead-in verb to the sound
+# Or the sound ends a list of describing words split by commas, which the clauses split
+# apart: ``lets out a long, dramatic, but very sincere sigh``. The list is one word
+# between commas, then at most two more; the sound ends it, before a break or the end.
+# A word such as ``her`` or ``the`` starts something else (``a breath, her laughter``).
+LISTED_WORD = r"(?!(?:an?|the|her|his|their|my|your|its|our)\b)[^\W\d_]+(?:['’-][^\W\d_]+)*"
+LISTED_SOUND = re.compile(
+    rf"\s+(?:(?:out|into)\s+)?(?:an?|one|another)\s+(?:{LISTED_WORD},\s+){{1,4}}"
+    rf"(?:(?:and|but)\s+)?(?:{LISTED_WORD}\s+){{0,2}}({LISTED_WORD})"
+    r"(?=\s*(?:[,;:.!?…()\"“”*]|$|\s[-–—]|(?:and|then|but|while)\b))",
+    re.I,
+)
 # Capitalised words at the start of a clause that are not someone doing the action.
 NOT_A_NAME = re.compile(r"an?|the|her|his|their|my|your|its|our|you|we|this|that|there", re.I)
 
@@ -130,18 +144,22 @@ def long_action_tags(action: str) -> list[str]:
     if "?" in action:
         return []
     tags: list[str] = []
-    for clause in CLAUSE_BREAK.split(action):
-        tag = clause_sound(clause)
+    start = 0
+    for found in [*CLAUSE_BREAK.finditer(action), None]:
+        end = found.start() if found else len(action)
+        tag = clause_sound(action[start:end], action[start:])
         if tag and tag not in tags:
             tags.append(tag)
+        start = found.end() if found else end
     return tags
 
 
-def clause_sound(clause: str) -> str | None:
+def clause_sound(clause: str, onwards: str = "") -> str | None:
     """The tag for the sound a clause of a long action starts with, if it does.
 
     ``laughs``, ``She sighs heavily``, ``Sam lets out a laugh``, ``then coughs into it``;
-    not ``waits for him to stop laughing`` or ``Her laughter fades``.
+    not ``waits for him to stop laughing`` or ``Her laughter fades``. ``onwards`` is the
+    action from the clause on, for a sound that a lead-in puts past the clause's end.
     """
     found = WORD.findall(clause)
     has_subject = bool(found) and (found[0].lower() in SUBJECTS or is_name(found[0], found[1:]))
@@ -155,7 +173,10 @@ def clause_sound(clause: str) -> str | None:
         for position, word in enumerate(rest[:LEAD_IN_REACH]):
             if tag := sound_of(word, rest[position + 1 :]):
                 return tag
-        return None
+        # Only a subject or an adverb comes before the lead-in, so this finds it.
+        lead_in = re.search(rf"\b{first}\b", onwards, re.I)
+        listed = lead_in and LISTED_SOUND.match(onwards, lead_in.end())
+        return sound_of(listed.group(1).lower(), []) if listed else None
     if first in PLAIN and not has_subject:
         return None
     return sound_of(first, rest)
@@ -196,3 +217,8 @@ def with_sound_tags(text: str) -> str:
         return " ".join(f"[{tag}]" for tag in tags) if tags else match.group(0)
 
     return OPEN_ACTION.sub(replace, ACTION.sub(replace, text))
+
+
+def says_nothing(text: str) -> bool:
+    """Whether ``text`` has no word in it: ``*``, ``)*`` or ``...``."""
+    return not LETTER_OR_DIGIT.search(text)
