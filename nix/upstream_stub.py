@@ -8,9 +8,10 @@ refuses a chat or generate request without a context size (``options.num_ctx``),
 which on a real Ollama would reload the model, or without a time to keep the model
 loaded (``keep_alive``), and "loads" the model with at most ``MAX_CONTEXT`` tokens of
 context (by default as many as asked for), as its list of loaded models (``/api/ps``)
-then says. A generate request without a prompt and with ``keep_alive`` 0 unloads the
-model, as on a real Ollama. Each request is logged with its context size and
-``keep_alive``.
+then says, holding ``SIZE`` bytes of memory, ``VRAM`` of them on a graphics card,
+until ``keep_alive`` runs out. A generate request without a prompt and with
+``keep_alive`` 0 unloads the model, as on a real Ollama. Each request is logged with
+its context size and ``keep_alive``.
 """
 
 import io
@@ -18,12 +19,14 @@ import json
 import math
 import struct
 import sys
+import time
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL = "stub-model:latest"
 VOICE = "stub-voice.wav"
 REPLY = "Paris is the capital of France."
+SIZE, VRAM = 2_500_000_000, 1_000_000_000
 
 
 def tone_wav(seconds: float = 1.0, rate: int = 24000) -> bytes:
@@ -54,6 +57,7 @@ class Handler(BaseHTTPRequestHandler):
     model = MODEL
     max_context: int | None = None
     loaded: int | None = None  # the context size the model was last "loaded" with
+    expires = 0.0  # when the model is unloaded, as a Unix time
 
     def send(self, status: int, body: bytes, content_type: str = "application/json") -> None:
         self.send_response(status)
@@ -65,6 +69,11 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, value: object) -> None:
         self.send(200, json.dumps(value).encode())
 
+    def load(self, size: int, keep_alive: int) -> None:
+        Handler.loaded = min(size, self.max_context or size)
+        # Ollama keeps a model asked to stay for no limit until centuries from now.
+        Handler.expires = time.time() + (keep_alive if keep_alive >= 0 else 300 * 365 * 86400)
+
     def do_GET(self) -> None:
         if self.service == "ollama" and self.path == "/api/tags":
             self.send_json({"models": [{"name": self.model}]})
@@ -74,8 +83,10 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "name": self.model,
                     "model": self.model,
+                    "size": SIZE,
+                    "size_vram": VRAM,
                     "context_length": loaded,
-                    "expires_at": "2000-01-01T00:00:00Z",
+                    "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(Handler.expires)),
                 }
             ]
             self.send_json({"models": models if loaded else []})
@@ -114,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.service == "ollama" and not isinstance(keep_alive, int):
             self.send(400, b'{"error": "no keep_alive: the model would keep the last time"}')
         elif self.service == "ollama" and self.path == "/api/generate":
-            Handler.loaded = min(size, self.max_context or size)
+            self.load(size, keep_alive)
             self.send_json(
                 {"model": self.model, "response": "", "done": True, "done_reason": "load"}
             )
@@ -123,12 +134,12 @@ class Handler(BaseHTTPRequestHandler):
             and self.path == "/api/chat"
             and not request.get("stream", True)
         ):
-            Handler.loaded = min(size, self.max_context or size)
+            self.load(size, keep_alive)
             self.send_json(
                 {"model": self.model, "message": {"role": "assistant", "content": REPLY}}
             )
         elif self.service == "ollama" and self.path == "/api/chat":
-            Handler.loaded = min(size, self.max_context or size)
+            self.load(size, keep_alive)
             # Streamed reply; HTTP/1.0 without a length, so the body ends at close.
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")

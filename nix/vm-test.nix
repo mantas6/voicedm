@@ -219,6 +219,29 @@ pkgs.testers.runNixOSTest {
             "journalctl -u voicedm | grep -q 'loaded with 8192 tokens of context, not the 16384'"
         )
 
+    with subtest("memory in use: loaded models, the machine and the sandboxed service"):
+        memory = get("/api/memory")
+        print(memory)
+        servers = memory["servers"]
+        assert [(s["server"], s["error"]) for s in servers[:2]] == [
+            ("127.0.0.1:11434", None), ("127.0.0.1:11435", None)
+        ], servers
+        assert "Cannot reach" in servers[2]["error"], servers
+        (model,) = servers[1]["models"]
+        assert (model["name"], model["size"], model["vram"], model["context"]) == (
+            "second-model:latest", 2500000000, 1000000000, 8192
+        ), model
+        assert 28000 < model["expires_in"] <= 28800, model  # the session's 8 hours
+        # /proc/meminfo and the service's own /proc entry are readable in its sandbox.
+        host = memory["host"]
+        total = int(server.succeed("awk '/^MemTotal:/ {print $2}' /proc/meminfo")) * 1024
+        assert host["total"] == total, (host, total)
+        assert 0 < host["available"] < total, host
+        pid = server.succeed("systemctl show voicedm -p MainPID --value").strip()
+        rss = int(server.succeed(f"awk '/^VmRSS:/ {{print $2}}' /proc/{pid}/status")) * 1024
+        assert 100 * 2**20 < host["process"] < total, host  # Python, Torch and Whisper
+        assert abs(host["process"] - rss) < 200 * 2**20, (host, rss)
+
     with subtest("every loaded model is unloaded on request"):
         server.succeed("curl -sf http://127.0.0.1:11435/api/ps | grep -q second-model")
         results = send("POST", "/api/models/unload", {})
@@ -232,6 +255,7 @@ pkgs.testers.runNixOSTest {
         assert "Cannot reach" in results[2]["error"], results
         loaded = json.loads(server.succeed("curl -sf http://127.0.0.1:11435/api/ps"))
         assert loaded == {"models": []}, loaded
+        assert [s["models"] for s in get("/api/memory")["servers"]] == [[], [], []]
 
     with subtest("the service ran hardened, without network access to Hugging Face"):
         print(server.succeed("systemd-analyze security voicedm.service"))

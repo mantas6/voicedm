@@ -421,6 +421,109 @@ textarea {
   color: var(--danger);
 }
 
+/* -- memory in use: a box per Ollama server and one for this machine -- */
+
+.memory-use {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.memory-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.memory-head h3 {
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: normal;
+  color: var(--muted);
+}
+
+.memory-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.memory-group {
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.memory-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 0.75rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.memory-title {
+  overflow-wrap: anywhere;
+}
+
+.memory-total {
+  font-weight: normal;
+  color: var(--muted);
+}
+
+.memory-group ul {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0.35rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.memory-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0 0.75rem;
+  font-size: 0.9rem;
+}
+
+.memory-name {
+  overflow-wrap: anywhere;
+}
+
+.memory-amount {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.memory-item small {
+  grid-column: 1 / -1;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.memory-empty {
+  margin: 0.35rem 0 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.memory-list > .memory-empty {
+  margin: 0;
+}
+
+.memory-empty.error {
+  color: var(--danger);
+}
+
+.memory-hint {
+  font-size: 0.8rem;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
 .button.danger {
   color: var(--danger);
 }

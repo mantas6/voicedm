@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -21,6 +22,9 @@ OLLAMA_CHAT_TIMEOUT = httpx.Timeout(600.0, connect=10.0)
 WARMUP_TEXT = "Hi."
 # Seconds to wait for Ollama to unload a model: it only marks it to go and answers.
 OLLAMA_UNLOAD_TIMEOUT = 10.0
+# Ollama keeps a model asked to stay for no limit until a time centuries away; one
+# that ends further away than this is shown as kept with no limit.
+NO_LIMIT_AFTER = timedelta(days=3650)
 
 
 def ollama_body(model: str, context_size: int, keep_alive: int, **fields: Any) -> dict[str, Any]:
@@ -411,6 +415,34 @@ class Upstreams:
         except (TypeError, KeyError, AttributeError) as e:
             raise UpstreamError(f"unexpected /api/ps response: {e!r}") from e
 
+    async def loaded_memory(self, server: str | None) -> list[dict[str, Any]]:
+        """What Ollama server ``server`` has loaded (``/api/ps``): each model's name,
+        the memory it holds (``size``, bytes) and how much of it is graphics memory
+        (``vram``), its context size and the seconds until it is unloaded
+        (``expires_in``: -1 for no limit). A value Ollama does not report is None."""
+        url = f"{self.ollama_url(server)}/api/ps"
+        body = await self._request("GET", url, HEALTH_TIMEOUT)
+        now = datetime.now(UTC)
+        try:
+            return [_loaded_model(entry, now) for entry in body["models"]]
+        except (TypeError, KeyError, AttributeError) as e:
+            raise UpstreamError(f"unexpected /api/ps response: {e!r}") from e
+
+    async def memory_all(self) -> dict[str, list[dict[str, Any]] | UpstreamError]:
+        """Each Ollama server's loaded models (``loaded_memory``), by name in the
+        configured order, or why they could not be had. The servers are asked at the
+        same time, with a short timeout, and one that is down hides none of the others."""
+
+        async def one(name: str) -> list[dict[str, Any]] | UpstreamError:
+            try:
+                return await self.loaded_memory(name)
+            except UpstreamError as e:
+                logger.info(f"Listing the loaded models of {name} failed: {e}")
+                return e
+
+        answers = await asyncio.gather(*(one(name) for name in self.ollama))
+        return dict(zip(self.ollama, answers, strict=True))
+
     async def unload(self, model: str, server: str | None) -> None:
         """Unload ``model`` from Ollama server ``server`` now. A generate request
         without a prompt and with no time to keep the model does only that; it loads
@@ -501,6 +533,30 @@ def usage(reply: dict) -> str:
         f"in {seconds('eval_duration'):.1f}s, loaded in {seconds('load_duration'):.1f}s, "
         f"{seconds('total_duration'):.1f}s in total"
     )
+
+
+def _count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _loaded_model(entry: dict, now: datetime) -> dict[str, Any]:
+    """One model of an ``/api/ps`` answer, as ``Upstreams.loaded_memory`` gives it."""
+    expires_in = None
+    try:
+        expires = datetime.fromisoformat(entry["expires_at"])
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=UTC)
+        left = expires - now
+        expires_in = -1 if left > NO_LIMIT_AFTER else max(0, int(left.total_seconds()))
+    except (KeyError, TypeError, ValueError):
+        pass
+    return {
+        "name": entry.get("name") or entry["model"],
+        "size": _count(entry.get("size")),
+        "vram": _count(entry.get("size_vram")),
+        "context": _count(entry.get("context_length")),
+        "expires_in": expires_in,
+    }
 
 
 def _chat_piece(url: str, line: str) -> dict:

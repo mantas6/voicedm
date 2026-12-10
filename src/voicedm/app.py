@@ -49,6 +49,7 @@ from voicedm.config import (
     VAD_STOP_PAUSES,
     Config,
 )
+from voicedm.host_memory import host_memory
 from voicedm.storage import NameTaken, Storage
 from voicedm.upstream import CHATTERBOX, UpstreamError, Upstreams, explain
 
@@ -594,6 +595,23 @@ def create_app(
             }
             for name, (unloaded, error) in results.items()
         ]
+
+    @app.get("/api/memory")
+    async def memory(request: Request) -> dict:
+        """Memory in use, read-only. ``servers``: for each Ollama server, in the
+        configured order, the models it has loaded (see ``Upstreams.loaded_memory``)
+        or why they could not be listed. ``host``: the memory of the machine voicedm
+        runs on and of voicedm itself (see ``host_memory``). Ollama does not report
+        its own machine's memory, so there is nothing of that here."""
+        upstreams = upstreams_of(request)
+        answers, host = await asyncio.gather(upstreams.memory_all(), asyncio.to_thread(host_memory))
+        servers = [
+            {"server": name, "models": [], "error": explain(answer, upstreams.service(name))}
+            if isinstance(answer, UpstreamError)
+            else {"server": name, "models": answer, "error": None}
+            for name, answer in answers.items()
+        ]
+        return {"servers": servers, "host": host}
 
     def name_taken(e: NameTaken) -> HTTPException:
         return HTTPException(

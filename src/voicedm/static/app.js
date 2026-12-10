@@ -23,6 +23,8 @@ const els = {
   sttHint: $("stt-engine-hint"),
   unloadModels: $("unload-models"),
   unloadNote: $("unload-note"),
+  memory: $("memory"),
+  refreshMemory: $("refresh-memory"),
   voice: $("voice"),
   expressions: $("expressions"),
   prompt: $("system-prompt"),
@@ -104,6 +106,12 @@ const state = {
   promptChoice: null,
   promptBusy: false, // a change to the saved prompts is being sent
   unloading: false, // an "Unload all models" request is on its way
+  // The last answer of /api/memory, or { error } if it could not be had; the number
+  // of the latest request, so an older answer that comes late is dropped; and the
+  // timer that asks again while Settings is open.
+  memory: null,
+  memoryRequest: 0,
+  memoryTimer: null,
   naming: null, // "new" or "rename" while the name field is shown
   // A press (mouse button or finger) in the settings panel is held. The note at the
   // top of the panel waits for it to end: showing it moves everything below down,
@@ -807,6 +815,10 @@ function openSettings() {
   if (!state.unloading) setUnloadNote(null);
   renderSavedPrompts();
   els.settings.showModal();
+  renderMemory();
+  refreshMemory();
+  clearInterval(state.memoryTimer);
+  state.memoryTimer = setInterval(refreshMemory, MEMORY_REFRESH_MS);
 }
 
 // -- unloading models --
@@ -851,6 +863,123 @@ async function unloadModels() {
     state.unloading = false;
     els.unloadModels.disabled = false;
   }
+  // Ollama can take a moment to let a model go.
+  refreshMemory();
+  setTimeout(() => els.settings.open && refreshMemory(), 2000);
+}
+
+// -- memory in use --
+
+const MEMORY_REFRESH_MS = 10000;
+
+function gigabytes(bytes) {
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+}
+
+// Where a model's memory is: on the graphics card, in the main memory, or both.
+function memoryPlace(size, vram) {
+  if (size === null || vram === null) return null;
+  if (vram >= size) return "all on the graphics card";
+  if (vram === 0) return "all in RAM";
+  return `${gigabytes(vram)} on the graphics card, ${gigabytes(size - vram)} in RAM`;
+}
+
+function unloadsIn(seconds) {
+  if (seconds === null) return null;
+  if (seconds < 0) return "stays loaded, no time limit";
+  if (seconds < 60) return "unloads within a minute";
+  const minutes = Math.round(seconds / 60);
+  // No-break spaces keep the time on one line.
+  if (minutes < 60) return `unloads in ${minutes}\u00a0min`;
+  if (minutes < 48 * 60) {
+    const rest = minutes % 60;
+    return `unloads in ${Math.floor(minutes / 60)}\u00a0h${rest ? `\u00a0${rest}\u00a0min` : ""}`;
+  }
+  return `unloads in ${Math.round(minutes / 1440)}\u00a0days`;
+}
+
+function memoryGroup(title, total) {
+  const group = el("div", "memory-group");
+  const head = el("div", "memory-group-head");
+  head.append(el("span", "memory-title", title));
+  if (total) head.append(el("span", "memory-total", total));
+  group.append(head);
+  return group;
+}
+
+function memoryLine(name, amount, details) {
+  const item = el("li", "memory-item");
+  item.append(el("span", "memory-name", name), el("span", "memory-amount", amount ?? ""));
+  if (details) item.append(el("small", null, details));
+  return item;
+}
+
+function serverMemory({ server, models, error }, many) {
+  const known = models.filter((m) => m.size !== null);
+  const total = known.length ? `${gigabytes(known.reduce((sum, m) => sum + m.size, 0))} in total` : null;
+  const group = memoryGroup(many ? `Ollama on ${serverLabel(server) ?? server}` : "Ollama", total);
+  if (error) {
+    group.append(el("p", "memory-empty error", error));
+  } else if (!models.length) {
+    group.append(el("p", "memory-empty", "Nothing loaded."));
+  } else {
+    const list = el("ul");
+    for (const m of models) {
+      const context = m.context ? `${Math.round(m.context / 1024)}k context` : null;
+      const details = [memoryPlace(m.size, m.vram), context, unloadsIn(m.expires_in)];
+      const amount = m.size === null ? null : gigabytes(m.size);
+      list.append(memoryLine(shortModel(m.name), amount, details.filter(Boolean).join(" · ")));
+    }
+    group.append(list);
+  }
+  return group;
+}
+
+function hostMemory({ total, available, process }) {
+  const group = memoryGroup("This machine (where voicedm runs)");
+  const list = el("ul");
+  if (total !== null) {
+    const free = available === null ? "" : `${gigabytes(available)} free of `;
+    list.append(memoryLine("RAM", `${free}${gigabytes(total)}`));
+  }
+  if (process !== null) {
+    const what = "including the speech models it has loaded";
+    list.append(memoryLine("voicedm itself", gigabytes(process), what));
+  }
+  if (list.children.length) group.append(list);
+  else group.append(el("p", "memory-empty", "Cannot be read here."));
+  return group;
+}
+
+function renderMemory() {
+  // A new height moves what is below; a held press would miss its button.
+  if (state.pressing) return;
+  const memory = state.memory;
+  if (!memory) {
+    els.memory.replaceChildren(el("p", "memory-empty", "Checking…"));
+  } else if (memory.error) {
+    els.memory.replaceChildren(el("p", "memory-empty error", `Cannot check: ${memory.error}`));
+  } else {
+    const many = memory.servers.length > 1;
+    els.memory.replaceChildren(
+      ...memory.servers.map((entry) => serverMemory(entry, many)),
+      hostMemory(memory.host),
+    );
+  }
+}
+
+async function refreshMemory() {
+  if (document.hidden) return;
+  const request = ++state.memoryRequest;
+  let memory;
+  try {
+    memory = await api("GET", "/api/memory");
+  } catch (err) {
+    memory = { error: err.message };
+  }
+  if (request !== state.memoryRequest) return;
+  state.memory = memory;
+  renderMemory();
 }
 
 // -- transcript --
@@ -1597,6 +1726,7 @@ els.vadStop.addEventListener("change", () =>
 );
 els.sttEngine.addEventListener("change", () => patchSession({ stt_engine: els.sttEngine.value }));
 els.unloadModels.addEventListener("click", unloadModels);
+els.refreshMemory.addEventListener("click", refreshMemory);
 els.expressions.addEventListener("change", () =>
   patchSession({ expressions: els.expressions.checked }),
 );
@@ -1619,6 +1749,7 @@ els.prompt.addEventListener("keydown", (event) => {
 els.openSettings.addEventListener("click", openSettings);
 els.closeSettings.addEventListener("click", () => els.settings.close());
 els.settings.addEventListener("close", savePrompt);
+els.settings.addEventListener("close", () => clearInterval(state.memoryTimer));
 // Escape in the name field closes the field, not the panel.
 els.settings.addEventListener("cancel", (event) => {
   if (state.naming === null) return;
@@ -1639,6 +1770,7 @@ for (const type of ["pointerup", "pointercancel"]) {
     setTimeout(() => {
       state.pressing = false;
       renderSettingsNote();
+      renderMemory();
     });
   });
 }

@@ -266,6 +266,23 @@ server's `/api/ps` and unloads every model listed there, including ones other
 programs loaded. It may be used during a call; the call's next reply loads its model
 again.
 
+### Memory in use
+
+`GET /api/memory` is read-only and stores nothing. For each configured Ollama server,
+asked at the same time with a 3-second timeout, it reads `/api/ps` and gives each
+loaded model's name, `size` (bytes it holds), `vram` (the part of that on a graphics
+card, Ollama's `size_vram`), `context` (`context_length`) and `expires_in` (seconds
+until Ollama unloads it, from `expires_at`; -1 when that is more than ten years away,
+as Ollama sets it centuries ahead for a model kept with no limit). A value Ollama does
+not send is null; a server that cannot be asked gets an `error`, and the others are
+still listed. For the machine voicedm runs on it reads `/proc/meminfo` (`MemTotal`,
+`MemAvailable`) and its own resident memory (`VmRSS` in `/proc/self/status`), which
+includes the speech models it has loaded; both stay readable under the service's
+sandbox (`ProtectProc=invisible` hides only other users' processes, and `ProcSubset`
+is not `pid`), which the VM test checks against the machine's own figures. Ollama's
+API says nothing about the RAM of its own machine, so none is shown for a remote
+server.
+
 ### Several Ollama servers
 
 `VOICEDM_OLLAMA_URL` takes one URL or several, separated by commas (repeats and
@@ -510,6 +527,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/api/sessions` | List sessions |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
+| `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
 | `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
@@ -581,6 +599,19 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   was unloaded, and from which server when there are several; "Nothing was loaded.";
   or why a server failed, in red), and during a call that the next reply loads the
   model again.
+- Memory, under the unload button, with a Refresh button: a box per Ollama server
+  (labelled "Ollama", or "Ollama on" and the server label when there are several),
+  listing each loaded model with the memory it holds, whether it is on the graphics
+  card, in RAM or split between them, its context size and how long until it is
+  unloaded, and the server's total; "Nothing loaded." or the server's error in red
+  otherwise. Then a box for the machine voicedm runs on (RAM free of total, and
+  voicedm's own memory), and a note that Ollama does not report its own machine's
+  RAM. Sizes are in GB (1024³ bytes, as system monitors show RAM) with one decimal.
+  It is read when Settings opens, on Refresh, every 10 seconds while the dialog is
+  open (not while the page is hidden, and not after it closes), and right after
+  "Unload all models" and again 2 seconds later, as Ollama can take a moment to let a
+  model go. A new reading waits while a press in the panel is held, like the note at
+  its top, so nothing below moves under a finger.
 - Saved prompts, above the system prompt field: a picker that shows the session's
   saved prompt: the one last picked, saved as new or updated for the session (the
   session stores it as `prompt_id`, so it survives closing the panel, a reload, a
@@ -704,6 +735,7 @@ src/voicedm/
   storage.py               SQLite access and migrations
   memory.py                prompt layout, summary folding
   upstream.py              Ollama and Chatterbox listing, health, warm-up
+  host_memory.py           RAM of the machine and of voicedm, from /proc
   static/                  index.html, app.js, style.css
 scripts/call_client.py     headless test call against a running server
 tests/
@@ -769,8 +801,11 @@ docs/
   chat API) and stored; every request to that server must carry `num_ctx=16384` and
   the session's `keep_alive` (8 hours, picked before the call), and the server must
   log that the model got only 8192. Moving the session off the first server's model
-  must unload it there, a refused keep-alive time is checked, and "unload all" after
-  the call must report the second server's model unloaded, its `/api/ps` empty, and
+  must unload it there, a refused keep-alive time is checked, `/api/memory` after
+  the call must list the second server's model with its size, 8192 tokens and about
+  8 hours left, the third server as unreachable, and the machine's total RAM and the
+  service's own memory as `/proc` shows them from outside the sandbox, and "unload
+  all" must then report the second server's model unloaded, its `/api/ps` empty, and
   the third server as unreachable. Other checks:
   the package, `pytest` and `ruff` from the locked environment, and
   `module-ollama-url`, which evaluates a configuration that sets the old `ollamaUrl`.

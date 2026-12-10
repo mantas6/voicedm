@@ -108,6 +108,15 @@
             </div>
             <p id="unload-note" class="prompt-note" role="status"></p>
           </div>
+          <section class="wide memory-use" aria-labelledby="memory-heading">
+            <div class="memory-head">
+              <h3 id="memory-heading">Memory</h3>
+              <button id="refresh-memory" type="button" class="button small">Refresh</button>
+            </div>
+            <div id="memory" class="memory-list"></div>
+            <small class="memory-hint">Ollama does not say how much memory its own machine
+              has, so for an Ollama server only the models it holds are shown.</small>
+          </section>
           <div class="wide size-field">
             <label for="vad-stop">Pause that ends what you said</label>
             <div class="size-row">
