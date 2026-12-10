@@ -387,13 +387,21 @@ unasked (`*laughs*`), which Chatterbox reads aloud as words.
 With the session's `expressions` setting on (off by default), the text sent to
 Chatterbox has each such action replaced by its tag:
 
-- Only an action between single asterisks, of at most four words, that names one of the
+- An action between single asterisks, of at most four words, that names one of the
   nine sounds: `*laughs*`, `*giggles*`, `*sighs softly*`, `*clears her throat*`,
   `*moans*` (`[groan]`), `*shhh*`.
+- A longer action becomes the sounds that start its clauses, and the rest of it is not
+  read: `*laughs and puts a hand over her mouth*`, `*She sighs, leaning on the counter*`,
+  `*lets out a sigh, rubbing her eyes*`, `*waves a hand, then coughs into it*`. One that only
+  mentions a sound stays as it is (`*waits for him to stop laughing*`, `*Her laughter
+  fades*`), and so does one with a question in it, which is speech.
+- Each sentence is rewritten as it is spoken, and an action with a full stop inside is
+  cut in two (`*She sniffs.` and `* Fine.`), so an action still open where a sentence
+  ends counts as one.
 - A single word that sits inside a sentence is emphasis, not an action, and is read
   aloud: `Don't *laugh* at me`.
-- Everything else stays exactly as it is: actions with no matching sound (`*smiles*`),
-  longer actions, `**bold**`, and any other text.
+- Everything else stays exactly as it is: actions with no matching sound (`*smiles*`,
+  `*whispers*`), `**bold**`, and any other text.
 - Only the request to Chatterbox changes. The transcript, the stored messages and the
   LLM context keep the text as the model wrote it.
 

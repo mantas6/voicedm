@@ -5,18 +5,30 @@ itself. Models rarely write those tags when told to, but many write actions such
 ``*laughs*`` unasked, and a TTS engine reads those aloud as words. ``with_sound_tags``
 rewrites the actions that match one of the tags, for the text sent to Chatterbox only.
 Everything else, including actions with no matching tag, is left exactly as it is.
+
+Each sentence of a reply is rewritten on its own, as it is spoken. An action with a full
+stop inside, ``*sighs.* Fine.``, reaches it cut in two (``*sighs.`` and ``* Fine.``), so
+an action that is still open where the text ends counts as one.
 """
 
 from __future__ import annotations
 
 import re
 
-# An action longer than this many words says more than a sound, so it is left alone.
+# A short action is all sound and manner: any sound it names is voiced (``*lets out a
+# sigh*``). A longer one is mostly narration (``*laughs and waves a hand*``) and is voiced
+# only if one of its clauses starts with the sound.
 MAX_ACTION_WORDS = 4
 
 # One span between single asterisks, on one line and not inside a word or a formula:
 # ``*laughs*`` but not ``**bold**``, ``2*3*4`` or ``* a list item``.
 ACTION = re.compile(r"(?<![*\w])\*(?![\s*])([^*\n]*?)(?<!\s)\*(?![*\w])")
+# An action whose closing asterisk was cut off with the rest of the reply: it opens like
+# one and runs to the end of the text, which ends a sentence (``*She sniffs loudly.``).
+OPEN_ACTION = re.compile(r"(?<![*\w])\*(?![\s*])([^*\n]*[.!?…][\"”’)]*)\s*$")
+# Where a long action's clauses end: punctuation, a dash between words, and the words
+# that join clauses.
+CLAUSE_BREAK = re.compile(r"[,;:.!?…()\"“”]+|\s[-–—]+\s|[–—]+|\b(?:and|then|but|while)\b", re.I)
 # A word, with its inner apostrophes and hyphens: ``don't`` and ``well-known`` are one.
 WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
 SHH = re.compile(r"sh{2,}")
@@ -54,40 +66,113 @@ def verb_forms(verb: str) -> set[str]:
     return {verb, third_person(verb)} | endings
 
 
-# The words that stand for each of Chatterbox's tags.
-SOUNDS = {
-    "laugh": verb_forms("laugh") | verb_forms("giggle") | {"laughter"},
-    "chuckle": verb_forms("chuckle") | verb_forms("snicker"),
-    "sigh": verb_forms("sigh"),
-    "gasp": verb_forms("gasp"),
-    "cough": verb_forms("cough"),
-    "sniff": verb_forms("sniff") | verb_forms("sniffle"),
-    "groan": verb_forms("groan") | verb_forms("moan"),
-    "shush": verb_forms("shush"),
+# The verbs whose forms stand for each of Chatterbox's tags.
+SOUND_VERBS = {
+    "laugh": ("laugh", "giggle"),
+    "chuckle": ("chuckle", "snicker"),
+    "sigh": ("sigh",),
+    "gasp": ("gasp",),
+    "cough": ("cough",),
+    "sniff": ("sniff", "sniffle"),
+    "groan": ("groan", "moan"),
+    "shush": ("shush",),
 }
+SOUNDS = {tag: set().union(*map(verb_forms, verbs)) for tag, verbs in SOUND_VERBS.items()}
+SOUNDS["laugh"].add("laughter")
 TAG_OF = {word: tag for tag, words in SOUNDS.items() for word in words}
 CLEAR = verb_forms("clear")
+# The plain verbs, which can also be words said to someone (``*Laugh all you want*``).
+PLAIN = {verb for verbs in SOUND_VERBS.values() for verb in verbs} | {"clear"}
+# Who does the action, at the start of a clause (or a name: ``Sam sighs``).
+SUBJECTS = {"she", "he", "they", "i"}
+# Verbs that put the sound after them: ``lets out a sigh``, ``gives a nervous little
+# laugh``, ``breaks into a coughing fit``.
+LEAD_INS = set().union(*map(verb_forms, ("let", "give", "break", "burst"))) | {"gave", "broke"}
+LEAD_IN_REACH = 4  # words from the lead-in verb to the sound
+# Capitalised words at the start of a clause that are not someone doing the action.
+NOT_A_NAME = re.compile(r"an?|the|her|his|their|my|your|its|our|you|we|this|that|there", re.I)
 
 
 def words_of(action: str) -> list[str]:
     return WORD.findall(action.lower())
 
 
+def sound_of(word: str, later: list[str]) -> str | None:
+    """The tag ``word`` stands for; ``later`` are the words after it (``clears ...
+    throat``)."""
+    if word in TAG_OF:
+        return TAG_OF[word]
+    if SHH.fullmatch(word):
+        return "shush"
+    if word in CLEAR and "throat" in later:
+        return "clear throat"
+    return None
+
+
 def sound_tags(action: str) -> list[str]:
     """The tags for the sounds an action names, in the order it names them."""
     words = words_of(action)
-    if not words or len(words) > MAX_ACTION_WORDS:
-        return []
+    if len(words) > MAX_ACTION_WORDS:
+        return long_action_tags(action)
     tags: list[str] = []
     for position, word in enumerate(words):
-        tag = TAG_OF.get(word)
-        if tag is None and SHH.fullmatch(word):
-            tag = "shush"
-        if tag is None and word in CLEAR and "throat" in words[position + 1 :]:
-            tag = "clear throat"
+        tag = sound_of(word, words[position + 1 :])
         if tag and tag not in tags:
             tags.append(tag)
     return tags
+
+
+def long_action_tags(action: str) -> list[str]:
+    """The tags for the clauses of a long action that start with a sound, in order.
+
+    Narration does not ask questions: ``*Laughing at me already, are you?*`` is said.
+    """
+    if "?" in action:
+        return []
+    tags: list[str] = []
+    for clause in CLAUSE_BREAK.split(action):
+        tag = clause_sound(clause)
+        if tag and tag not in tags:
+            tags.append(tag)
+    return tags
+
+
+def clause_sound(clause: str) -> str | None:
+    """The tag for the sound a clause of a long action starts with, if it does.
+
+    ``laughs``, ``She sighs heavily``, ``Sam lets out a laugh``, ``then coughs into it``;
+    not ``waits for him to stop laughing`` or ``Her laughter fades``.
+    """
+    found = WORD.findall(clause)
+    has_subject = bool(found) and (found[0].lower() in SUBJECTS or is_name(found[0], found[1:]))
+    words = [word.lower() for word in found[has_subject:]]
+    if words and (words[0] == "still" or words[0].endswith("ly")):
+        words = words[1:]  # ``still chuckling``, ``she softly laughs``
+    if not words:
+        return None
+    first, rest = words[0], words[1:]
+    if first in LEAD_INS:
+        for position, word in enumerate(rest[:LEAD_IN_REACH]):
+            if tag := sound_of(word, rest[position + 1 :]):
+                return tag
+        return None
+    if first in PLAIN and not has_subject:
+        return None
+    return sound_of(first, rest)
+
+
+def is_name(word: str, rest: list[str]) -> bool:
+    """Whether ``word``, followed by ``rest``, names who does the action: ``Sam sighs``,
+    but not ``Laughs softly``, ``Her laughter`` or ``Sam's eyes``."""
+    lower = word.lower()
+    return (
+        word[:1].isupper()
+        and bool(rest)
+        and not any(mark in word for mark in "'’")
+        and not NOT_A_NAME.fullmatch(word)
+        and lower not in LEAD_INS
+        and sound_of(lower, []) is None
+    )
 
 
 def is_sound(span: str, before: str, after: str) -> bool:
@@ -106,8 +191,8 @@ def with_sound_tags(text: str) -> str:
     """``text`` with each action that names a Chatterbox sound replaced by its tag."""
 
     def replace(match: re.Match[str]) -> str:
-        before, after = text[: match.start()], text[match.end() :]
+        before, after = match.string[: match.start()], match.string[match.end() :]
         tags = sound_tags(match.group(1)) if is_sound(match.group(1), before, after) else []
         return " ".join(f"[{tag}]" for tag in tags) if tags else match.group(0)
 
-    return ACTION.sub(replace, text)
+    return OPEN_ACTION.sub(replace, ACTION.sub(replace, text))

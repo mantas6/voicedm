@@ -660,6 +660,16 @@ async def test_actions_are_voiced_as_sounds_and_kept_as_written(store):
     assert messages[1]["content"] == ACTED_TEXT
 
 
+async def test_an_action_cut_by_the_end_of_a_sentence_is_voiced(store):
+    session = await store.create_session("model-a", "Alpha.wav", "", expressions=True)
+    reply = ["*She", " sniffs loudly.*", " I'm fine,", " really."]
+    async with Call(store, session, [], [reply]) as call:
+        await call.say("Are you ill?")
+        await call.wait_for_messages(2)
+    # The sentence ends at the full stop, so the closing asterisk goes with the next one.
+    assert [r["input"].strip() for r in call.tts_requests] == ["[sniff]", "* I'm fine, really."]
+
+
 async def test_actions_are_read_as_written_by_default(store):
     session = await store.create_session("model-a", "Alpha.wav", "")
     async with Call(store, session, [], [ACTED]) as call:
