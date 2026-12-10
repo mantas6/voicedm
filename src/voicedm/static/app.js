@@ -15,6 +15,7 @@ const els = {
   openSettings: $("open-settings"),
   closeSettings: $("close-settings"),
   settingsSummary: $("settings-summary"),
+  settingsTabs: $("settings-tabs"),
   model: $("model"),
   contextSize: $("context-size"),
   keepAlive: $("keep-alive"),
@@ -116,7 +117,7 @@ const state = {
   unloading: false, // an "Unload all models" request is on its way
   // The last answer of /api/memory, or { error } if it could not be had; the number
   // of the latest request, so an older answer that comes late is dropped; and the
-  // timer that asks again while Settings is open.
+  // timer that asks again while the Memory tab of Settings is shown.
   memory: null,
   memoryRequest: 0,
   memoryTimer: null,
@@ -827,10 +828,56 @@ function openSettings() {
   if (!state.unloading) setUnloadNote(null);
   renderSavedPrompts();
   els.settings.showModal();
-  renderMemory();
-  refreshMemory();
-  clearInterval(state.memoryTimer);
-  state.memoryTimer = setInterval(refreshMemory, MEMORY_REFRESH_MS);
+  showSettingsTab(storedSettingsTab() ?? shownSettingsTab());
+}
+
+// -- settings tabs --
+
+// The tab last shown, so Settings opens on it again (also after a reload). Storage
+// can be blocked; then it is only remembered until the page is loaded again.
+const SETTINGS_TAB_KEY = "voicedm-settings-tab";
+const settingsTabs = [...els.settingsTabs.querySelectorAll('[role="tab"]')];
+
+function storedSettingsTab() {
+  try {
+    return localStorage.getItem(SETTINGS_TAB_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function shownSettingsTab() {
+  return settingsTabs.find((tab) => tab.getAttribute("aria-selected") === "true").dataset.tab;
+}
+
+function showSettingsTab(name, { focus = false } = {}) {
+  const shown = settingsTabs.find((tab) => tab.dataset.tab === name) ?? settingsTabs[0];
+  for (const tab of settingsTabs) {
+    const selected = tab === shown;
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    $(tab.getAttribute("aria-controls")).hidden = !selected;
+  }
+  if (focus) shown.focus();
+  try {
+    localStorage.setItem(SETTINGS_TAB_KEY, shown.dataset.tab);
+  } catch {
+    // Not remembered; nothing else changes.
+  }
+  watchMemory();
+}
+
+// A tab picked by a press or a key; picking the tab shown changes nothing.
+function pickSettingsTab(name) {
+  if (name === shownSettingsTab()) {
+    settingsTabs.find((tab) => tab.dataset.tab === name).focus();
+    return;
+  }
+  const left = shownSettingsTab();
+  showSettingsTab(name, { focus: true });
+  // A field hidden with its tab is not always left with a blur; store the prompt as
+  // if it was.
+  if (left === "prompt") savePrompt();
 }
 
 // -- unloading models --
@@ -876,13 +923,28 @@ async function unloadModels() {
     els.unloadModels.disabled = false;
   }
   // Ollama can take a moment to let a model go.
-  refreshMemory();
-  setTimeout(() => els.settings.open && refreshMemory(), 2000);
+  if (memoryShown()) refreshMemory();
+  setTimeout(() => memoryShown() && refreshMemory(), 2000);
 }
 
 // -- memory in use --
 
 const MEMORY_REFRESH_MS = 10000;
+
+function memoryShown() {
+  return els.settings.open && shownSettingsTab() === "memory";
+}
+
+// The figures are read while their tab is shown: at once (showing the last reading
+// until the answer comes) and then every 10 seconds, and not at all otherwise.
+function watchMemory() {
+  clearInterval(state.memoryTimer);
+  state.memoryTimer = null;
+  if (!memoryShown()) return;
+  renderMemory();
+  refreshMemory();
+  state.memoryTimer = setInterval(refreshMemory, MEMORY_REFRESH_MS);
+}
 
 function gigabytes(bytes) {
   return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
@@ -1841,10 +1903,25 @@ els.prompt.addEventListener("keydown", (event) => {
 els.openSettings.addEventListener("click", openSettings);
 els.closeSettings.addEventListener("click", () => els.settings.close());
 els.settings.addEventListener("close", savePrompt);
-els.settings.addEventListener("close", () => clearInterval(state.memoryTimer));
-// Escape in the name field closes the field, not the panel.
+els.settings.addEventListener("close", watchMemory);
+els.settingsTabs.addEventListener("click", (event) => {
+  const tab = event.target.closest('[role="tab"]');
+  if (tab) pickSettingsTab(tab.dataset.tab);
+});
+// Left and right go to the tab before and after (round the ends), Home and End to the
+// first and last.
+els.settingsTabs.addEventListener("keydown", (event) => {
+  const at = settingsTabs.indexOf(event.target);
+  const count = settingsTabs.length;
+  const to = { ArrowLeft: at - 1 + count, ArrowRight: at + 1, Home: 0, End: count - 1 }[event.key];
+  if (at < 0 || to === undefined) return;
+  event.preventDefault();
+  pickSettingsTab(settingsTabs[to % count].dataset.tab);
+});
+// Escape in the name field closes the field, not the panel; on another tab, where
+// the field is out of sight, it closes the panel.
 els.settings.addEventListener("cancel", (event) => {
-  if (state.naming === null) return;
+  if (state.naming === null || shownSettingsTab() !== "prompt") return;
   event.preventDefault();
   stopNaming();
 });

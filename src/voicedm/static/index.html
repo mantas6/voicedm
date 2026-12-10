@@ -67,19 +67,53 @@
       </main>
     </div>
 
-    <dialog id="settings" class="settings" aria-labelledby="settings-heading">
+    <dialog id="settings" class="settings tabbed" aria-labelledby="settings-heading">
       <div class="settings-frame">
         <header class="settings-head">
           <h2 id="settings-heading">Settings</h2>
           <button id="close-settings" type="button" class="button" autofocus>Done</button>
         </header>
+        <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Settings">
+          <button id="tab-prompt" type="button" class="settings-tab" role="tab"
+                  aria-selected="true" aria-controls="panel-prompt" tabindex="0"
+                  data-tab="prompt">Prompt</button>
+          <button id="tab-model" type="button" class="settings-tab" role="tab"
+                  aria-selected="false" aria-controls="panel-model" tabindex="-1"
+                  data-tab="model">Model</button>
+          <button id="tab-speech" type="button" class="settings-tab" role="tab"
+                  aria-selected="false" aria-controls="panel-speech" tabindex="-1"
+                  data-tab="speech">Speech</button>
+          <button id="tab-memory" type="button" class="settings-tab" role="tab"
+                  aria-selected="false" aria-controls="panel-memory" tabindex="-1"
+                  data-tab="memory">Memory</button>
+        </div>
         <p id="settings-note" class="settings-note" role="status"></p>
-        <div class="settings-body">
+        <div id="panel-prompt" class="settings-body" role="tabpanel"
+             aria-labelledby="tab-prompt">
+          <div class="wide prompt-field">
+            <label for="system-prompt">System prompt</label>
+            <select id="saved-prompt" aria-label="Saved prompts"></select>
+            <textarea id="system-prompt" rows="6" maxlength="20000"></textarea>
+            <div id="prompt-actions" class="prompt-actions">
+              <button id="update-prompt" type="button" class="button"></button>
+              <button id="save-new-prompt" type="button" class="button">Save as new</button>
+              <button id="rename-prompt" type="button" class="button">Rename</button>
+              <button id="delete-prompt" type="button" class="button danger">Delete</button>
+            </div>
+            <form id="name-form" class="name-form" hidden>
+              <input id="prompt-name" type="text" maxlength="100" required
+                     placeholder="Name" aria-label="Name of the saved prompt"
+                     enterkeyhint="done" autocomplete="off">
+              <button id="save-name" type="submit" class="button">Save</button>
+              <button id="cancel-name" type="button" class="button">Cancel</button>
+            </form>
+            <p id="prompt-note" class="prompt-note" role="status"></p>
+          </div>
+        </div>
+        <div id="panel-model" class="settings-body" role="tabpanel"
+             aria-labelledby="tab-model" hidden>
           <label>Model
             <select id="model"></select>
-          </label>
-          <label>Voice
-            <select id="voice"></select>
           </label>
           <div class="wide size-field">
             <label for="context-size">Context size</label>
@@ -110,24 +144,29 @@
                 memory for this long after the last reply.</small>
             </div>
           </div>
+        </div>
+        <div id="panel-speech" class="settings-body" role="tabpanel"
+             aria-labelledby="tab-speech" hidden>
+          <label>Voice
+            <select id="voice"></select>
+          </label>
+          <label class="wide check">
+            <input id="expressions" type="checkbox">
+            <span>Voice actions as sounds
+              <small>An action the model writes, like *laughs* or *sighs*, is heard as
+                the sound instead of being read out. Needs Chatterbox's Turbo
+                model.</small>
+            </span>
+          </label>
           <div class="wide size-field">
+            <label for="stt-engine">Speech recognition</label>
             <div class="size-row">
-              <button id="unload-models" type="button" class="button"
-                      aria-describedby="unload-hint">Unload all models</button>
-              <small id="unload-hint">Frees the memory of every Ollama server now, also
-                from models other programs loaded.</small>
+              <select id="stt-engine" aria-describedby="stt-engine-hint"></select>
+              <small id="stt-engine-hint">Parakeet gets your words right more often in a
+                noisy room or from a distant microphone; English only. The first call with
+                it downloads its model. A change applies from the next call.</small>
             </div>
-            <p id="unload-note" class="prompt-note" role="status"></p>
           </div>
-          <section class="wide memory-use" aria-labelledby="memory-heading">
-            <div class="memory-head">
-              <h3 id="memory-heading">Memory</h3>
-              <button id="refresh-memory" type="button" class="button small">Refresh</button>
-            </div>
-            <div id="memory" class="memory-list"></div>
-            <small class="memory-hint">Ollama does not say how much memory its own machine
-              has, so for an Ollama server only the models it holds are shown.</small>
-          </section>
           <div class="wide size-field">
             <label for="vad-stop">Pause that ends what you said</label>
             <div class="size-row">
@@ -142,15 +181,6 @@
                 written down. If background voices or a distant microphone cause misheard
                 words, 0.6 to 0.8 seconds helps, but the bot then starts answering later
                 by the time added: 0.6 seconds later at 0.8.</small>
-            </div>
-          </div>
-          <div class="wide size-field">
-            <label for="stt-engine">Speech recognition</label>
-            <div class="size-row">
-              <select id="stt-engine" aria-describedby="stt-engine-hint"></select>
-              <small id="stt-engine-hint">Parakeet gets your words right more often in a
-                noisy room or from a distant microphone; English only. The first call with
-                it downloads its model. A change applies from the next call.</small>
             </div>
           </div>
           <div class="wide size-field">
@@ -169,33 +199,27 @@
                 times in a row it waits until you speak again.</small>
             </div>
           </div>
-          <label class="wide check">
-            <input id="expressions" type="checkbox">
-            <span>Voice actions as sounds
-              <small>An action the model writes, like *laughs* or *sighs*, is heard as
-                the sound instead of being read out. Needs Chatterbox's Turbo
-                model.</small>
-            </span>
-          </label>
-          <div class="wide prompt-field">
-            <label for="system-prompt">System prompt</label>
-            <select id="saved-prompt" aria-label="Saved prompts"></select>
-            <textarea id="system-prompt" rows="6" maxlength="20000"></textarea>
-            <div id="prompt-actions" class="prompt-actions">
-              <button id="update-prompt" type="button" class="button"></button>
-              <button id="save-new-prompt" type="button" class="button">Save as new</button>
-              <button id="rename-prompt" type="button" class="button">Rename</button>
-              <button id="delete-prompt" type="button" class="button danger">Delete</button>
+        </div>
+        <div id="panel-memory" class="settings-body" role="tabpanel"
+             aria-labelledby="tab-memory" hidden>
+          <div class="wide size-field">
+            <div class="size-row">
+              <button id="unload-models" type="button" class="button"
+                      aria-describedby="unload-hint">Unload all models</button>
+              <small id="unload-hint">Frees the memory of every Ollama server now, also
+                from models other programs loaded.</small>
             </div>
-            <form id="name-form" class="name-form" hidden>
-              <input id="prompt-name" type="text" maxlength="100" required
-                     placeholder="Name" aria-label="Name of the saved prompt"
-                     enterkeyhint="done" autocomplete="off">
-              <button id="save-name" type="submit" class="button">Save</button>
-              <button id="cancel-name" type="button" class="button">Cancel</button>
-            </form>
-            <p id="prompt-note" class="prompt-note" role="status"></p>
+            <p id="unload-note" class="prompt-note" role="status"></p>
           </div>
+          <section class="wide memory-use" aria-labelledby="memory-heading">
+            <div class="memory-head">
+              <h3 id="memory-heading">Memory in use</h3>
+              <button id="refresh-memory" type="button" class="button small">Refresh</button>
+            </div>
+            <div id="memory" class="memory-list"></div>
+            <small class="memory-hint">Ollama does not say how much memory its own machine
+              has, so for an Ollama server only the models it holds are shown.</small>
+          </section>
         </div>
       </div>
     </dialog>

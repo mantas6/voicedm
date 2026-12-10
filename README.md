@@ -44,10 +44,12 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   re-read of the conversation. Switching a session to another model unloads the one
   it left, and Settings has a button that unloads every model on every configured
   Ollama server, also models other programs loaded.
-- Settings shows the memory in use: each Ollama server's loaded models (memory held,
-  how much of it on the graphics card, context size, time until unloaded) with a
-  total, and the RAM of the machine voicedm runs on and of voicedm itself. Ollama does
-  not report its own machine's RAM, so none is shown for it.
+- Settings is a dialog with four tabs: Prompt, Model, Speech and Memory; it opens on
+  the tab used last.
+- The Memory tab of Settings shows the memory in use: each Ollama server's loaded
+  models (memory held, how much of it on the graphics card, context size, time until
+  unloaded) with a total, and the RAM of the machine voicedm runs on and of voicedm
+  itself. Ollama does not report its own machine's RAM, so none is shown for it.
 - Each session picks the pause that ends what you said (0.2 to 1 second; 0.2 by
   default): how long you must be quiet before your speech is transcribed. When
   background voices or a distant microphone cause misheard words, 0.6 to 0.8 seconds

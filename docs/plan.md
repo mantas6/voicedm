@@ -656,43 +656,55 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   server sends `{"type": "saved"}` after storing each message, and the page reloads the
   session list and the title from it.
 - Model, voice, context size, system prompt and "voice actions as sounds" controls for
-  the current session, in a Settings panel over the chat (a modal `<dialog>`): a button in the top
-  bar opens it (with the model and voice as its summary on wider screens), and Done,
-  Escape or a tap beside it closes it. On a phone it is a sheet from the bottom; on a
-  wider screen a centred dialog. It is closed when the page loads and can be used
-  during a call. Every control applies at once; the system prompt is stored when the
-  field loses focus or the panel closes, if it changed. Text that could not be stored
-  stays in the field, with the reason, and is tried again the next time. With several
-  Ollama servers the model list is grouped by server (a server that is down shows as a
-  disabled group), and the server comes first wherever the session's model is named:
-  each option and the settings summary read `server · model` (the summary then adds
-  `· voice`), so the closed picker shows the server too. The server is shown by its
-  host without the port (`gpu.example.lan`), or as host and port for servers that
-  share a host; group headings use the same label, while warnings use the full name.
-  With one server there is no label. The context size is a
-  select (4k to 128k) under the model and voice, with a hint that larger sizes need
+  the current session, in a Settings panel over the chat (a modal `<dialog>`): a
+  button in the top bar opens it (with the model and voice as its summary on wider
+  screens), and Done, Escape or a tap beside it closes it. On a phone it is a sheet
+  from the bottom; on a wider screen a centred dialog. It is closed when the page
+  loads and can be used during a call. Its controls are in four tabs under the
+  heading: Prompt (the system prompt and the saved prompts), Model (model, context
+  size, keep-alive), Speech (voice, "voice actions as sounds", speech recognition, the
+  pause that ends what you said, "When you say nothing") and Memory (the unload button
+  and the memory in use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
+  and right arrows move between them (round the ends), Home and End go to the first
+  and last, and only the selected tab is in the Tab order. Settings opens on the tab
+  used last, remembered in `localStorage` (if storage is blocked, only until the page
+  is loaded again). The tab row stays in place while a tab's content scrolls, and the
+  dialog keeps one height whichever tab is shown (the full sheet on a phone, where the
+  four tabs share the width), so the row does not move under a finger. The outcome
+  note shows under the tabs. Every control applies at once; the system prompt is
+  stored when the field loses focus, its tab is left or the panel closes, if it
+  changed. Text that could not be stored stays in the field, with the reason, and is
+  tried again the next time. With several Ollama servers the model list is grouped by
+  server (a server that is down shows as a disabled group), and the server comes first
+  wherever the session's model is named: each option and the settings summary read
+  `server · model` (the summary then adds `· voice`), so the closed picker shows the
+  server too. The server is shown by its host without the port (`gpu.example.lan`), or
+  as host and port for servers that share a host; group headings use the same label,
+  while warnings use the full name. With one server there is no label. The context
+  size is a select (4k to 128k) under the model, with a hint that larger sizes need
   more memory and are slower and that a change reloads the model; on a wider screen
   the hint sits beside the select. Under it, "Keep the model loaded" (5 minutes, 30
   minutes, 2 hours, 8 hours, no limit) with the note that the model and its cache stay
   in the server's memory for this long after the last reply, and an "Unload all
-  models" button with a one-line note on what it does (no confirmation). The button
-  is disabled while its request runs; the outcome shows under it in plain words (what
-  was unloaded, and from which server when there are several; "Nothing was loaded.";
-  or why a server failed, in red), and during a call that the next reply loads the
-  model again.
-- Memory, under the unload button, with a Refresh button: a box per Ollama server
-  (labelled "Ollama", or "Ollama on" and the server label when there are several),
-  listing each loaded model with the memory it holds, whether it is on the graphics
-  card, in RAM or split between them, its context size and how long until it is
-  unloaded, and the server's total; "Nothing loaded." or the server's error in red
+  models" button with a one-line note on what it does (no confirmation). The button is
+  disabled while its request runs; the outcome shows under it in plain words (what was
+  unloaded, and from which server when there are several; "Nothing was loaded."; or
+  why a server failed, in red), and during a call that the next reply loads the model
+  again.
+- Memory in use, under the unload button, with a Refresh button: a box per Ollama
+  server (labelled "Ollama", or "Ollama on" and the server label when there are
+  several), listing each loaded model with the memory it holds, whether it is on the
+  graphics card, in RAM or split between them, its context size and how long until it
+  is unloaded, and the server's total; "Nothing loaded." or the server's error in red
   otherwise. Then a box for the machine voicedm runs on (RAM free of total, and
-  voicedm's own memory), and a note that Ollama does not report its own machine's
-  RAM. Sizes are in GB (1024³ bytes, as system monitors show RAM) with one decimal.
-  It is read when Settings opens, on Refresh, every 10 seconds while the dialog is
-  open (not while the page is hidden, and not after it closes), and right after
-  "Unload all models" and again 2 seconds later, as Ollama can take a moment to let a
-  model go. A new reading waits while a press in the panel is held, like the note at
-  its top, so nothing below moves under a finger.
+  voicedm's own memory), and a note that Ollama does not report its own machine's RAM.
+  Sizes are in GB (1024³ bytes, as system monitors show RAM) with one decimal. It is
+  read only while the Memory tab is shown: when it is shown (Settings opening on it,
+  or a switch to it), on Refresh, every 10 seconds (not while the page is hidden, and
+  not after a switch to another tab or closing), and right after "Unload all models"
+  and again 2 seconds later, as Ollama can take a moment to let a model go. A new
+  reading waits while a press in the panel is held, like the note under the tabs, so
+  nothing below moves under a finger.
 - Saved prompts, above the system prompt field: a picker that shows the session's
   saved prompt: the one last picked, saved as new or updated for the session (the
   session stores it as `prompt_id`, so it survives closing the panel, a reload, a
@@ -705,7 +717,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   differs), Rename, and Delete (after a confirmation). A change to the saved prompts
   disables these buttons until it is answered, so a double click sends it once.
   Leaving the field for one of these buttons stores the session's prompt, and the
-  "Saved." note at the top of the panel would push the buttons down between press and
+  "Saved." note under the tabs would push the buttons down between press and
   release, losing the click; the note therefore waits until a press in the panel is
   let go.
 - Call / Hang up button with state: connecting, warming up, listening, thinking,
