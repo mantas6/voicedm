@@ -25,6 +25,12 @@ def client_for(handler=fake_upstreams, config: Config = CONFIG, bot: FakeBot | N
     return TestClient(app), bot
 
 
+def listed(name: str, **fields) -> dict:
+    """A model as ``/api/models`` lists it: what the server did not say is empty."""
+    empty = {"size": None, "parameter_size": None, "quantization_level": None, "family": None}
+    return {"name": name, **empty, "capabilities": [], "loaded": False, **fields}
+
+
 def new_session(client: TestClient) -> int:
     response = client.post("/api/sessions")
     assert response.status_code == 201, response.text
@@ -116,7 +122,7 @@ def test_models_and_voices_are_proxied():
         assert client.get("/api/models").json() == [
             {
                 "server": "ollama.test",
-                "models": ["first-model:latest", "second-model:7b"],
+                "models": [listed("first-model:latest"), listed("second-model:7b")],
                 "error": None,
             }
         ]
@@ -147,21 +153,47 @@ def test_models_of_several_servers_with_one_down():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "down.test":
             raise httpx.ConnectError("connection refused", request=request)
-        name = "big:70b" if request.url.host == "gpu.test" else "small:1b"
-        return httpx.Response(200, json={"models": [{"name": name}]})
+        if request.url.host == "cpu.test":
+            if request.url.path == "/api/ps":
+                return httpx.Response(500)  # the models are then just not marked
+            return httpx.Response(200, json={"models": [{"name": "small:1b"}]})
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": [{"name": "big:70b"}]})
+        big = {
+            "name": "big:70b",
+            "size": 40_000_000_000,
+            "details": {"family": "big", "parameter_size": "70B", "quantization_level": "Q4_0"},
+            "capabilities": ["completion", "thinking"],
+        }
+        return httpx.Response(200, json={"models": [big, {"name": "other:1b"}]})
 
     client, _ = client_for(handler, config)
     with client:
         response = client.get("/api/models")
     assert response.status_code == 200
     assert response.json() == [
-        {"server": "gpu.test:11434", "models": ["big:70b"], "error": None},
+        {
+            "server": "gpu.test:11434",
+            "models": [
+                listed(
+                    "big:70b",
+                    size=40_000_000_000,
+                    parameter_size="70B",
+                    quantization_level="Q4_0",
+                    family="big",
+                    capabilities=["completion", "thinking"],
+                    loaded=True,
+                ),
+                listed("other:1b"),
+            ],
+            "error": None,
+        },
         {
             "server": "down.test:11434",
             "models": [],
             "error": "Cannot reach the language model server (Ollama) at down.test:11434.",
         },
-        {"server": "cpu.test", "models": ["small:1b"], "error": None},
+        {"server": "cpu.test", "models": [listed("small:1b")], "error": None},
     ]
 
 

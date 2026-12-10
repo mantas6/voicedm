@@ -203,23 +203,49 @@ class Upstreams:
         servers, chatterbox = await asyncio.gather(self.ollama_health(), self.chatterbox_ok())
         return {"ollama": any(servers.values()), "chatterbox": chatterbox}, servers
 
-    async def list_models(self, server: str | None = None) -> list[str]:
-        """The models installed on one Ollama server, in the order it lists them."""
+    async def installed_models(self, server: str | None = None) -> list[dict[str, Any]]:
+        """The models installed on one Ollama server (``/api/tags``), in the order it
+        lists them, each as ``_installed_model`` gives it."""
         url = f"{self.ollama_url(server)}/api/tags"
         body = await self._request("GET", url, LIST_TIMEOUT)
         try:
-            return [m["name"] for m in body["models"]]
-        except (TypeError, KeyError) as e:
+            return [_installed_model(m) for m in body["models"]]
+        except (TypeError, KeyError, AttributeError) as e:
             raise UpstreamError(f"unexpected /api/tags response: {e!r}") from e
 
-    async def list_all_models(self) -> dict[str, list[str] | UpstreamError]:
+    async def list_models(self, server: str | None = None) -> list[str]:
+        """The names of the models installed on one Ollama server, in the order it
+        lists them."""
+        return [m["name"] for m in await self.installed_models(server)]
+
+    async def describe_models(self, server: str | None = None) -> list[dict[str, Any]]:
+        """The models installed on one Ollama server with what helps to choose one
+        (see ``_installed_model``), each with ``loaded``: whether the server has it in
+        memory now (``/api/ps``). Both lists are asked for at the same time. When the
+        loaded models cannot be had, none is marked; the listing still stands."""
+
+        async def loaded() -> set[str]:
+            try:
+                return {m["name"] for m in await self.loaded_memory(server)}
+            except UpstreamError as e:
+                logger.info(f"Not marking the loaded models of {server}: {e}")
+                return set()
+
+        models, names = await asyncio.gather(self.installed_models(server), loaded())
+        return [{**m, "loaded": m["name"] in names} for m in models]
+
+    async def list_all_models(
+        self, *, details: bool = False
+    ) -> dict[str, list[str] | list[dict[str, Any]] | UpstreamError]:
         """Each Ollama server's models, by name in the configured order, or why they
         could not be listed. The servers are asked at the same time, and one that is
-        down does not hide the others."""
+        down does not hide the others. Each model is its name, or with ``details`` as
+        ``describe_models`` gives it."""
+        ask = self.describe_models if details else self.list_models
 
-        async def one(name: str) -> list[str] | UpstreamError:
+        async def one(name: str) -> list[str] | list[dict[str, Any]] | UpstreamError:
             try:
-                return await self.list_models(name)
+                return await ask(name)
             except UpstreamError as e:
                 logger.warning(f"Listing the models of {name} failed: {e}")
                 return e
@@ -537,6 +563,32 @@ def usage(reply: dict) -> str:
 
 def _count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _installed_model(entry: dict) -> dict[str, Any]:
+    """One model of an ``/api/tags`` answer: its ``name``, its ``size`` on disk
+    (bytes), its ``parameter_size`` (such as "12B"), ``quantization_level`` (such as
+    "Q4_K_M") and ``family``, each None when Ollama does not say, and its
+    ``capabilities`` (such as "completion", "thinking"), empty from an Ollama too old
+    to report them."""
+    details = entry.get("details")
+    if not isinstance(details, dict):
+        details = {}
+    capabilities = entry.get("capabilities")
+    if not isinstance(capabilities, list):
+        capabilities = []
+    return {
+        "name": entry["name"],
+        "size": _count(entry.get("size")),
+        "parameter_size": _text(details.get("parameter_size")),
+        "quantization_level": _text(details.get("quantization_level")),
+        "family": _text(details.get("family")),
+        "capabilities": [c for c in capabilities if isinstance(c, str)],
+    }
 
 
 def _loaded_model(entry: dict, now: datetime) -> dict[str, Any]:

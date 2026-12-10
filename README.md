@@ -34,8 +34,12 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   `curl http://localhost:8780/api/health`.
 - Several Ollama servers can be listed, separated by commas
   (`VOICEDM_OLLAMA_URL=http://gpu.example.lan:11434,http://localhost:11434`). The model
-  picker then groups the models by server (named by host and port), and each session
-  uses its model on the server it was picked from.
+  screen then shows the models of one server or of all of them (servers are named by
+  host and port), and each session uses its model on the server it was picked from.
+- The model is chosen on its own screen: Settings, Model tab, **Change**. It lists the
+  models of the server picked at the top (with several servers), each with its
+  parameter size, quantisation and size on disk, and marked when the server has it
+  loaded now or when it can reason. Choosing one applies it at once.
 - Each session picks the context size Ollama loads its model with (4k to 128k
   tokens) in Settings; older parts of a conversation are summarised to stay within
   it. Larger sizes need more memory on the Ollama host and are slower.

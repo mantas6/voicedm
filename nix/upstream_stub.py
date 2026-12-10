@@ -2,16 +2,16 @@
 
 Usage: upstream_stub.py ollama PORT [MODEL [MAX_CONTEXT]] | upstream_stub.py chatterbox PORT
 
-A fake Ollama lists one model (``MODEL``, by default ``stub-model:latest``) and
-answers requests for no other, so a request sent to the wrong server fails. It also
-refuses a chat or generate request without a context size (``options.num_ctx``),
-which on a real Ollama would reload the model, or without a time to keep the model
-loaded (``keep_alive``), and "loads" the model with at most ``MAX_CONTEXT`` tokens of
-context (by default as many as asked for), as its list of loaded models (``/api/ps``)
-then says, holding ``SIZE`` bytes of memory, ``VRAM`` of them on a graphics card,
-until ``keep_alive`` runs out. A generate request without a prompt and with
-``keep_alive`` 0 unloads the model, as on a real Ollama. Each request is logged with
-its context size and ``keep_alive``.
+A fake Ollama lists one model (``MODEL``, by default ``stub-model:latest``, with the
+details a recent Ollama gives) and answers requests for no other, so a request sent
+to the wrong server fails. It also refuses a chat or generate request without a
+context size (``options.num_ctx``), which on a real Ollama would reload the model,
+or without a time to keep the model loaded (``keep_alive``), and "loads" the model
+with at most ``MAX_CONTEXT`` tokens of context (by default as many as asked for), as
+its list of loaded models (``/api/ps``) then says, holding ``SIZE`` bytes of memory,
+``VRAM`` of them on a graphics card, until ``keep_alive`` runs out. A generate
+request without a prompt and with ``keep_alive`` 0 unloads the model, as on a real
+Ollama. Each request is logged with its context size and ``keep_alive``.
 """
 
 import io
@@ -76,7 +76,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.service == "ollama" and self.path == "/api/tags":
-            self.send_json({"models": [{"name": self.model}]})
+            details = {"family": "stub", "parameter_size": "1B", "quantization_level": "Q4_K_M"}
+            listed = {"name": self.model, "size": SIZE, "details": details}
+            self.send_json({"models": [{**listed, "capabilities": ["completion"]}]})
         elif self.service == "ollama" and self.path == "/api/ps":
             loaded = Handler.loaded
             models = [

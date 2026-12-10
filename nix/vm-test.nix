@@ -103,11 +103,21 @@ pkgs.testers.runNixOSTest {
 
     with subtest("models of every server and voices come through the proxy"):
         models = get("/api/models")
-        assert [(m["server"], m["models"]) for m in models] == [
+        assert [(m["server"], [x["name"] for x in m["models"]]) for m in models] == [
             ("127.0.0.1:11434", ["stub-model:latest"]),
             ("127.0.0.1:11435", ["second-model:latest"]),
             ("127.0.0.1:11439", []),
         ], models
+        # The details of each model come through; nothing is loaded yet.
+        assert models[0]["models"][0] == {
+            "name": "stub-model:latest",
+            "size": 2500000000,
+            "parameter_size": "1B",
+            "quantization_level": "Q4_K_M",
+            "family": "stub",
+            "capabilities": ["completion"],
+            "loaded": False,
+        }, models
         assert [m["error"] for m in models[:2]] == [None, None], models
         assert "Cannot reach" in models[2]["error"], models
         assert get("/api/voices") == ["stub-voice.wav"], get("/api/voices")
@@ -255,6 +265,9 @@ pkgs.testers.runNixOSTest {
             "second-model:latest", 2500000000, 1000000000, 8192
         ), model
         assert 28000 < model["expires_in"] <= 28800, model  # the session's 8 hours
+        # The model list marks it as loaded there.
+        listed = [(x["name"], x["loaded"]) for m in get("/api/models") for x in m["models"]]
+        assert listed == [("stub-model:latest", False), ("second-model:latest", True)], listed
         # /proc/meminfo and the service's own /proc entry are readable in its sandbox.
         host = memory["host"]
         total = int(server.succeed("awk '/^MemTotal:/ {print $2}' /proc/meminfo")) * 1024

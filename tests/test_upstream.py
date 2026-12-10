@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Callable
 
 import httpx
 import pytest
@@ -30,12 +31,15 @@ def make(
 
 
 def three_servers(request: httpx.Request) -> httpx.Response:
-    """The servers of ``THREE``: tags and a model check on each, nothing at down.test."""
+    """The servers of ``THREE``: tags, nothing loaded and a model check on each,
+    nothing at down.test."""
     tags = {"gpu.test": GPU_TAGS, "cpu.test": CPU_TAGS}.get(request.url.host)
     if tags is None:
         raise httpx.ConnectError("connection refused", request=request)
     if request.url.path == "/api/tags":
         return httpx.Response(200, json=tags)
+    if request.url.path == "/api/ps":
+        return httpx.Response(200, json={"models": []})
     names = [m["name"] for m in tags["models"]]
     if json.loads(request.content)["model"] not in names:
         return httpx.Response(404, json={"error": "model not found"})
@@ -382,6 +386,143 @@ async def test_list_all_models_keeps_the_servers_that_answer():
     assert list(listings) == list(THREE)  # in the configured order
     assert listings["gpu.test:11434"] == ["big:70b", "shared:8b"]
     assert listings["cpu.test:11434"] == ["shared:8b", "small:1b"]
+    assert isinstance(listings["down.test:11434"], UpstreamError)
+
+
+# An /api/tags answer of a recent Ollama, with the details of each model.
+DETAILED_TAGS = {
+    "models": [
+        {
+            "name": "some-model:12b",
+            "model": "some-model:12b",
+            "size": 8_100_000_000,
+            "digest": "abc",
+            "details": {
+                "format": "gguf",
+                "family": "somefamily",
+                "parameter_size": "12B",
+                "quantization_level": "Q4_K_M",
+            },
+            "capabilities": ["completion", "tools", "thinking"],
+        },
+        # Ollama leaves out what it does not know.
+        {
+            "name": "registry.example/org/other-model:latest",
+            "size": 2_000_000_000,
+            "details": {"family": "", "parameter_size": "", "quantization_level": ""},
+        },
+    ]
+}
+PS = {"models": [{"name": "some-model:12b", "model": "some-model:12b", "size": 9_000_000_000}]}
+
+
+def detailed(ps: httpx.Response | None) -> Callable[[httpx.Request], httpx.Response]:
+    """An Ollama with ``DETAILED_TAGS``, answering ``/api/ps`` with ``ps`` (None: it
+    cannot be reached)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json=DETAILED_TAGS)
+        if ps is None:
+            raise httpx.ConnectError("connection refused", request=request)
+        return ps
+
+    return handler
+
+
+async def test_describe_models_gives_the_details_and_the_loaded_mark():
+    ups, client = make(detailed(httpx.Response(200, json=PS)))
+    async with client:
+        assert await ups.describe_models() == [
+            {
+                "name": "some-model:12b",
+                "size": 8_100_000_000,
+                "parameter_size": "12B",
+                "quantization_level": "Q4_K_M",
+                "family": "somefamily",
+                "capabilities": ["completion", "tools", "thinking"],
+                "loaded": True,
+            },
+            {
+                "name": "registry.example/org/other-model:latest",
+                "size": 2_000_000_000,
+                "parameter_size": None,
+                "quantization_level": None,
+                "family": None,
+                "capabilities": [],
+                "loaded": False,
+            },
+        ]
+        # The names alone, for checking a model, need no /api/ps.
+        assert await ups.list_models() == [
+            "some-model:12b",
+            "registry.example/org/other-model:latest",
+        ]
+
+
+async def test_describe_models_of_an_old_server_without_details():
+    ups, client = make(fake_upstreams)  # names only, and no /api/ps (404)
+    async with client:
+        assert await ups.describe_models() == [
+            {
+                "name": name,
+                "size": None,
+                "parameter_size": None,
+                "quantization_level": None,
+                "family": None,
+                "capabilities": [],
+                "loaded": False,
+            }
+            for name in ("first-model:latest", "second-model:7b")
+        ]
+
+
+@pytest.mark.parametrize(
+    "ps",
+    [
+        None,
+        httpx.Response(500, text="boom"),
+        httpx.Response(200, json={"unexpected": True}),
+    ],
+)
+async def test_describe_models_when_the_loaded_models_cannot_be_had(ps):
+    ups, client = make(detailed(ps))
+    async with client:
+        models = await ups.describe_models()
+    assert [m["name"] for m in models] == [m["name"] for m in DETAILED_TAGS["models"]]
+    assert [m["loaded"] for m in models] == [False, False]
+    assert models[0]["parameter_size"] == "12B"
+
+
+async def test_describe_models_asks_for_both_lists_at_the_same_time():
+    asked: list[str] = []
+    both = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        if len(asked) == 2:
+            both.set()
+        # Each answer waits until both were asked for, so asking one after the
+        # other would time out here.
+        await asyncio.wait_for(both.wait(), 1)
+        return detailed(httpx.Response(200, json=PS))(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ups = Upstreams(ONE, "http://tts.test", client)
+    async with client:
+        models = await ups.describe_models()
+    assert sorted(asked) == ["/api/ps", "/api/tags"]
+    assert [m["loaded"] for m in models] == [True, False]
+
+
+async def test_list_all_models_with_details_keeps_the_servers_that_answer():
+    ups, client = make(three_servers, servers=THREE)
+    async with client:
+        listings = await ups.list_all_models(details=True)
+    assert list(listings) == list(THREE)
+    assert [m["name"] for m in listings["gpu.test:11434"]] == ["big:70b", "shared:8b"]
+    assert [m["name"] for m in listings["cpu.test:11434"]] == ["shared:8b", "small:1b"]
+    assert all(not m["loaded"] for m in listings["cpu.test:11434"])
     assert isinstance(listings["down.test:11434"], UpstreamError)
 
 

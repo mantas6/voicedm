@@ -16,7 +16,16 @@ const els = {
   closeSettings: $("close-settings"),
   settingsSummary: $("settings-summary"),
   settingsTabs: $("settings-tabs"),
-  model: $("model"),
+  modelName: $("model-name"),
+  modelWhere: $("model-where"),
+  changeModel: $("change-model"),
+  modelDialog: $("model-dialog"),
+  closeModels: $("close-models"),
+  modelFilter: $("model-filter"),
+  modelServer: $("model-server"),
+  modelStatus: $("model-status"),
+  modelProblems: $("model-problems"),
+  modelList: $("model-list"),
   contextSize: $("context-size"),
   keepAlive: $("keep-alive"),
   vadStop: $("vad-stop"),
@@ -77,8 +86,16 @@ const state = {
   session: null, // current session, with messages
   sessions: [],
   // The models of each Ollama server: [{ server, models, error }], in the configured
-  // order; a server that cannot be asked has no models and an `error`.
+  // order; a server that cannot be asked has no models and an `error`. Each model is
+  // { name, size, parameter_size, quantization_level, family, capabilities, loaded }.
   models: [],
+  modelsRequest: 0, // the number of the latest /api/models request
+  modelsLoading: false, // that request is on its way
+  modelsError: null, // why the list could not be had at all
+  // The server shown in the model screen; "" for all of them.
+  modelFilter: "",
+  // A model picked in the model screen and being saved: { sessionId, server, model }.
+  modelPick: null,
   voices: [],
   pc: null,
   mic: null,
@@ -389,12 +406,17 @@ function modelsOf(server) {
   return state.models.find((entry) => entry.server === server) ?? null;
 }
 
+// Whether a server's listing has the model called `name`.
+function hasModel(listing, name) {
+  return listing.models.some((m) => m.name === name);
+}
+
 // The server a session's model runs on, as the server works it out: the stored one
 // while it is configured, else the first server listing the model, else the first.
 function sessionServer(session) {
   const names = servers();
   if (names.includes(session.ollama_server)) return session.ollama_server;
-  const listing = state.models.find((entry) => entry.models.includes(session.model));
+  const listing = state.models.find((entry) => hasModel(entry, session.model));
   return listing?.server ?? names[0] ?? session.ollama_server ?? null;
 }
 
@@ -439,39 +461,261 @@ function fillSelect(select, values, current, label) {
   select.value = current;
 }
 
-// The model picker. With one Ollama server it is a plain list of its models; with
-// several, the models are grouped by server, and a server that cannot be asked shows
-// as a disabled group. Each option also starts with its server's label, as a closed
-// select shows only the option and not its group.
+// -- the model: its row in the Model tab, and the model screen --
+
+// A model's full name, its source ("registry.example/org/") quieter than the rest.
+function modelNameNodes(name) {
+  const short = shortModel(name);
+  const source = name.slice(0, name.length - short.length);
+  return source ? [el("span", "model-source", source), short] : [short];
+}
+
+// What helps to choose a model, in short parts ("12B", "Q4_K_M", "7.3 GB"); what the
+// server did not say is left out.
+function modelFacts(model) {
+  if (!model) return [];
+  const size = model.size ? gigabytes(model.size) : null;
+  return [model.parameter_size, model.quantization_level, size].filter(Boolean);
+}
+
+// The model and server the Model tab shows: a model picked in the model screen while
+// it is being saved, else the session's.
+function shownModel(s) {
+  const pick = state.modelPick?.sessionId === s.id ? state.modelPick : null;
+  return pick ? { server: pick.server, name: pick.model } : { server: sessionServer(s), name: s.model };
+}
+
+// The session's model in the Model tab: its name, its server and details, and
+// whether its server still lists it and can be reached.
 function renderModels(s) {
-  const server = sessionServer(s);
-  if (!manyServers()) {
-    const models = state.models[0]?.models ?? [];
-    const values = models.map((model) => modelKey(server, model));
-    fillSelect(els.model, values, modelKey(server, s.model), (key) => shortModel(JSON.parse(key)[1]));
-    return;
+  const { server, name } = shownModel(s);
+  const listing = modelsOf(server);
+  const model = listing?.models.find((m) => m.name === name) ?? null;
+  els.modelName.replaceChildren(...modelNameNodes(name));
+  const parts = [server ? (serverLabel(server) ?? server) : null, ...modelFacts(model)];
+  if (model?.loaded) parts.push("loaded");
+  els.modelWhere.replaceChildren(parts.filter(Boolean).join(" · "));
+  let problem = null;
+  if (listing?.error) problem = "Its server cannot be reached right now.";
+  else if (listing && !model) {
+    problem = `Not available ${manyServers() ? `on ${server}` : "in Ollama"}. Pick another.`;
   }
-  els.model.replaceChildren();
-  for (const { server: name, models, error } of state.models) {
-    const group = el("optgroup");
-    const label = serverLabel(name);
-    group.label = error ? `${label} (not reachable)` : label;
-    group.disabled = Boolean(error);
-    const own = name === server && !models.includes(s.model);
-    for (const model of own ? [s.model, ...models] : models) {
-      const option = el("option", "", modelLabel(name, model));
-      option.value = modelKey(name, model);
-      if (own && model === s.model && !error) option.textContent += " (not available)";
-      group.append(option);
-    }
-    if (!group.children.length) {
-      const empty = el("option", "", error ? "Not reachable" : "No models installed");
-      empty.disabled = true;
-      group.append(empty);
-    }
-    els.model.append(group);
+  if (problem) els.modelWhere.append(el("span", "model-missing", problem));
+  if (els.modelDialog.open) renderModelScreen();
+}
+
+// The model screen: a dialog over Settings listing the models of one server or of all
+// of them, as a list box. The session's model is the selected option; arrow keys,
+// Home, End and the first letters of a name move through the list, and Enter, Space,
+// a click or a tap choose a model, which is saved at once and closes the screen.
+function openModels() {
+  if (!state.session) return;
+  state.modelFilter = manyServers() ? (sessionServer(state.session) ?? "") : "";
+  renderModelScreen({ reveal: true });
+  els.modelDialog.showModal();
+  const option = activeOption();
+  if (option) {
+    option.focus({ preventScroll: true });
+    revealOption(selectedOption() ?? option, "center");
   }
-  els.model.value = modelKey(server, s.model);
+  // Models come and go and are loaded and unloaded: ask again, showing the last
+  // list until the answer comes.
+  loadModels();
+}
+
+function modelOptions() {
+  return [...els.modelList.querySelectorAll('[role="option"]')];
+}
+
+function activeOption() {
+  return els.modelList.querySelector('[role="option"][tabindex="0"]');
+}
+
+function selectedOption() {
+  return els.modelList.querySelector('[role="option"][aria-selected="true"]');
+}
+
+// Only one option is in the Tab order: the one last moved to.
+function activateOption(option) {
+  for (const other of modelOptions()) other.tabIndex = other === option ? 0 : -1;
+}
+
+function focusOption(option) {
+  activateOption(option);
+  option.focus({ preventScroll: true });
+  revealOption(option, "nearest");
+}
+
+function revealOption(option, block) {
+  option.scrollIntoView({ block });
+}
+
+function modelsByName(models) {
+  const order = (a, b) =>
+    shortModel(a.name).localeCompare(shortModel(b.name), undefined, { numeric: true });
+  return [...models].sort(order);
+}
+
+const CHECK_ICON =
+  '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M5 12.5l4.5 4.5L19 7.5" ' +
+  'fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" ' +
+  'stroke-linejoin="round"/></svg>';
+
+function modelOption(server, model, current, withServer) {
+  const option = el("li", "model-option");
+  option.setAttribute("role", "option");
+  option.setAttribute("aria-selected", String(current));
+  option.tabIndex = -1;
+  option.dataset.key = modelKey(server, model.name);
+  const check = el("span", "model-check");
+  check.setAttribute("aria-hidden", "true");
+  check.innerHTML = CHECK_ICON;
+  const facts = [withServer ? serverLabel(server) : null, ...modelFacts(model)].filter(Boolean);
+  const marks = [];
+  if (current) marks.push(["current", "current"]);
+  if (model.loaded) marks.push(["loaded", "loaded"]);
+  if (model.capabilities.includes("thinking")) marks.push(["reasoning", "reasoning"]);
+  const name = el("span", "model-name");
+  name.append(...modelNameNodes(model.name));
+  const text = el("span", "model-text");
+  text.append(name);
+  if (facts.length || marks.length) {
+    const line = el("span", "model-facts");
+    if (facts.length) line.append(el("span", null, facts.join(" · ")));
+    for (const [kind, label] of marks) line.append(el("span", `model-mark ${kind}`, label));
+    text.append(line);
+  }
+  option.append(check, text);
+  // Read as one line, with pauses between the parts.
+  option.setAttribute("aria-label", [model.name, ...facts, ...marks.map((m) => m[1])].join(", "));
+  return option;
+}
+
+// What the list area says instead of models: a server that cannot be asked, one
+// without models, or no answer at all.
+function modelProblems(shown, many) {
+  const problems = [];
+  if (!state.models.length) {
+    const text = state.modelsError
+      ? `Cannot list the models: ${state.modelsError}`
+      : "Checking the servers…";
+    problems.push(el("p", `model-problem${state.modelsError ? " error" : ""}`, text));
+  }
+  for (const { server, models, error } of shown) {
+    if (error) {
+      problems.push(el("p", "model-problem error", error));
+    } else if (!models.length) {
+      const text = many ? `${serverLabel(server)} has no models installed.` : "Ollama has no models installed.";
+      problems.push(el("p", "model-problem", text));
+    }
+  }
+  return problems;
+}
+
+// Draw the filter and the list again. The option moved to, the focus and the
+// scroll position stay where they were, unless `reveal` asks to show the session's
+// model (when the screen opens or another server is picked).
+function renderModelScreen({ reveal = false } = {}) {
+  const s = state.session;
+  if (!s) return;
+  const many = manyServers();
+  if (!many || !modelsOf(state.modelFilter)) state.modelFilter = "";
+  els.modelFilter.hidden = !many;
+  els.modelServer.replaceChildren(
+    new Option("All servers", ""),
+    ...state.models.map(({ server, error }) => {
+      const label = serverLabel(server) ?? server;
+      return new Option(error ? `${label} (not reachable)` : label, server);
+    }),
+  );
+  els.modelServer.value = state.modelFilter;
+  const shown = state.modelFilter ? [modelsOf(state.modelFilter)] : state.models;
+  els.modelProblems.replaceChildren(...modelProblems(shown, many));
+
+  const scroller = els.modelList.parentElement;
+  const top = scroller.scrollTop;
+  const focused = els.modelList.contains(document.activeElement)
+    ? document.activeElement.dataset.key
+    : null;
+  const before = focused ?? activeOption()?.dataset.key;
+  const { server, name } = shownModel(s);
+  const current = modelKey(server, name);
+  const options = shown.flatMap((entry) =>
+    modelsByName(entry.models).map((model) => {
+      const key = modelKey(entry.server, model.name);
+      return modelOption(entry.server, model, key === current, many && !state.modelFilter);
+    }),
+  );
+  els.modelList.replaceChildren(...options);
+  els.modelList.hidden = !options.length;
+  const byKey = (key) => options.find((option) => option.dataset.key === key);
+  const next = (reveal ? null : byKey(before)) ?? byKey(current) ?? options[0];
+  if (next) next.tabIndex = 0;
+  if (focused && next) next.focus({ preventScroll: true });
+  scroller.scrollTop = reveal ? 0 : top;
+  if (reveal && next && els.modelDialog.open) revealOption(next, "center");
+  renderModelStatus();
+}
+
+function renderModelStatus() {
+  els.modelStatus.textContent = state.modelsLoading && els.modelDialog.open ? "Checking…" : "";
+}
+
+// Typed letters go to the next model whose name starts with them.
+const typeahead = { text: "", timer: null };
+
+function modelListKey(event) {
+  const option = event.target.closest('[role="option"]');
+  if (!option) return;
+  const options = modelOptions();
+  const at = options.indexOf(option);
+  const last = options.length - 1;
+  const moves = {
+    ArrowDown: at + 1,
+    ArrowUp: at - 1,
+    Home: 0,
+    End: last,
+    PageDown: at + 10,
+    PageUp: at - 10,
+  };
+  const to = moves[event.key];
+  if (to !== undefined) {
+    event.preventDefault();
+    focusOption(options[Math.max(0, Math.min(last, to))]);
+  } else if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    pickModel(option);
+  } else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    clearTimeout(typeahead.timer);
+    typeahead.text += event.key.toLowerCase();
+    typeahead.timer = setTimeout(() => (typeahead.text = ""), 700);
+    // A first letter looks from the next model on, so pressing it again goes on.
+    const from = typeahead.text.length === 1 ? at + 1 : at;
+    const match = [...options.slice(from), ...options.slice(0, from)].find((o) =>
+      shortModel(JSON.parse(o.dataset.key)[1]).toLowerCase().startsWith(typeahead.text),
+    );
+    if (match) {
+      event.preventDefault();
+      focusOption(match);
+    }
+  }
+}
+
+// A model chosen in the screen: saved at once, as any other setting. The Model tab
+// shows it while it is being saved, and the session's model again if that fails.
+async function pickModel(option) {
+  const [server, model] = JSON.parse(option.dataset.key);
+  const s = state.session;
+  els.modelDialog.close();
+  if (!s) return;
+  const shown = shownModel(s);
+  if (server === shown.server && model === shown.name) return;
+  const pick = { sessionId: s.id, server, model };
+  state.modelPick = pick;
+  renderModels(s);
+  await patchSession({ model, ollama_server: server });
+  if (state.modelPick === pick) state.modelPick = null;
+  if (state.session) renderModels(state.session);
 }
 
 function renderSettings() {
@@ -543,7 +787,7 @@ function renderSettingsNotice() {
   const s = state.session;
   const missing = [];
   const listing = modelsOf(sessionServer(s));
-  if (listing && !listing.error && listing.models.length && !listing.models.includes(s.model)) {
+  if (listing && !listing.error && listing.models.length && !hasModel(listing, s.model)) {
     const where = manyServers() ? `on ${listing.server}` : "in Ollama";
     missing.push(`model “${shortModel(s.model)}” is not installed ${where}`);
   }
@@ -1803,8 +2047,15 @@ function renderAvailability() {
 }
 
 async function loadModels() {
+  // A slower, older answer must not replace a newer one.
+  const request = ++state.modelsRequest;
+  state.modelsLoading = true;
+  renderModelStatus();
   try {
-    state.models = await api("GET", "/api/models");
+    const models = await api("GET", "/api/models");
+    if (request !== state.modelsRequest) return;
+    state.models = models;
+    state.modelsError = null;
     const answered = state.models.filter((entry) => !entry.error);
     if (!answered.length) {
       // No server could be asked: say why (each one names its server when several).
@@ -1819,9 +2070,13 @@ async function loadModels() {
       );
     }
   } catch (err) {
+    if (request !== state.modelsRequest) return;
     state.models = [];
+    state.modelsError = err.message;
     setNotice("models", "warn", `Cannot list the models: ${err.message}`);
   }
+  state.modelsLoading = false;
+  renderModelStatus();
   if (state.session) renderSettings();
 }
 
@@ -1861,9 +2116,31 @@ els.newSession.addEventListener("click", newSession);
 els.menu.addEventListener("click", openDrawer);
 els.scrim.addEventListener("click", closeDrawer);
 
-els.model.addEventListener("change", () => {
-  const [server, model] = JSON.parse(els.model.value);
-  patchSession({ model, ollama_server: server });
+els.changeModel.addEventListener("click", openModels);
+els.closeModels.addEventListener("click", () => els.modelDialog.close());
+els.modelDialog.addEventListener("close", () => {
+  if (els.settings.open) els.changeModel.focus();
+});
+els.modelServer.addEventListener("change", () => {
+  state.modelFilter = els.modelServer.value;
+  renderModelScreen({ reveal: true });
+});
+els.modelList.addEventListener("keydown", modelListKey);
+els.modelList.addEventListener("click", (event) => {
+  const option = event.target.closest('[role="option"]');
+  if (option) pickModel(option);
+});
+els.modelList.addEventListener("focusin", (event) => {
+  if (event.target.matches('[role="option"]')) activateOption(event.target);
+});
+// A press on the backdrop closes it, as for the settings.
+let modelsPressedOutside = false;
+els.modelDialog.addEventListener("pointerdown", (event) => {
+  modelsPressedOutside = event.target === els.modelDialog;
+});
+els.modelDialog.addEventListener("click", (event) => {
+  if (modelsPressedOutside && event.target === els.modelDialog) els.modelDialog.close();
+  modelsPressedOutside = false;
 });
 els.voice.addEventListener("change", () => patchSession({ voice: els.voice.value }));
 els.contextSize.addEventListener("change", () =>

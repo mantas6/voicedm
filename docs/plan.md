@@ -46,7 +46,7 @@ External services, all reached over HTTP and configured by URL:
 
 | Service | API used | Notes |
 |---|---|---|
-| Ollama | `/api/chat` (streamed replies, and summaries), `/api/generate` (warm-up, unload), `/api/ps` (context size loaded, models to unload), `/api/tags` | Native API only: the OpenAI-compatible one ignores the context size. One or more servers (see Several Ollama servers). May run on CPU only; prompt prefix caching matters a lot (see Memory). |
+| Ollama | `/api/chat` (streamed replies, and summaries), `/api/generate` (warm-up, unload), `/api/ps` (context size loaded, models to unload, which models are loaded), `/api/tags` (the models and their details) | Native API only: the OpenAI-compatible one ignores the context size. One or more servers (see Several Ollama servers). May run on CPU only; prompt prefix caching matters a lot (see Memory). |
 | Chatterbox TTS Server | `/v1/audio/speech`, `/v1/audio/voices` | OpenAI-style endpoint, but returns `wav`/`mp3`/`opus`, not raw PCM. May stop when idle, so the first request can take tens of seconds. |
 
 Speech-to-text runs inside the voicedm process.
@@ -198,7 +198,15 @@ system prompt, silence timer and whether actions are voiced as sounds (below). T
 
 The model list comes from each Ollama server's `/api/tags` and the voice list from
 Chatterbox `/v1/audio/voices`. Both are proxied by the server so the browser only talks
-to voicedm.
+to voicedm. For each model the list has what `/api/tags` says that helps to choose
+one: its size on disk, its parameter size and quantisation (`details.parameter_size`,
+`details.quantization_level`), its family and its capabilities (a recent Ollama lists
+`thinking` for a model that can reason); a value Ollama does not send is null, and
+capabilities are empty from an Ollama too old to report them. It also marks each model
+that is loaded right now, from the same server's `/api/ps`, asked at the same time
+(with a 3-second timeout). When `/api/ps` fails, no model is marked and the list still
+stands. Checking a model sent in a `PATCH` and finding a session's server use the
+names alone, from `/api/tags`.
 
 A new session copies the settings of a session named in the request (the page sends the
 one it shows), else of the most recently used session, including the Ollama server its
@@ -362,7 +370,7 @@ startup.
 
 - `GET /api/models` lists the models grouped by server, in the configured order. A
   server that cannot be asked is listed with no models and the reason, so one server
-  being down never hides the others' models.
+  being down never hides the others' models. The servers are asked at the same time.
 - A session stores its model and the server it was picked from (`ollama_server`). A
   session without one (from before this existed, or after a `PATCH` that sent a model
   alone) or whose server is no longer configured is resolved when it is used: the first
@@ -601,7 +609,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/` | Page (static files; the browser re-checks them on every load, so an update shows up at once) |
-| `GET` | `/api/models` | Installed models of each Ollama server: `[{"server": name, "models": [...], "error": null or reason}]` |
+| `GET` | `/api/models` | Installed models of each Ollama server: `[{"server": name, "models": [{"name", "size", "parameter_size", "quantization_level", "family", "capabilities", "loaded"}], "error": null or reason}]` (`size` in bytes, null when unknown, as are the three texts; `capabilities` a list, empty when unknown; see "Settings and mid-call changes") |
 | `GET` | `/api/voices` | Chatterbox voices |
 | `GET` | `/api/sessions` | List sessions |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
@@ -661,7 +669,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   screens), and Done, Escape or a tap beside it closes it. On a phone it is a sheet
   from the bottom; on a wider screen a centred dialog. It is closed when the page
   loads and can be used during a call. Its controls are in four tabs under the
-  heading: Prompt (the system prompt and the saved prompts), Model (model, context
+  heading: Prompt (the system prompt and the saved prompts), Model (the model, context
   size, keep-alive), Speech (voice, "voice actions as sounds", speech recognition, the
   pause that ends what you said, "When you say nothing") and Memory (the unload button
   and the memory in use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
@@ -674,14 +682,42 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   note shows under the tabs. Every control applies at once; the system prompt is
   stored when the field loses focus, its tab is left or the panel closes, if it
   changed. Text that could not be stored stays in the field, with the reason, and is
-  tried again the next time. With several Ollama servers the model list is grouped by
-  server (a server that is down shows as a disabled group), and the server comes first
-  wherever the session's model is named: each option and the settings summary read
-  `server · model` (the summary then adds `· voice`), so the closed picker shows the
-  server too. The server is shown by its host without the port (`gpu.example.lan`), or
-  as host and port for servers that share a host; group headings use the same label,
-  while warnings use the full name. With one server there is no label. The context
-  size is a select (4k to 128k) under the model, with a hint that larger sizes need
+  tried again the next time. With several Ollama servers the server comes first in the
+  settings summary: `server · model · voice`. The server is shown by its host without
+  the port (`gpu.example.lan`), or as host and port for servers that share a host;
+  warnings use the full name. With one server the summary has no server label.
+- The model, at the top of the Model tab: a row with the session's model (the name,
+  with a registry or organisation part in front of it quieter than the rest) and under
+  it its server, parameter size, quantisation, size on disk and "loaded" when the
+  server holds it now, and a Change button that opens the model screen. A model that
+  its server no longer lists says "Not available on" the server (or "in Ollama" with
+  one server), and one on a server that cannot be reached says so, both in the warning
+  colour, as the notice above the call controls does. While a model picked in the
+  screen is being saved, the row shows that one.
+- The model screen: a second dialog over Settings, built and closed as the others
+  (a centred dialog, a sheet from the bottom on a phone; Cancel, Escape or a tap
+  beside it closes it without a change and puts the focus back on Change). It keeps
+  one height whatever it lists, and the list scrolls inside it. At the top, a Server
+  select: "All servers" and each configured server in the configured order (a server
+  that is down reads "(not reachable)"); it opens on the server of the session's model
+  and is hidden when only one server is configured. Below it, the list of models of
+  the server picked, sorted by name (without the registry part, numbers in number
+  order). Each row has the model's name and, smaller, its server (with "All servers"
+  only), parameter size, quantisation and size on disk, and marks for "current",
+  "loaded" and "reasoning" (the model can think, from its capabilities); what the
+  server did not say is left out. The session's model is marked with a check and a
+  tint and is scrolled into view when the screen opens. Above the list, a server
+  that cannot be reached gives its reason in red, and one without models says so.
+  The list is asked for again each time the screen opens ("Checking…" in its heading
+  meanwhile); the last list stays shown until the answer comes. The list is a
+  `listbox` of `option`s with the session's model selected: Up and Down move, Home
+  and End go to the first and last, Page Up and Page Down by ten, and typed letters to
+  the next model whose name starts with them; only the option moved to is in the Tab
+  order. Enter, Space, a click or a tap choose the model: it is saved at once with the
+  same `PATCH` as any setting (so the model left is unloaded, and the note under the
+  tabs says "Saved." or why not), and the screen closes with the focus back on Change.
+  Rows are at least 44 pixels tall, 52 on a phone.
+- The context size is a select (4k to 128k) under the model, with a hint that larger sizes need
   more memory and are slower and that a change reloads the model; on a wider screen
   the hint sits beside the select. Under it, "Keep the model loaded" (5 minutes, 30
   minutes, 2 hours, 8 hours, no limit) with the note that the model and its cache stay
@@ -953,7 +989,7 @@ service to a faster host; only the URLs change.
 
 | Risk | Mitigation |
 |---|---|
-| CPU-only LLM is too slow for natural conversation | Model picker to try smaller or more quantised models; keep the prompt prefix cached; speak sentence by sentence. |
+| CPU-only LLM is too slow for natural conversation | Model screen to try smaller or more quantised models; keep the prompt prefix cached; speak sentence by sentence. |
 | faster-whisper too slow on a small CPU | Smaller model, or run the service on a faster host. |
 | TTS server cold start (container stopped when idle) | Warm-up on call connect, long TTS timeout, "warming up" state in the UI. |
 | Packaging binary Python wheels with Nix | uv2nix fix-ups; fallback to `uv sync` at service start. |

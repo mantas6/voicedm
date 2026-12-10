@@ -467,11 +467,12 @@ def create_app(
 
     @app.get("/api/models")
     async def models(request: Request) -> list[dict]:
-        """The models of each Ollama server, in the configured order. A server that
-        cannot be asked is listed with no models and the reason, so the others stay
-        usable."""
+        """The models of each Ollama server, in the configured order, each with what
+        helps to choose one and whether it is loaded (see ``Upstreams.describe_models``).
+        A server that cannot be asked is listed with no models and the reason, so the
+        others stay usable."""
         upstreams = upstreams_of(request)
-        listings = await upstreams.list_all_models()
+        listings = await upstreams.list_all_models(details=True)
         return [
             {"server": name, "models": [], "error": explain(listing, upstreams.service(name))}
             if isinstance(listing, UpstreamError)

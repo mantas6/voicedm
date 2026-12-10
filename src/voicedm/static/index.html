@@ -112,9 +112,18 @@
         </div>
         <div id="panel-model" class="settings-body" role="tabpanel"
              aria-labelledby="tab-model" hidden>
-          <label>Model
-            <select id="model"></select>
-          </label>
+          <div class="wide model-field" role="group" aria-labelledby="model-label">
+            <span id="model-label" class="field-label">Model</span>
+            <div class="model-row">
+              <div id="model-current" class="model-current">
+                <span id="model-name" class="model-name"></span>
+                <small id="model-where" class="model-where"></small>
+              </div>
+              <button id="change-model" type="button" class="button"
+                      aria-haspopup="dialog" aria-controls="model-dialog"
+                      aria-label="Change model" aria-describedby="model-current">Change</button>
+            </div>
+          </div>
           <div class="wide size-field">
             <label for="context-size">Context size</label>
             <div class="size-row">
@@ -220,6 +229,26 @@
             <small class="memory-hint">Ollama does not say how much memory its own machine
               has, so for an Ollama server only the models it holds are shown.</small>
           </section>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="model-dialog" class="settings model-dialog" aria-labelledby="model-heading">
+      <div class="settings-frame">
+        <header class="settings-head">
+          <h2 id="model-heading">Choose a model</h2>
+          <p id="model-status" class="model-status" role="status"></p>
+          <button id="close-models" type="button" class="button">Cancel</button>
+        </header>
+        <div id="model-filter" class="model-filter">
+          <label for="model-server">Server</label>
+          <select id="model-server"></select>
+        </div>
+        <div class="model-body">
+          <div id="model-problems" class="model-problems"></div>
+          <ul id="model-list" class="model-list" role="listbox" aria-labelledby="model-heading"
+              aria-describedby="model-keys"></ul>
+          <p id="model-keys" hidden>Arrow keys move through the models; Enter or Space
+            chooses one.</p>
         </div>
       </div>
     </dialog>
