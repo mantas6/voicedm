@@ -443,8 +443,9 @@ textarea {
   color: var(--muted);
 }
 
+/* The field has its tab to itself: room for a line or two more than the default. */
 #sound-tag-prompt {
-  min-height: 8.5rem;
+  min-height: 10rem;
 }
 
 .sound-tag-row {
@@ -960,19 +961,31 @@ textarea {
     padding-right: calc(0.75rem + env(safe-area-inset-right));
   }
 
-  /* The four tabs share the width evenly, each a comfortable target. */
+  /* The tabs share the width evenly, each a comfortable target. On a screen too
+     narrow for all their names the row scrolls sideways instead, with no scroll bar;
+     the line under the row is a shadow, so the selected tab's mark still covers it
+     without the row scrolling up and down by a pixel. */
   .settings-tabs {
     gap: 0;
-    padding: 0 calc(0.25rem + env(safe-area-inset-right)) 0
+    padding: 0 calc(0.25rem + env(safe-area-inset-right)) 1px
       calc(0.25rem + env(safe-area-inset-left));
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    border-bottom: 0;
+    box-shadow: inset 0 -1px var(--border);
+  }
+
+  .settings-tabs::-webkit-scrollbar {
+    display: none;
   }
 
   .settings-tab {
-    flex: 1 1 0;
+    flex: 1 0 0;
+    min-width: max-content;
     min-height: 48px;
-    padding: 0 0.25rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    padding: 0 0.6rem;
   }
 
   .size-row {
@@ -985,7 +998,7 @@ textarea {
   }
 
   #sound-tag-prompt {
-    min-height: 12.5rem;
+    min-height: 14rem;
   }
 
   .settings-body {

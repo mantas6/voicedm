@@ -757,19 +757,21 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   button in the top bar opens it (with the model and voice as its summary on wider
   screens), and Done, Escape or a tap beside it closes it. On a phone it is a sheet
   from the bottom; on a wider screen a centred dialog. It is closed when the page
-  loads and can be used during a call. Its controls are in four tabs under the
+  loads and can be used during a call. Its controls are in five tabs under the
   heading: Prompt (the system prompt and the saved prompts), Model (the model, context
-  size, keep-alive, reasoning), Speech (voice, "voice actions as sounds", "ask the
-  model for sound tags" with its instruction in a text field under it, speech
-  recognition, the pause that ends what you said, "When you say nothing") and Memory
+  size, keep-alive, reasoning), Speech (voice, speech recognition, the pause that ends
+  what you said, "When you say nothing"), Sounds ("voice actions as sounds", "ask the
+  model for sound tags" with its instruction in a text field under it) and Memory
   (the unload button and the memory in use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
   and right arrows move between them (round the ends), Home and End go to the first
   and last, and only the selected tab is in the Tab order. Settings opens on the tab
   used last, remembered in `localStorage` (if storage is blocked, only until the page
   is loaded again). The tab row stays in place while a tab's content scrolls, and the
   dialog keeps one height whichever tab is shown (the full sheet on a phone, where the
-  four tabs share the width), so the row does not move under a finger. The outcome
-  note shows under the tabs. Every control applies at once; the system prompt is
+  tabs share the width), so the row does not move under a finger. On a phone too
+  narrow for all five names the row scrolls sideways instead (no scroll bar, no
+  smaller text, no second row), and the tab shown is scrolled into sight, also when
+  Settings opens on it. The outcome note shows under the tabs. Every control applies at once; the system prompt is
   stored when the field loses focus, its tab is left or the panel closes, if it
   changed, and so is the sound tag instruction. That field stays editable while its
   checkbox is off, shown dashed and dimmed with a line under it saying whether it is

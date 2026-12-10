@@ -55,8 +55,8 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   asked. Summaries are asked not to reason only when it is Off. A model that cannot
   take the setting gets the request again without it, and the page says so. A change
   applies from the next reply.
-- Settings is a dialog with four tabs: Prompt, Model, Speech and Memory; it opens on
-  the tab used last.
+- Settings is a dialog with five tabs: Prompt, Model, Speech, Sounds and Memory; it
+  opens on the tab used last.
 - The Memory tab of Settings shows the memory in use: each Ollama server's loaded
   models (memory held, how much of it on the graphics card, context size, time until
   unloaded) with a total, and the RAM of the machine voicedm runs on and of voicedm
@@ -90,7 +90,7 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   speaking, the model is told you said nothing for a while and answers that. The
   transcript shows it as a quiet note, and it never becomes the session's title.
   After three in a row it waits until you speak again. A change applies at once.
-- Two separate settings in the Speech tab let the bot make sounds such as a laugh or
+- Two separate settings in the Sounds tab let the bot make sounds such as a laugh or
   a sigh with Chatterbox's Turbo model, which performs nine tags such as `[laugh]`
   and reads any other bracket text aloud. "Voice actions as sounds" turns actions the
   model writes unasked, like `*laughs*`, into those tags. "Ask the model for sound

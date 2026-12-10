@@ -1174,12 +1174,22 @@ function showSettingsTab(name, { focus = false } = {}) {
     $(tab.getAttribute("aria-controls")).hidden = !selected;
   }
   if (focus) shown.focus();
+  revealSettingsTab(shown);
   try {
     localStorage.setItem(SETTINGS_TAB_KEY, shown.dataset.tab);
   } catch {
     // Not remembered; nothing else changes.
   }
   watchMemory();
+}
+
+// On a narrow screen the tab row scrolls sideways; the tab shown is scrolled fully
+// into sight, also when Settings opens on a tab at the far end.
+function revealSettingsTab(tab) {
+  const row = els.settingsTabs.getBoundingClientRect();
+  const { left, right } = tab.getBoundingClientRect();
+  if (left < row.left) els.settingsTabs.scrollLeft -= row.left - left;
+  else if (right > row.right) els.settingsTabs.scrollLeft += right - row.right;
 }
 
 // A tab picked by a press or a key; picking the tab shown changes nothing.
@@ -1193,7 +1203,7 @@ function pickSettingsTab(name) {
   // A field hidden with its tab is not always left with a blur; store the prompt as
   // if it was.
   if (left === "prompt") savePrompt();
-  if (left === "speech") saveSoundTagPrompt();
+  if (left === "sounds") saveSoundTagPrompt();
 }
 
 // -- unloading models --
