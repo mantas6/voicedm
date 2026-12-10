@@ -38,6 +38,11 @@ const els = {
   refreshMemory: $("refresh-memory"),
   voice: $("voice"),
   expressions: $("expressions"),
+  soundTags: $("sound-tags"),
+  soundTagField: $("sound-tag-field"),
+  soundTagPrompt: $("sound-tag-prompt"),
+  resetSoundTags: $("reset-sound-tags"),
+  soundTagState: $("sound-tag-state"),
   reasoning: $("reasoning"),
   prompt: $("system-prompt"),
   savedPrompt: $("saved-prompt"),
@@ -125,6 +130,10 @@ const state = {
   // the field even when the session is shown again, so a failed save loses nothing.
   promptDraft: null,
   promptSaving: null, // the prompt changes being sent to the server, as JSON
+  // The same for the instruction added for sound tags: { sessionId, text }, and the
+  // text being sent.
+  soundTagDraft: null,
+  soundTagSaving: null,
   prompts: [], // the saved prompts, by name: [{ id, name, text, ... }]
   promptsLoaded: false, // whether `prompts` came from the server
   // The saved prompt the session's text belongs to: { sessionId, id }, id null for
@@ -730,6 +739,9 @@ function renderSettings() {
   els.silenceTimeout.value = String(s.silence_timeout);
   els.reasoning.value = s.reasoning;
   els.expressions.checked = s.expressions;
+  els.soundTags.checked = s.sound_tags;
+  if (document.activeElement !== els.soundTagPrompt) els.soundTagPrompt.value = soundTagText(s);
+  renderSoundTagField();
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   renderSavedPrompts();
   const model = modelLabel(sessionServer(s), s.model);
@@ -765,6 +777,27 @@ function renderSttEngine(s) {
 function promptText(session) {
   const draft = state.promptDraft;
   return draft?.sessionId === session.id ? draft.text : session.system_prompt;
+}
+
+// The text for the sound tag field: what was typed and not stored yet, else the
+// instruction the session uses (its own, or the built-in one).
+function soundTagText(session) {
+  const draft = state.soundTagDraft;
+  return draft?.sessionId === session.id ? draft.text : session.sound_tag_prompt_effective;
+}
+
+// The field can be read and edited while the option is off, but looks inactive and
+// says so; Reset is offered while the text is not the built-in one.
+function renderSoundTagField() {
+  const s = state.session;
+  const on = s.sound_tags;
+  const own = els.soundTagPrompt.value.trim() !== s.sound_tag_prompt_default;
+  els.soundTagField.classList.toggle("inactive", !on);
+  els.resetSoundTags.disabled = !own;
+  const which = own ? "Your own text" : "The default text";
+  els.soundTagState.textContent = on
+    ? `${which}; used from the next reply.`
+    : `${which}; not used while the option is off.`;
 }
 
 // The outcome of the last change if there is one, else a reminder during a call.
@@ -887,6 +920,39 @@ async function savePrompt() {
       true,
     );
   }
+}
+
+// Store the instruction for sound tags as typed, if it differs from the one in use.
+// Called as for the system prompt: when the field loses focus, its tab is left or the
+// panel closes. Empty text, or the built-in one, is stored as "use the built-in one".
+async function saveSoundTagPrompt() {
+  const session = state.session;
+  if (!session) return;
+  const text = els.soundTagPrompt.value;
+  if (text.trim() === session.sound_tag_prompt_effective) {
+    if (state.soundTagDraft?.sessionId === session.id) state.soundTagDraft = null;
+    return;
+  }
+  if (text === state.soundTagSaving) return;
+  state.soundTagDraft = { sessionId: session.id, text };
+  state.soundTagSaving = text;
+  const saved = await patchSession({ sound_tag_prompt: text });
+  state.soundTagSaving = null;
+  if (saved && state.soundTagDraft?.text === text) {
+    state.soundTagDraft = null;
+    renderSettings();
+  } else if (!saved && state.soundTagDraft?.text === text) {
+    setSettingsNote(
+      `${els.settingsNote.textContent.replace(/[.\s]*$/, ".")} Your text is kept and saved when you leave the field or close Settings.`,
+      true,
+    );
+  }
+}
+
+function resetSoundTagPrompt() {
+  els.soundTagPrompt.value = state.session.sound_tag_prompt_default;
+  renderSoundTagField();
+  saveSoundTagPrompt();
 }
 
 // -- saved prompts --
@@ -1068,7 +1134,10 @@ function openSettings() {
   loadPrompts(); // they may have been changed on another device
   // An outcome from the last time the panel was open is old news, unless the
   // prompt typed then is still not stored.
-  if (state.promptDraft?.sessionId !== state.session?.id) setSettingsNote(null);
+  const unsaved = [state.promptDraft, state.soundTagDraft].some(
+    (draft) => draft && draft.sessionId === state.session?.id,
+  );
+  if (!unsaved) setSettingsNote(null);
   state.naming = null;
   setPromptNote(null);
   if (!state.unloading) setUnloadNote(null);
@@ -1124,6 +1193,7 @@ function pickSettingsTab(name) {
   // A field hidden with its tab is not always left with a blur; store the prompt as
   // if it was.
   if (left === "prompt") savePrompt();
+  if (left === "speech") saveSoundTagPrompt();
 }
 
 // -- unloading models --
@@ -2164,6 +2234,18 @@ els.refreshMemory.addEventListener("click", refreshMemory);
 els.expressions.addEventListener("change", () =>
   patchSession({ expressions: els.expressions.checked }),
 );
+els.soundTags.addEventListener("change", () => patchSession({ sound_tags: els.soundTags.checked }));
+els.soundTagPrompt.addEventListener("input", () => {
+  if (state.session) {
+    state.soundTagDraft = { sessionId: state.session.id, text: els.soundTagPrompt.value };
+    renderSoundTagField();
+  }
+});
+els.soundTagPrompt.addEventListener("blur", saveSoundTagPrompt);
+els.soundTagPrompt.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) saveSoundTagPrompt();
+});
+els.resetSoundTags.addEventListener("click", resetSoundTagPrompt);
 els.prompt.addEventListener("input", () => {
   if (state.session) state.promptDraft = { sessionId: state.session.id, text: els.prompt.value };
   renderSavedPrompts();
@@ -2183,6 +2265,7 @@ els.prompt.addEventListener("keydown", (event) => {
 els.openSettings.addEventListener("click", openSettings);
 els.closeSettings.addEventListener("click", () => els.settings.close());
 els.settings.addEventListener("close", savePrompt);
+els.settings.addEventListener("close", saveSoundTagPrompt);
 els.settings.addEventListener("close", watchMemory);
 els.settingsTabs.addEventListener("click", (event) => {
   const tab = event.target.closest('[role="tab"]');

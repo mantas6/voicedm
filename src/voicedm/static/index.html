@@ -180,6 +180,23 @@
                 model.</small>
             </span>
           </label>
+          <label class="wide check">
+            <input id="sound-tags" type="checkbox" aria-controls="sound-tag-field">
+            <span>Ask the model for sound tags
+              <small>When on, the text below is added to the end of the system prompt,
+                and tags the voice cannot perform are fixed or left out before speaking.
+                Separate from the setting above. Needs Chatterbox's Turbo model.</small>
+            </span>
+          </label>
+          <div id="sound-tag-field" class="wide sound-tag-field">
+            <label for="sound-tag-prompt">Added to the system prompt</label>
+            <textarea id="sound-tag-prompt" rows="5" maxlength="2000"
+                      aria-describedby="sound-tag-state"></textarea>
+            <div class="sound-tag-row">
+              <button id="reset-sound-tags" type="button" class="button">Reset to default</button>
+              <small id="sound-tag-state" class="sound-tag-state"></small>
+            </div>
+          </div>
           <div class="wide size-field">
             <label for="stt-engine">Speech recognition</label>
             <div class="size-row">

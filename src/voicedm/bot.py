@@ -62,6 +62,7 @@ from voicedm.memory import (
 )
 from voicedm.ollama_llm import Dropped, OllamaChatLLMService, ThinkOption
 from voicedm.silence import SILENCE_MESSAGE, SilenceTimer
+from voicedm.sound_tags import spoken_system_prompt
 from voicedm.storage import SILENCE, Storage
 from voicedm.stt import (
     PARAKEET_SIZES,
@@ -89,6 +90,9 @@ CONNECT_TIMEOUT = 30.0
 SILENCE_TIMEOUT = 10.0
 # Seconds for a last message to the page to go out before the server ends a call.
 END_MESSAGE_GRACE = 0.3
+# The session settings the system prompt of the replies is put together from (see
+# ``spoken_system_prompt``).
+PROMPT_FIELDS = ("system_prompt", "sound_tags", "sound_tag_prompt")
 
 
 @dataclass
@@ -377,7 +381,9 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     ``ollama_server`` (the Ollama server a newly picked model is on) goes ahead of the
     model, so no request pairs the new model with the old server. A new speech pause
     goes to the user aggregator's voice detection, which applies it as the frame
-    passes, so from the next piece of speech on.
+    passes, so from the next piece of speech on. The system instruction is put
+    together from the system prompt and the sound tag settings that come with it (the
+    call sends all of them when one changes).
     """
     frames: list[Frame] = []
     if "vad_stop_ms" in changes:
@@ -388,7 +394,9 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     if "model" in changes:
         llm["model"] = changes["model"]
     if "system_prompt" in changes:
-        llm["system_instruction"] = changes["system_prompt"]
+        llm["system_instruction"] = spoken_system_prompt(
+            **{name: changes[name] for name in PROMPT_FIELDS if name in changes}
+        )
     if "context_size" in changes:
         llm["context_size"] = changes["context_size"]
     if "keep_alive" in changes:
@@ -543,6 +551,10 @@ class Bot:
         # Whether the model is asked to reason (Ollama's ``think``); a change applies
         # from the next reply, and never reloads the model.
         reasoning = session["reasoning"]
+        # What the system prompt of the replies is made of: the session's prompt and,
+        # when the model is asked for sound tags, the instruction for them. Kept whole,
+        # so a change to one of them puts it together again.
+        prompt = {name: session[name] for name in PROMPT_FIELDS}
         # The speech recogniser is the session's at the start of the call; a change
         # applies from the next call. One the server does not offer (any more) gives
         # way to Whisper.
@@ -558,7 +570,8 @@ class Bot:
             f"Call {pc_id} on session {call.session_id}: model {model} on {server}, context "
             f"{context_size}, kept loaded {keep_alive}s, reasoning {reasoning}, voice "
             f"{voice}, speech pause {vad_stop_ms} ms, speech recognition {engine}, silence timer "
-            f"{f'{silence_timeout}s' if silence_timeout else 'off'}, {len(history)} earlier "
+            f"{f'{silence_timeout}s' if silence_timeout else 'off'}, sound tags "
+            f"{'on' if prompt['sound_tags'] else 'off'}, {len(history)} earlier "
             f"messages, {len(context.messages)} of them after the summary "
             f"({len(session['summary'])} characters)"
         )
@@ -605,14 +618,15 @@ class Bot:
                     model=config.whisper_model, language=Language.EN
                 ),
             )
-        # The system instruction is the session's system prompt plus its summary.
+        # The system instruction is the session's system prompt (with the instruction for
+        # sound tags when they are asked for) plus its summary.
         llm = MemoryLLMService(
             summary=session["summary"],
             upstreams=upstreams,
             server=server,
             settings=MemoryLLMService.Settings(
                 model=model,
-                system_instruction=session["system_prompt"],
+                system_instruction=spoken_system_prompt(**prompt),
                 context_size=context_size,
                 keep_alive=keep_alive,
                 reasoning=reasoning,
@@ -625,6 +639,7 @@ class Bot:
             client=upstreams.client,
             timeout=config.tts_timeout,
             expressions=session["expressions"],
+            sound_tags=session["sound_tags"],
         )
         aggregators = LLMContextAggregatorPair(
             context, user_params=user_aggregator_params(vad_stop_ms)
@@ -752,8 +767,13 @@ class Bot:
             context_size = changes.get("context_size", context_size)
             keep_alive = changes.get("keep_alive", keep_alive)
             reasoning = changes.get("reasoning", reasoning)
+            if changes.keys() & prompt.keys():
+                prompt.update((name, changes[name]) for name in PROMPT_FIELDS if name in changes)
+                changes = {**changes, **prompt}
             if "expressions" in changes:
                 tts.expressions = changes["expressions"]
+            if "sound_tags" in changes:
+                tts.sound_tags = changes["sound_tags"]
             if "silence_timeout" in changes:
                 silence.set_seconds(changes["silence_timeout"])
             frames = settings_frames(changes)

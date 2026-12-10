@@ -428,6 +428,48 @@ textarea {
   line-height: 1.4;
 }
 
+/* -- the instruction for sound tags, under its checkbox; dimmed while that is off -- */
+
+.sound-tag-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-top: -0.3rem;
+  padding-left: 2.05rem;
+}
+
+.sound-tag-field > label {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+#sound-tag-prompt {
+  min-height: 8.5rem;
+}
+
+.sound-tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+}
+
+.sound-tag-row .button {
+  padding: 0.4rem 0.9rem;
+  font-size: 0.9rem;
+}
+
+.sound-tag-state {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.sound-tag-field.inactive textarea {
+  border-style: dashed;
+  background: transparent;
+  color: var(--muted);
+}
+
 /* -- system prompt and saved prompts -- */
 
 /* The prompt has its tab to itself: room for more of it. */
@@ -935,6 +977,15 @@ textarea {
 
   .size-row {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* No indent under the checkbox, and room for the whole default text. */
+  .sound-tag-field {
+    padding-left: 0;
+  }
+
+  #sound-tag-prompt {
+    min-height: 12.5rem;
   }
 
   .settings-body {

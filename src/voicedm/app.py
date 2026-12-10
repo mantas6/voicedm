@@ -54,6 +54,12 @@ from voicedm.config import (
     Config,
 )
 from voicedm.host_memory import host_memory
+from voicedm.sound_tags import (
+    DEFAULT_SOUND_TAG_PROMPT,
+    SOUND_TAG_PROMPT_LENGTH,
+    effective_sound_tag_prompt,
+    stored_sound_tag_prompt,
+)
 from voicedm.storage import NameTaken, Storage
 from voicedm.upstream import CHATTERBOX, UpstreamError, Upstreams, explain
 
@@ -341,8 +347,9 @@ class NewSession(BaseModel):
 
 class SessionPatch(BaseModel):
     """Fields to change. ``None`` defaults are never validated, so an explicit null is
-    rejected (except for ``prompt_id``, where null means none); an empty system prompt
-    is a valid prompt (no system message)."""
+    rejected (except for ``prompt_id``, where null means none, and
+    ``sound_tag_prompt``, where it means the built-in one); an empty system prompt is a
+    valid prompt (no system message)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -371,6 +378,13 @@ class SessionPatch(BaseModel):
     # Whether the model is asked to reason before it answers: "default" (not asked
     # either way), "on" or "off"; one of ``REASONINGS``.
     reasoning: Reasoning = Field(default=None)
+    # Whether the model is asked for Chatterbox's sound tags: the instruction for them
+    # goes at the end of the system prompt, and the tags it writes are cleaned for the
+    # voice. Separate from ``expressions``.
+    sound_tags: StrictBool = Field(default=None)
+    # The session's own instruction for them; null, empty or the built-in text is
+    # stored as null, which stands for the built-in one.
+    sound_tag_prompt: str | None = Field(default=None, max_length=SOUND_TAG_PROMPT_LENGTH)
     # The saved prompt the system prompt was picked from or saved as; null for none.
     # The page keeps it so that it can offer to save the text over that prompt.
     prompt_id: StrictInt | None = None
@@ -453,7 +467,14 @@ def create_app(
         return call if call and call.session_id == session_id else None
 
     def with_call_state(session: dict) -> dict:
-        return {**session, "in_call": active_call(session["id"]) is not None}
+        """A session as the page gets it: whether a call runs on it, and the sound tag
+        instruction in use and the built-in one, for its Reset button."""
+        return {
+            **session,
+            "in_call": active_call(session["id"]) is not None,
+            "sound_tag_prompt_effective": effective_sound_tag_prompt(session["sound_tag_prompt"]),
+            "sound_tag_prompt_default": DEFAULT_SOUND_TAG_PROMPT,
+        }
 
     async def existing_session(request: Request, session_id: int) -> dict:
         session = await store_of(request).get_session(session_id)
@@ -519,13 +540,14 @@ def create_app(
         expressions, context_size, prompt_id = False, DEFAULT_CONTEXT_SIZE, None
         keep_alive, vad_stop_ms = DEFAULT_KEEP_ALIVE, DEFAULT_VAD_STOP_MS
         stt_engine, silence_timeout = DEFAULT_STT_ENGINE, DEFAULT_SILENCE_TIMEOUT
-        reasoning = DEFAULT_REASONING
+        reasoning, sound_tags, sound_tag_text = DEFAULT_REASONING, False, None
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
             server, expressions = source["ollama_server"], source["expressions"]
             context_size, prompt_id = source["context_size"], source["prompt_id"]
             keep_alive, vad_stop_ms = source["keep_alive"], source["vad_stop_ms"]
             silence_timeout, reasoning = source["silence_timeout"], source["reasoning"]
+            sound_tags, sound_tag_text = source["sound_tags"], source["sound_tag_prompt"]
             # A recogniser this server no longer runs is not passed on.
             if source["stt_engine"] in config.stt_engines:
                 stt_engine = source["stt_engine"]
@@ -552,6 +574,8 @@ def create_app(
             stt_engine=stt_engine,
             silence_timeout=silence_timeout,
             reasoning=reasoning,
+            sound_tags=sound_tags,
+            sound_tag_prompt=sound_tag_text,
             prompt_id=prompt_id,
         )
         return {**with_call_state(session), "messages": []}
@@ -588,6 +612,8 @@ def create_app(
             )
         if "model" in changes and server is None:
             changes["ollama_server"] = None
+        if "sound_tag_prompt" in changes:
+            changes["sound_tag_prompt"] = stored_sound_tag_prompt(changes["sound_tag_prompt"])
         problem = None
         if "model" in changes or server is not None:
             problem = await upstreams.check_model(changes.get("model", current["model"]), server)

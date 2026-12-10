@@ -44,6 +44,7 @@ from voicedm.bot import (
 )
 from voicedm.memory import SUMMARY_HEADER, CallMemory, MemoryLLMService, build_context
 from voicedm.ollama_llm import ThinkOption
+from voicedm.sound_tags import DEFAULT_SOUND_TAG_PROMPT, spoken_system_prompt
 from voicedm.storage import Storage
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.upstream import Upstreams
@@ -191,6 +192,7 @@ class Call:
         summarise=None,
         budget: int | None = None,
         tts_status: int = 200,
+        tts_timeout: float = 2,
     ) -> None:
         self.tts_status = tts_status
         self.store = store
@@ -206,7 +208,9 @@ class Call:
             server="ollama.test",
             settings=MemoryLLMService.Settings(
                 model=session["model"],
-                system_instruction=session["system_prompt"],
+                system_instruction=spoken_system_prompt(
+                    session["system_prompt"], session["sound_tags"], session["sound_tag_prompt"]
+                ),
                 context_size=session["context_size"],
                 keep_alive=session["keep_alive"],
                 reasoning=session["reasoning"],
@@ -217,8 +221,9 @@ class Call:
             base_url="http://tts.test",
             voice=session["voice"],
             client=self.http,
-            timeout=2,
+            timeout=tts_timeout,
             expressions=session["expressions"],
+            sound_tags=session["sound_tags"],
         )
         self.context = LLMContext(messages=build_context(session, history))
         self.saved = 0
@@ -703,6 +708,123 @@ async def test_expressions_can_be_switched_during_a_call(store):
         await call.say("Second")
         await call.wait_for_messages(4)
     assert [r["input"].strip() for r in call.tts_requests] == ["*sighs* One.", "[sigh] Two."]
+
+
+# -- sound tags the model is asked for --
+
+TAGGED = ["[Laughs]", " I can't", " believe it.", " [smiles]", " Well done.", " [sigh]"]
+TAGGED_TEXT = "[Laughs] I can't believe it. [smiles] Well done. [sigh]"
+
+
+async def test_sound_tags_are_cleaned_for_the_voice_and_kept_as_written(store):
+    session = await store.create_session("model-a", "Alpha.wav", "Be brief.", sound_tags=True)
+    async with Call(store, session, [], [TAGGED]) as call:
+        await call.say("Tell me")
+        messages = await call.wait_for_messages(2)
+    assert [r["input"].strip() for r in call.tts_requests] == [
+        "[laugh] I can't believe it.",
+        "Well done.",
+        "[sigh]",
+    ]
+    assert messages[1]["content"] == TAGGED_TEXT
+    # The model was asked for them, after the session's own prompt.
+    assert call.ollama.requests[0]["system"] == f"Be brief.\n\n{DEFAULT_SOUND_TAG_PROMPT}"
+
+
+async def test_tags_are_read_as_written_without_the_setting(store):
+    session = await store.create_session("model-a", "Alpha.wav", "Be brief.", expressions=True)
+    async with Call(store, session, [], [TAGGED]) as call:
+        await call.say("Tell me")
+        messages = await call.wait_for_messages(2)
+    assert " ".join(r["input"].strip() for r in call.tts_requests) == TAGGED_TEXT
+    assert messages[1]["content"] == TAGGED_TEXT
+    assert call.ollama.requests[0]["system"] == "Be brief."
+
+
+async def test_a_sentence_with_nothing_left_to_say_is_not_sent(store):
+    session = await store.create_session("model-a", "Alpha.wav", "", sound_tags=True)
+    reply = ["Fine.", " [shrugs].", " [nods]", "\n\n", "Go", " on", "."]
+    async with Call(store, session, [], [reply, ["Next."]]) as call:
+        await call.say("Well?")
+        messages = await call.wait_for_messages(2)
+        # The turn ended properly: the next one is answered.
+        await call.say("And?")
+        messages = await call.wait_for_messages(4)
+    assert [r["input"].strip() for r in call.tts_requests] == ["Fine.", "Go on.", "Next."]
+    # Stored as the sentences went by, the ones left unsaid too.
+    assert messages[1]["content"] == "Fine. [shrugs]. [nods] Go on."
+    assert not messages[1]["interrupted"]
+    assert messages[3]["content"] == "Next."
+
+
+@pytest.mark.parametrize(
+    ("reply", "spoken"),
+    [(["Great", " job!", " [cheers]"], ["Great job!"]), (["[shrugs]."], [])],
+)
+async def test_a_reply_ending_with_nothing_to_say_ends_its_turn_at_once(store, reply, spoken):
+    """Pipecat would wait for the TTS until its stop frame timeout, here a minute, and
+    keep a reply without audio out of the history."""
+    session = await store.create_session("model-a", "Alpha.wav", "", sound_tags=True)
+    async with Call(store, session, [], [reply, ["Next."]], tts_timeout=60) as call:
+        await call.say("I ran")
+        messages = await call.wait_for_messages(2)
+        await call.say("And?")
+        messages = await call.wait_for_messages(4)
+    assert [r["input"].strip() for r in call.tts_requests] == [*spoken, "Next."]
+    assert messages[1]["content"] == "".join(reply)
+    assert not messages[1]["interrupted"]
+
+
+async def test_a_tag_cut_off_by_the_end_of_the_reply_is_not_spoken(store):
+    session = await store.create_session("model-a", "Alpha.wav", "", sound_tags=True)
+    reply = ["Watch", " this.", " [clear", " thro"]
+    async with Call(store, session, [], [reply]) as call:
+        await call.say("Go")
+        messages = await call.wait_for_messages(2)
+    assert [r["input"].strip() for r in call.tts_requests] == ["Watch this."]
+    assert messages[1]["content"] == "Watch this. [clear thro"
+
+
+async def test_with_both_settings_actions_are_converted_then_tags_cleaned(store):
+    session = await store.create_session(
+        "model-a", "Alpha.wav", "", expressions=True, sound_tags=True
+    )
+    reply = ["*sighs*", " [Laughs]", " Fine.", " *smiles*", " [waves]", " Bye."]
+    async with Call(store, session, [], [reply]) as call:
+        await call.say("Hi")
+        messages = await call.wait_for_messages(2)
+    assert [r["input"].strip() for r in call.tts_requests] == [
+        "[sigh] [laugh] Fine.",
+        "*smiles* Bye.",
+    ]
+    assert messages[1]["content"] == "*sighs* [Laughs] Fine. *smiles* [waves] Bye."
+
+
+async def test_sound_tags_can_be_switched_and_changed_during_a_call(store):
+    session = await store.create_session("model-a", "Alpha.wav", "Be brief.", sound_tags=True)
+    replies = [["[laughs] One."], ["[laughs] Two."], ["[laughs] Three."]]
+    async with Call(store, session, [], replies) as call:
+        await call.say("First")
+        await call.wait_for_messages(2)
+        changes = {"system_prompt": "Be brief.", "sound_tags": True, "sound_tag_prompt": "Tags!"}
+        await call.worker.queue_frames(settings_frames(changes))
+        await call.say("Second")
+        await call.wait_for_messages(4)
+        call.tts.sound_tags = False  # as the bot does with the frames below
+        await call.worker.queue_frames(settings_frames({**changes, "sound_tags": False}))
+        await call.say("Third")
+        await call.wait_for_messages(6)
+    systems = [r["system"] for r in call.ollama.requests]
+    assert systems == [
+        f"Be brief.\n\n{DEFAULT_SOUND_TAG_PROMPT}",
+        "Be brief.\n\nTags!",
+        "Be brief.",
+    ]
+    assert [r["input"].strip() for r in call.tts_requests] == [
+        "[laugh] One.",
+        "[laugh] Two.",
+        "[laughs] Three.",
+    ]
 
 
 def test_settings_frames_only_for_changed_services():

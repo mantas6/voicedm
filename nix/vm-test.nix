@@ -208,6 +208,23 @@ pkgs.testers.runNixOSTest {
             f"-d '{{\"reasoning\": \"maybe\"}}' http://server:8780/api/sessions/{created['id']}"
         )
 
+    with subtest("the model is asked for sound tags, with the session's own text"):
+        assert (created["sound_tags"], created["sound_tag_prompt"]) == (False, None), created
+        default = created["sound_tag_prompt_default"]
+        assert "[clear throat]" in default and created["sound_tag_prompt_effective"] == default
+        tagged = send(
+            "PATCH", f"/api/sessions/{created['id']}",
+            {"sound_tags": True, "sound_tag_prompt": "Laugh with [laugh]."},
+        )
+        assert (tagged["sound_tags"], tagged["sound_tag_prompt_effective"]) == (
+            True, "Laugh with [laugh]."
+        ), tagged
+        client.fail(
+            "curl -sf -X PATCH -H 'content-type: application/json' "
+            f"-d '{{\"sound_tag_prompt\": \"{'a' * 2001}\"}}' "
+            f"http://server:8780/api/sessions/{created['id']}"
+        )
+
     with subtest("the page is served"):
         page = client.succeed("curl -sf http://server:8780/")
         assert "<html" in page.lower(), page[:200]
@@ -242,6 +259,7 @@ pkgs.testers.runNixOSTest {
         server.succeed("journalctl -u voicedm | grep -q 'speech pause 800 ms'")
         server.succeed("journalctl -u voicedm | grep -q 'speech recognition whisper'")
         server.succeed("journalctl -u voicedm | grep -q 'reasoning on'")
+        server.succeed("journalctl -u voicedm | grep -q 'sound tags on'")
         # The fake servers refuse models they do not have, so the answer came from
         # the second one.
         server.succeed(

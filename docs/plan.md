@@ -185,7 +185,9 @@ turn starts would drop a second message sent right behind it. So:
 ### Settings and mid-call changes
 
 Each session stores its own model, context size, keep-alive time, speech pause, voice,
-system prompt, silence timer and whether actions are voiced as sounds (below). The UI can change them at any time:
+system prompt, silence timer, whether actions are voiced as sounds and whether the
+model is asked for sound tags, with the instruction for them (below). The UI can
+change them at any time:
 
 - Between calls, the new values apply to the next call.
 - During a call, the server pushes Pipecat update-settings frames (LLM model, system
@@ -194,7 +196,9 @@ system prompt, silence timer and whether actions are voiced as sounds (below). T
   effect from the next turn. (The system prompt is the LLM service's `system_instruction` setting, not a
   message in the context: Pipecat deprecates system messages in `LLMContext`.)
   Voicing actions as sounds switches from the next sentence, and the silence timer
-  at once.
+  at once. A change to asking for sound tags, or to its instruction, goes to the LLM
+  service as a new system instruction from the next turn (the TTS service cleans tags
+  from the next sentence).
   The speech recogniser is the exception: it applies from the next call.
 
 The model list comes from each Ollama server's `/api/tags` and the voice list from
@@ -455,6 +459,46 @@ Chatterbox has each such action replaced by its tag:
 With another Chatterbox model the tags are read aloud as words, so the setting is only
 useful with Turbo.
 
+### Sound tags asked for
+
+A separate setting, `sound_tags` (off by default), asks the model to write the tags
+itself, for models that do so when told to. Either setting, both or neither can be on.
+
+- The instruction in use is added to the end of the session's system prompt, after a
+  blank line, in the one place the system instruction of the replies is put together
+  (`spoken_system_prompt`, used when a call starts and when one of the three settings
+  changes mid-call); the summary still comes after it. The built-in instruction lists
+  the nine tags, built from the ones `expressions.py` knows, and asks for one only
+  where a person would really make that sound, and for no other stage directions.
+  Each session can have its own text (`sound_tag_prompt`, at most 2000 characters);
+  null stands for the built-in one, and text that is empty or equal to it is stored
+  as null, so a better built-in text later reaches the sessions that never changed
+  it. The session's own system prompt is never changed. Summaries are not asked for
+  sounds: their request has its own instruction and no session prompt.
+- Before each sentence goes to Chatterbox, the tags in square brackets are cleaned
+  (`sound_tags.clean_tags`, after the conversion of actions when that is on too):
+  - A known tag stays as it is, so the tags the conversion of actions writes pass.
+  - A near miss becomes the tag it means: other letter case, `[laughs]`, `[laughing]`,
+    `[clears throat]`, `[chuckles softly]`, and the words the conversion of actions
+    takes for a sound, from the same vocabulary (`[giggles]` is `[laugh]`).
+  - Other text of up to four words of letters (`[shrug]`, `[smiles warmly]`) is left
+    out, with the spaces and punctuation around it tidied (`Sure, [shrugs].` is
+    `Sure.`).
+  - Longer text, or text with digits or other signs (`[1]`, `[see section 2]`, a link
+    `[text](url)`), is content and stays.
+  - A tag cut off by the end of a reply (`[clear thro`) is left out.
+  - A sentence with nothing left to say is not sent. In place of its audio the TTS
+    service yields 10 ms of silence: Pipecat ends a reply's audio when its last
+    sentence yields audio (else only after the stop frame timeout, about two minutes
+    here), and keeps a reply that had no audio out of the history.
+  - A sound written twice (`*gasps* [gasp]`) is voiced twice.
+- As with actions, only the request changes: the transcript, the stored messages and
+  the LLM context keep the tags as the model wrote them.
+
+Measured on about 70 replies of a model given the built-in instruction: about three
+of four replies have a tag, almost all of them known ones; under role-play prompts a
+few others (`[clears throat]`, `[shrug]`) and a tag cut off by the reply's length.
+
 ## Storage
 
 SQLite in the service's state directory (`voicedm.db` in `VOICEDM_DATA_DIR`), WAL mode.
@@ -478,6 +522,8 @@ sessions (
   stt_engine    TEXT NOT NULL DEFAULT 'whisper', -- speech recogniser: whisper or parakeet
   silence_timeout INTEGER NOT NULL DEFAULT 0, -- seconds of silence the model is told of; 0: off
   reasoning     TEXT NOT NULL DEFAULT 'default', -- Ollama's think: default (not sent), on, off
+  sound_tags    INTEGER NOT NULL DEFAULT 0, -- ask the model for sound tags, clean them
+  sound_tag_prompt TEXT,         -- the session's instruction for them; NULL: built-in
   prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL
                                  -- saved prompt the text was picked from or saved as
 )
@@ -657,7 +703,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default` |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -705,14 +751,16 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   bar as plain text, "Untitled session" while it has no messages. During a call the
   server sends `{"type": "saved"}` after storing each message, and the page reloads the
   session list and the title from it.
-- Model, voice, context size, system prompt and "voice actions as sounds" controls for
+- Model, voice, context size, system prompt, "voice actions as sounds" and "ask the
+  model for sound tags" controls for
   the current session, in a Settings panel over the chat (a modal `<dialog>`): a
   button in the top bar opens it (with the model and voice as its summary on wider
   screens), and Done, Escape or a tap beside it closes it. On a phone it is a sheet
   from the bottom; on a wider screen a centred dialog. It is closed when the page
   loads and can be used during a call. Its controls are in four tabs under the
   heading: Prompt (the system prompt and the saved prompts), Model (the model, context
-  size, keep-alive, reasoning), Speech (voice, "voice actions as sounds", speech
+  size, keep-alive, reasoning), Speech (voice, "voice actions as sounds", "ask the
+  model for sound tags" with its instruction in a text field under it, speech
   recognition, the pause that ends what you said, "When you say nothing") and Memory
   (the unload button and the memory in use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
   and right arrows move between them (round the ends), Home and End go to the first
@@ -723,7 +771,10 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   four tabs share the width), so the row does not move under a finger. The outcome
   note shows under the tabs. Every control applies at once; the system prompt is
   stored when the field loses focus, its tab is left or the panel closes, if it
-  changed. Text that could not be stored stays in the field, with the reason, and is
+  changed, and so is the sound tag instruction. That field stays editable while its
+  checkbox is off, shown dashed and dimmed with a line under it saying whether it is
+  the default or the session's own text and whether it is used; Reset to default is
+  offered while it is not the default. Text that could not be stored stays in the field, with the reason, and is
   tried again the next time. With several Ollama servers the server comes first in the
   settings summary: `server · model · voice`. The server is shown by its host without
   the port (`gpu.example.lan`), or as host and port for servers that share a host;
@@ -913,6 +964,7 @@ src/voicedm/
   ollama_llm.py            the call's LLM service on Ollama's native streaming chat
   tts_chatterbox.py
   expressions.py           actions such as *laughs* to Chatterbox sound tags
+  sound_tags.py            the instruction asking for sound tags, and their cleaning
   storage.py               SQLite access and migrations
   memory.py                prompt layout, summary folding
   upstream.py              Ollama and Chatterbox listing, health, warm-up

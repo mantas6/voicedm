@@ -9,6 +9,10 @@ frames if the server's rate differs from the pipeline's output rate.
 With ``expressions`` on, actions the model wrote such as ``*laughs*`` go to the server
 as its sound tags (``[laugh]``). Only the request changes: the text the pipeline
 records as spoken, and so the transcript and the history, stay as the model wrote it.
+
+With ``sound_tags`` on (the model is asked for the tags, see ``sound_tags``), the tags
+in brackets are cleaned after that: near misses such as ``[laughs]`` become the tag,
+other short ones are left out, and a sentence with nothing left to say is not sent.
 """
 
 from __future__ import annotations
@@ -27,11 +31,14 @@ from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 
 from voicedm.expressions import with_sound_tags
+from voicedm.sound_tags import clean_tags
 from voicedm.upstream import CHATTERBOX, UpstreamError, error_detail, explain
 
 SPEECH_PATH = "/v1/audio/speech"
 CHUNK_SECONDS = 0.2  # audio per yielded frame
 STOP_FRAME_MARGIN = 1.0  # seconds
+# Silence that stands in for a sentence with nothing left to say (see ``run_tts``).
+NOTHING_SECONDS = 0.01
 
 
 class WavError(ValueError):
@@ -86,6 +93,7 @@ class ChatterboxTTSService(TTSService):
         timeout: float = 120.0,
         model: str = "chatterbox",
         expressions: bool = False,
+        sound_tags: bool = False,
         **kwargs,
     ) -> None:
         settings = self.Settings(model=model, voice=voice, language=None)
@@ -102,6 +110,8 @@ class ChatterboxTTSService(TTSService):
         self._timeout = timeout
         # Whether actions such as *laughs* are sent as sound tags; may change mid-call.
         self.expressions = expressions
+        # Whether tags in brackets are cleaned; may change mid-call.
+        self.sound_tags = sound_tags
         # Sentences that failed since the last one that was spoken. Counted here
         # because Pipecat's own count of replies without audio only moves once a
         # reply's audio context times out, which is ``stop_frame_timeout_s`` later.
@@ -110,14 +120,22 @@ class ChatterboxTTSService(TTSService):
     def can_generate_metrics(self) -> bool:
         return True
 
+    def request_text(self, text: str) -> str:
+        """What is sent to Chatterbox for a sentence; empty if it has nothing to say
+        once the tags are cleaned."""
+        if self.expressions:
+            text = with_sound_tags(text)
+        if self.sound_tags:
+            text = clean_tags(text)
+        return text
+
     async def synthesize(self, text: str) -> PcmAudio:
-        """Fetch and parse the WAV for ``text``.
+        """Fetch and parse the WAV for ``text``, as ``request_text`` has it.
 
         Raises ``UpstreamError`` if the request fails and ``WavError`` if the audio
         cannot be used.
         """
-        if self.expressions:
-            text = with_sound_tags(text)
+        text = self.request_text(text)
         body = {
             "model": self._settings.model,
             "input": text,
@@ -140,6 +158,15 @@ class ChatterboxTTSService(TTSService):
         return parse_wav(response.content)
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        if self.sound_tags and not self.request_text(text):
+            # No request, but a moment of silence in place of its audio. Pipecat ends
+            # a reply's audio when the last sentence yields audio, else only after
+            # ``stop_frame_timeout_s``, so the turn would hang; and it keeps the text
+            # of a reply that had no audio at all out of the history.
+            logger.debug(f"{self}: nothing to say in {text!r} once the tags are cleaned")
+            silence = bytes(2 * int(self.sample_rate * NOTHING_SECONDS))
+            yield TTSAudioRawFrame(silence, self.sample_rate, 1, context_id=context_id)
+            return
         # The error frames carry a message for the page; the details go to the log.
         # They have no exception attached, so Pipecat does not classify them as
         # permanent: one failed sentence does not write the service off.

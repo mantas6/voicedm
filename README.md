@@ -90,6 +90,16 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   speaking, the model is told you said nothing for a while and answers that. The
   transcript shows it as a quiet note, and it never becomes the session's title.
   After three in a row it waits until you speak again. A change applies at once.
+- Two separate settings in the Speech tab let the bot make sounds such as a laugh or
+  a sigh with Chatterbox's Turbo model, which performs nine tags such as `[laugh]`
+  and reads any other bracket text aloud. "Voice actions as sounds" turns actions the
+  model writes unasked, like `*laughs*`, into those tags. "Ask the model for sound
+  tags" adds an instruction listing the tags to the end of the system prompt (the
+  text is shown under the checkbox and can be changed per session, with Reset to
+  default), and before speaking fixes near misses (`[Laughs]`, `[clears throat]`)
+  and leaves out other short tags (`[shrug]`). Either, both or neither can be on.
+  The transcript and history keep what the model wrote; a change applies from the
+  next reply.
 - To run it as a service instead, use the NixOS module below.
 
 ## Development
