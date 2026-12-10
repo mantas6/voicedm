@@ -1,6 +1,6 @@
-"""The silence timer: the setting (stored, copied, checked, sent to a running call),
-how the silence is stored, titled and folded, when the timer runs, and a silence
-answered in a real pipeline."""
+"""The silence timer: the settings (how long, and the text the model gets: stored,
+copied, checked, sent to a running call), how the silence is stored, titled and
+folded, when the timer runs, and a silence answered in a real pipeline."""
 
 import asyncio
 import re
@@ -23,18 +23,32 @@ from pipecat.frames.frames import (
 from pipecat.observers.base_observer import FramePushed
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
+from pipecat.workers.runner import WorkerRunner
 from test_pipeline import Call, eventually
 
 from voicedm import app as app_module
+from voicedm import bot as bot_module
 from voicedm import storage
-from voicedm.app import create_app
+from voicedm.app import ActiveCall, create_app
+from voicedm.bot import Bot, settings_frames
 from voicedm.config import SILENCE_TIMEOUTS, Config
 from voicedm.memory import build_context, live_prefix, recent_messages, transcript
-from voicedm.silence import MAX_SILENCES_IN_A_ROW, SILENCE_MESSAGE, SilenceTimer
+from voicedm.silence import (
+    DEFAULT_SILENCE_MESSAGE,
+    MAX_SILENCES_IN_A_ROW,
+    SilenceTimer,
+    effective_silence_message,
+    stored_silence_message,
+)
 from voicedm.storage import MIGRATIONS, SILENCE, Storage, migrate
+from voicedm.upstream import Upstreams
 
 CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
 OFFERED = list(SILENCE_TIMEOUTS)
+DEFAULT = "[The user has said nothing for a while.]"
+OWN = "Go on with the story."
+TIMEOUT = 5.0
 
 
 @pytest.fixture
@@ -90,14 +104,45 @@ async def test_a_session_stores_its_timer(store):
     assert {s["silence_timeout"] for s in await store.list_sessions()} == {30, 60}
 
 
+async def test_version_17_database_has_the_built_in_message(tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:17])
+    assert migrate(conn) == 17
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, voice, system_prompt,"
+        " silence_timeout) VALUES ('c', 'u', 'm', 'v', 'Be brief.', 30)"
+    )
+    conn.close()
+    monkeypatch.undo()
+
+    s = Storage(path)
+    assert s.version == len(MIGRATIONS)
+    session = await s.get_session(1)
+    assert (session["silence_timeout"], session["silence_message"]) == (30, None)
+    assert session["updated_at"] == "u"
+    s.close()
+
+
+async def test_a_session_stores_its_message(store):
+    session = await store.create_session("m", "v", "p")
+    assert session["silence_message"] is None
+    own = await store.create_session("m", "v", "p", silence_message=OWN)
+    assert own["silence_message"] == OWN
+    changed = await store.update_session(session["id"], silence_message="Say hello.")
+    assert changed["silence_message"] == "Say hello."
+    back = await store.update_session(session["id"], silence_message=None)
+    assert back["silence_message"] is None
+
+
 async def test_a_silence_is_stored_but_is_never_the_title_or_counted(store):
     sid = (await store.create_session("m", "v", "p"))["id"]
     await store.add_message(sid, "user", "Where are we going?")
     await store.add_message(sid, "assistant", "North.", model="m")
-    silence = await store.add_message(sid, "user", SILENCE_MESSAGE, kind=SILENCE)
+    silence = await store.add_message(sid, "user", DEFAULT_SILENCE_MESSAGE, kind=SILENCE)
     assert (silence["role"], silence["content"], silence["kind"]) == (
         "user",
-        SILENCE_MESSAGE,
+        DEFAULT_SILENCE_MESSAGE,
         "silence",
     )
     session = await store.get_session(sid)
@@ -113,8 +158,22 @@ async def test_a_silence_is_stored_but_is_never_the_title_or_counted(store):
 
 async def test_a_session_with_only_silences_since_it_was_named_keeps_no_title(store):
     sid = (await store.create_session("m", "v", "p"))["id"]
-    await store.add_message(sid, "user", SILENCE_MESSAGE, kind=SILENCE)
+    await store.add_message(sid, "user", DEFAULT_SILENCE_MESSAGE, kind=SILENCE)
     assert (await store.get_session(sid))["title"] is None
+
+
+async def test_a_silence_with_its_own_text_is_still_a_silence(store):
+    """Only the kind makes a silence: whatever its text, it is neither the title nor
+    counted, and a message from the user with the same words is both."""
+    sid = (await store.create_session("m", "v", "p"))["id"]
+    await store.add_message(sid, "assistant", "Once upon a time.", model="m")
+    await store.add_message(sid, "user", OWN, kind=SILENCE)
+    (listed,) = await store.list_sessions()
+    assert (listed["title"], listed["message_count"]) == ("Once upon a time.", 1)
+    await store.add_message(sid, "user", OWN)
+    (listed,) = await store.list_sessions()
+    assert (listed["title"], listed["message_count"]) == (OWN, 2)
+    assert [m["kind"] for m in await store.messages(sid)] == [None, SILENCE, None]
 
 
 # -- the setting --
@@ -158,6 +217,108 @@ def test_a_timer_changed_mid_call_goes_to_the_call(offer):
     assert bot.settings_changes == [{"silence_timeout": 30}]
 
 
+# -- the message --
+
+
+def test_the_built_in_message():
+    assert DEFAULT_SILENCE_MESSAGE == DEFAULT
+
+
+@pytest.mark.parametrize(
+    "text",
+    [None, "", "  \n", DEFAULT, f"\n{DEFAULT}  ", "[The user has said\n nothing for a while.]"],
+)
+def test_no_own_message_is_stored_as_the_built_in_one(text):
+    assert stored_silence_message(text) is None
+    assert effective_silence_message(stored_silence_message(text)) == DEFAULT
+
+
+def test_an_own_message_is_stored_as_written_and_sent_on_one_line():
+    assert stored_silence_message("Go on\nwith the story. ") == "Go on\nwith the story. "
+    assert effective_silence_message("Go on\nwith the story. ") == OWN
+    assert effective_silence_message(OWN) == OWN
+    assert effective_silence_message(None) == DEFAULT
+
+
+def test_sessions_start_with_the_built_in_message_and_copy_theirs():
+    with client_for() as client:
+        first = client.post("/api/sessions").json()
+        assert first["silence_message"] is None
+        assert first["silence_message_effective"] == DEFAULT
+        assert first["silence_message_default"] == DEFAULT
+        client.patch(f"/api/sessions/{first['id']}", json={"silence_message": OWN})
+        second = client.post("/api/sessions").json()
+        assert (second["silence_message"], second["silence_message_effective"]) == (OWN, OWN)
+        client.patch(f"/api/sessions/{first['id']}", json={"silence_message": None})
+        copy = client.post("/api/sessions", json={"copy_from": first["id"]}).json()
+        assert (copy["silence_message"], copy["silence_message_effective"]) == (None, DEFAULT)
+        copy = client.post("/api/sessions", json={"copy_from": second["id"]}).json()
+        assert copy["silence_message"] == OWN
+
+
+def test_patch_stores_an_own_message_apart_from_the_timer():
+    with client_for() as client:
+        sid = client.post("/api/sessions").json()["id"]
+        own = client.patch(f"/api/sessions/{sid}", json={"silence_message": "Go on\nwith it."})
+        assert own.status_code == 200
+        assert own.json()["silence_message"] == "Go on\nwith it."
+        assert own.json()["silence_message_effective"] == "Go on with it."
+        assert own.json()["silence_timeout"] == 0
+        listed = client.get("/api/sessions").json()
+        assert [s["silence_message_effective"] for s in listed] == ["Go on with it."]
+        timed = client.patch(f"/api/sessions/{sid}", json={"silence_timeout": 30}).json()
+        assert (timed["silence_timeout"], timed["silence_message"]) == (30, "Go on\nwith it.")
+
+
+@pytest.mark.parametrize("text", [None, "", "   ", DEFAULT, f"{DEFAULT}\n"])
+def test_the_built_in_message_or_none_is_stored_as_null(text):
+    with client_for() as client:
+        sid = client.post("/api/sessions").json()["id"]
+        client.patch(f"/api/sessions/{sid}", json={"silence_message": OWN})
+        reset = client.patch(f"/api/sessions/{sid}", json={"silence_message": text}).json()
+        assert reset["silence_message"] is None
+        assert reset["silence_message_effective"] == DEFAULT
+
+
+def test_the_message_may_be_2000_characters_long():
+    with client_for() as client:
+        sid = client.post("/api/sessions").json()["id"]
+        longest = client.patch(f"/api/sessions/{sid}", json={"silence_message": "a" * 2000})
+        assert longest.status_code == 200
+        response = client.patch(f"/api/sessions/{sid}", json={"silence_message": "a" * 2001})
+        assert response.status_code == 422
+        assert client.get(f"/api/sessions/{sid}").json()["silence_message"] == "a" * 2000
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"silence_message": 5},
+        {"silence_message": ["a"]},
+        {"silence_message": True},
+        {"silence_message_effective": "x"},
+        {"silence_message_default": "x"},
+    ],
+)
+def test_patch_rejects_what_is_not_a_message(body):
+    with client_for() as client:
+        sid = client.post("/api/sessions").json()["id"]
+        assert client.patch(f"/api/sessions/{sid}", json=body).status_code == 422
+        assert client.get(f"/api/sessions/{sid}").json()["silence_message"] is None
+
+
+def test_a_message_changed_mid_call_goes_to_the_call(offer):
+    bot = FakeBot()
+    with client_for(bot) as client:
+        sid = client.post("/api/sessions").json()["id"]
+        assert client.post("/api/offer", json={**offer, "session_id": sid}).status_code == 200
+        client.patch(f"/api/sessions/{sid}", json={"silence_message": OWN})
+        client.patch(f"/api/sessions/{sid}", json={"silence_message": DEFAULT})
+    assert bot.settings_changes == [{"silence_message": OWN}, {"silence_message": None}]
+    # Nothing for the pipeline's services: the timer takes it.
+    assert settings_frames({"silence_message": OWN}) == []
+
+
 # -- memory --
 
 
@@ -165,16 +326,16 @@ def test_a_silence_is_in_the_context_and_the_fold_as_the_model_saw_it():
     stored = [
         {"id": 1, "role": "user", "content": "Hello.", "kind": None},
         {"id": 2, "role": "assistant", "content": "Hi there.", "kind": None},
-        {"id": 3, "role": "user", "content": SILENCE_MESSAGE, "kind": SILENCE},
+        {"id": 3, "role": "user", "content": DEFAULT_SILENCE_MESSAGE, "kind": SILENCE},
         {"id": 4, "role": "assistant", "content": "Still there?", "kind": None},
     ]
     session = {"summary_upto": None}
     context = build_context(session, stored)
-    assert context[2] == {"role": "user", "content": SILENCE_MESSAGE}
+    assert context[2] == {"role": "user", "content": DEFAULT_SILENCE_MESSAGE}
     assert recent_messages(session, stored) == stored
     # A live context built the way the call adds a silence matches the stored one.
     assert live_prefix(context, stored[:3]) == 3
-    assert f"User: {SILENCE_MESSAGE}\nAssistant: Still there?" in transcript(stored)
+    assert f"User: {DEFAULT_SILENCE_MESSAGE}\nAssistant: Still there?" in transcript(stored)
 
 
 # -- when the timer runs --
@@ -186,12 +347,14 @@ class Timer:
     def __init__(self, seconds: float = 0.05, limit: int = MAX_SILENCES_IN_A_ROW) -> None:
         self.user, self.output, self.other = FrameProcessor(), FrameProcessor(), FrameProcessor()
         self.fired = 0
+        self.sent: list[str] = []  # the message of each silence
         self.timer = SilenceTimer(
             seconds, self._fire, user=self.user, output=self.output, limit=limit
         )
 
-    async def _fire(self) -> None:
+    async def _fire(self, message: str) -> None:
         self.fired += 1
+        self.sent.append(message)
 
     async def push(self, frame, source=None) -> None:
         source = source or self.other
@@ -358,6 +521,21 @@ async def test_a_new_duration_applies_at_once():
     assert t.fired == 1
 
 
+async def test_it_sends_its_message_and_a_new_one_the_next_time():
+    t = Timer()
+    t.timer.message = OWN
+    await t.turn()
+    t.timer.message = "Say something."  # while it counts: this one goes
+    await t.quiet()
+    await t.reply()
+    await t.quiet()
+    assert t.sent == ["Say something.", "Say something."]
+    t.timer.message = DEFAULT
+    await t.reply()
+    await t.quiet()
+    assert t.sent == ["Say something.", "Say something.", DEFAULT]
+
+
 async def test_the_call_ending_stops_it():
     t = Timer()
     await t.turn()
@@ -372,10 +550,22 @@ async def test_the_call_ending_stops_it():
 class SilentCall(Call):
     """The test pipeline with the silence timer wired as the bot wires it."""
 
-    def __init__(self, *args, silence: float, limit: int = MAX_SILENCES_IN_A_ROW, **kwargs) -> None:
+    def __init__(
+        self,
+        *args,
+        silence: float,
+        limit: int = MAX_SILENCES_IN_A_ROW,
+        message: str = DEFAULT_SILENCE_MESSAGE,
+        **kwargs,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self.silence = SilenceTimer(
-            silence, self._silent, user=self.aggregators.user(), output=self.output, limit=limit
+            silence,
+            self._silent,
+            message=message,
+            user=self.aggregators.user(),
+            output=self.output,
+            limit=limit,
         )
         self.worker.add_observer(self.silence)
 
@@ -383,9 +573,9 @@ class SilentCall(Call):
         async def on_user_message(aggregator, message) -> None:
             self.silence.user_spoke()
 
-    async def _silent(self) -> None:
+    async def _silent(self, message: str) -> None:
         self.silence.reply_requested()
-        await self.recorder.add_user_turn(SILENCE_MESSAGE, SILENCE)
+        await self.recorder.add_user_turn(message, SILENCE)
 
 
 def silences(messages: list[dict]) -> list[tuple]:
@@ -403,7 +593,7 @@ async def test_a_silence_is_answered_and_stored_until_the_user_speaks(store):
         await call.say("Sorry, I was away.")
         messages = await call.wait_for_messages(10)
 
-    s = ("user", SILENCE_MESSAGE, SILENCE)
+    s = ("user", DEFAULT_SILENCE_MESSAGE, SILENCE)
     assert silences(messages) == [
         ("user", "Hi.", None),
         ("assistant", "Hello.", None),
@@ -418,7 +608,7 @@ async def test_a_silence_is_answered_and_stored_until_the_user_speaks(store):
     ]
     # The model saw each silence as a user message, and later turns still see it.
     second, last = call.ollama.requests[1], call.ollama.requests[-1]
-    assert second["messages"][-1] == {"role": "user", "content": SILENCE_MESSAGE}
+    assert second["messages"][-1] == {"role": "user", "content": DEFAULT_SILENCE_MESSAGE}
     assert [m["content"] for m in last["messages"]] == [m["content"] for m in messages[:-1]]
     assert (await store.get_session(session["id"]))["title"] == "Ah, there you are."
 
@@ -491,7 +681,7 @@ async def test_a_silence_is_folded_like_any_message(store):
     assert [(m["content"], m["kind"]) for m in messages] == [
         ("Hi.", None),
         ("Hello.", None),
-        (SILENCE_MESSAGE, SILENCE),
+        (DEFAULT_SILENCE_MESSAGE, SILENCE),
         ("Still there?", None),
     ]
     # The call's context held the silence as it was stored, so the switch was made,
@@ -499,8 +689,45 @@ async def test_a_silence_is_folded_like_any_message(store):
     assert [m["content"] for m in call.ollama.requests[3]["messages"]] == [
         "Yes.",
         "Good.",
-        SILENCE_MESSAGE,
+        DEFAULT_SILENCE_MESSAGE,
     ]
+
+
+async def test_an_own_message_is_what_the_model_gets_and_what_is_kept(store):
+    """The session's text goes to the model and is stored as it was sent; a new text
+    goes the next time, and the history keeps what the model saw before. Whatever the
+    text, it is a silence: never the title."""
+    session = await store.create_session("model-a", "Alpha.wav", "Be brief.")
+    replies = [["Once upon a time."], ["There was a fox."], ["It ran."], ["The end."]]
+    async with SilentCall(store, session, [], replies, silence=0.3, message=OWN) as call:
+        await call.say("Tell me a story.")
+        await call.wait_for_messages(4)
+        call.silence.message = "Say how it ends."
+        messages = await call.wait_for_messages(6)
+        await call.say("Thanks.")
+        messages = await call.wait_for_messages(8)
+
+    assert silences(messages) == [
+        ("user", "Tell me a story.", None),
+        ("assistant", "Once upon a time.", None),
+        ("user", OWN, SILENCE),
+        ("assistant", "There was a fox.", None),
+        ("user", "Say how it ends.", SILENCE),
+        ("assistant", "It ran.", None),
+        ("user", "Thanks.", None),
+        ("assistant", "The end.", None),
+    ]
+    assert call.ollama.requests[1]["messages"][-1] == {"role": "user", "content": OWN}
+    assert call.ollama.requests[2]["messages"][-1] == {
+        "role": "user",
+        "content": "Say how it ends.",
+    }
+    # Each silence stays in the history as the model saw it.
+    assert [m["content"] for m in call.ollama.requests[-1]["messages"]] == [
+        m["content"] for m in messages[:-1]
+    ]
+    (listed,) = await store.list_sessions()
+    assert (listed["title"], listed["message_count"]) == ("The end.", 6)
 
 
 def test_the_page_offers_exactly_the_allowed_times():
@@ -534,3 +761,72 @@ async def test_a_typed_message_stops_the_timer_and_starts_the_count_again(store)
         ("assistant", None),
     ]
     assert len(await store.messages(session["id"])) == 10
+
+
+# -- in the call the bot builds --
+
+
+class FakeWhisper:
+    """Stands in for the loaded speech-to-text model; nothing is transcribed here."""
+
+
+async def test_the_call_sends_the_sessions_message_and_follows_changes(store, monkeypatch):
+    """The changes go the way a PATCH sends them (``ActiveCall.update_settings``) to the
+    timer the bot builds, and a silence then stores the text in use."""
+    timers: list[SilenceTimer] = []
+
+    class Recorded(SilenceTimer):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            timers.append(self)
+
+    monkeypatch.setattr(bot_module, "SilenceTimer", Recorded)
+    session = await store.create_session(
+        "m", "v", "Be brief.", ollama_server="ollama.test", silence_timeout=30, silence_message=OWN
+    )
+    bot = Bot(Config(data_dir=store.path.parent))
+    bot.whisper = FakeWhisper()
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
+    upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", http)
+    call = ActiveCall(session["id"])
+    tasks: set[asyncio.Task] = set()
+    connection = SmallWebRTCConnection()
+    told: list[dict] = []
+    connection.send_app_message = lambda message: told.append(message["data"])
+    worker, memory = await bot._prepare(connection, upstreams, store, call, tasks)
+    (timer,) = timers
+    started = asyncio.Event()
+
+    @worker.event_handler("on_pipeline_started")
+    async def on_started(worker, frame) -> None:
+        started.set()
+
+    runner = WorkerRunner(handle_sigint=False)
+    await runner.add_workers(worker)
+    run = asyncio.create_task(runner.run())
+    try:
+        await asyncio.wait_for(started.wait(), TIMEOUT)
+        assert (timer.seconds, timer.message) == (30, OWN)
+        await call.update_settings({"silence_message": None})
+        assert timer.message == DEFAULT
+        await call.update_settings({"silence_message": "Say\nhow it ends."})
+        assert (timer.seconds, timer.message) == (30, "Say how it ends.")
+        # The time is up: the page is told, and the text in use is stored.
+        timer.seconds = 0
+        await timer._count()
+        assert {"type": "silence"} in told
+        (stored,) = await store.messages(session["id"])
+        assert (stored["role"], stored["content"], stored["kind"]) == (
+            "user",
+            "Say how it ends.",
+            SILENCE,
+        )
+    finally:
+        await worker.cancel()
+        await asyncio.wait_for(run, TIMEOUT)
+        call.detach()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await memory.close()
+        await http.aclose()

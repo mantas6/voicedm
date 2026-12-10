@@ -1,11 +1,14 @@
 """The silence timer: when the user says nothing for a while after the bot has
 spoken, the model is told so and answers as usual.
 
-The message stands for the silence and says nothing else: no instruction what to do
-about it, so the character decides. It goes into the conversation as a user message
-of its own kind (``storage.SILENCE``), stored like any other message: the model sees
-it on later turns and the summary covers it, while the page shows it as a marker and
-it never becomes the session's title.
+The built-in message stands for the silence and says nothing else: no instruction what
+to do about it, so the character decides. Each session can have its own text instead
+(``silence_message``, null for the built-in one), such as asking the model to go on
+with the story. It goes into the conversation as a user message of its own kind
+(``storage.SILENCE``), stored like any other message with the text it was sent with:
+the model sees it on later turns and the summary covers it, while the page shows it
+as a marker and it never becomes the session's title. Nothing tells a silence by its
+text; only its kind counts.
 """
 
 from __future__ import annotations
@@ -27,20 +30,43 @@ from pipecat.frames.frames import (
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
-# What the model gets for the user's silence. Tried on a role-play model against "(silence)", "*says
-# nothing*" and "(Nothing is said for a while.)": the bare ones were at times taken
-# for no cue at all, and the model copied the parenthesis into its spoken reply as a
-# stage direction ("(Coldly.) ..."). A bracketed note was answered in character every
-# time and never copied.
-SILENCE_MESSAGE = "[The user has said nothing for a while.]"
+# What the model gets for the user's silence, unless the session has its own text.
+# Tried on a role-play model against "(silence)", "*says nothing*" and "(Nothing is
+# said for a while.)": the bare ones were at times taken for no cue at all, and the
+# model copied the parenthesis into its spoken reply as a stage direction ("(Coldly.)
+# ..."). A bracketed note was answered in character every time and never copied.
+DEFAULT_SILENCE_MESSAGE = "[The user has said nothing for a while.]"
+# Characters a session's own text may have.
+SILENCE_MESSAGE_LENGTH = 2000
 # Silence messages in a row, with nothing from the user in between, after which the
 # timer waits for the user to say something: nobody may be listening any more.
 MAX_SILENCES_IN_A_ROW = 3
 
 
+def stored_silence_message(text: str | None) -> str | None:
+    """What to store of a text the user wrote: None (the built-in one) for none, an
+    empty one or the built-in one, so that a better built-in one later reaches the
+    sessions that never changed it."""
+    if text is None or not text.strip() or one_line(text) == DEFAULT_SILENCE_MESSAGE:
+        return None
+    return text
+
+
+def effective_silence_message(stored: str | None) -> str:
+    """The text the model gets for a stored value: the session's own, else the
+    built-in one. On one line, as a stored message is, so that the call's context and
+    the history hold the same text."""
+    return one_line(stored) if stored and stored.strip() else DEFAULT_SILENCE_MESSAGE
+
+
+def one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
 class SilenceTimer(BaseObserver):
     """Counts the user's silence once the bot has finished a reply, and calls
-    ``on_silence`` when it reaches ``seconds`` (0: never).
+    ``on_silence`` with ``message`` when it reaches ``seconds`` (0: never). A new
+    ``message`` is sent the next time it fires.
 
     It counts only while the bot is waiting for the user: a reply has been played to
     its end (its last text has passed the ``output`` transport) and the bot has
@@ -59,8 +85,9 @@ class SilenceTimer(BaseObserver):
     def __init__(
         self,
         seconds: float,
-        on_silence: Callable[[], Awaitable[None]],
+        on_silence: Callable[[str], Awaitable[None]],
         *,
+        message: str = DEFAULT_SILENCE_MESSAGE,
         user: FrameProcessor,
         output: FrameProcessor,
         limit: int = MAX_SILENCES_IN_A_ROW,
@@ -69,6 +96,7 @@ class SilenceTimer(BaseObserver):
         super().__init__()
         self.seconds = seconds
         self.limit = limit
+        self.message = message
         self._on_silence = on_silence
         self._user = user
         self._output = output
@@ -118,7 +146,7 @@ class SilenceTimer(BaseObserver):
         if self.silences >= self.limit:
             logger.info("The silence timer now waits for the user to say something")
         try:
-            await self._on_silence()
+            await self._on_silence(self.message)
         except Exception:
             logger.exception("Telling the model of the silence failed")
 

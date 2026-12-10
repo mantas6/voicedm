@@ -428,19 +428,53 @@ textarea {
   line-height: 1.4;
 }
 
-/* -- the instruction for sound tags, under its checkbox; dimmed while that is off -- */
+/* -- a session text with a built-in default (the instruction for sound tags, the
+   message for a silence), dimmed while the setting that uses it is off -- */
 
-.sound-tag-field {
+.default-text {
   display: flex;
   flex-direction: column;
   gap: 0.4rem;
-  margin-top: -0.3rem;
-  padding-left: 2.05rem;
 }
 
-.sound-tag-field > label {
+.default-text > label {
   font-size: 0.85rem;
   color: var(--muted);
+}
+
+.default-text-hint {
+  font-size: 0.8rem;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.default-text-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+}
+
+.default-text-row .button {
+  padding: 0.4rem 0.9rem;
+  font-size: 0.9rem;
+}
+
+.default-text-state {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.default-text.inactive textarea {
+  border-style: dashed;
+  background: transparent;
+  color: var(--muted);
+}
+
+/* The instruction for sound tags sits under its checkbox. */
+.sound-tag-field {
+  margin-top: -0.3rem;
+  padding-left: 2.05rem;
 }
 
 /* The field has its tab to itself: room for a line or two more than the default. */
@@ -448,27 +482,9 @@ textarea {
   min-height: 10rem;
 }
 
-.sound-tag-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.4rem 0.75rem;
-}
-
-.sound-tag-row .button {
-  padding: 0.4rem 0.9rem;
-  font-size: 0.9rem;
-}
-
-.sound-tag-state {
-  font-size: 0.8rem;
-  color: var(--muted);
-}
-
-.sound-tag-field.inactive textarea {
-  border-style: dashed;
-  background: transparent;
-  color: var(--muted);
+/* The message for a silence is short: a few lines, more when pulled down. */
+#silence-message {
+  min-height: 6rem;
 }
 
 /* -- system prompt and saved prompts -- */
@@ -979,6 +995,32 @@ textarea {
 
   .settings-tabs::-webkit-scrollbar {
     display: none;
+  }
+
+  /* An edge with more tabs beyond it fades out, so a tab cut there reads as one of
+     more. The line along the bottom is left whole. */
+  .settings-tabs.more-before,
+  .settings-tabs.more-after {
+    --fade-before: #000;
+    --fade-after: #000;
+    -webkit-mask:
+      linear-gradient(to right, var(--fade-before), #000 20px, #000 calc(100% - 20px),
+          var(--fade-after))
+        top / 100% calc(100% - 1px) no-repeat,
+      linear-gradient(#000, #000) bottom / 100% 1px no-repeat;
+    mask:
+      linear-gradient(to right, var(--fade-before), #000 20px, #000 calc(100% - 20px),
+          var(--fade-after))
+        top / 100% calc(100% - 1px) no-repeat,
+      linear-gradient(#000, #000) bottom / 100% 1px no-repeat;
+  }
+
+  .settings-tabs.more-before {
+    --fade-before: transparent;
+  }
+
+  .settings-tabs.more-after {
+    --fade-after: transparent;
   }
 
   .settings-tab {

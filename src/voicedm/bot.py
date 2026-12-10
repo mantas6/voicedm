@@ -61,7 +61,7 @@ from voicedm.memory import (
     ollama_summariser,
 )
 from voicedm.ollama_llm import Dropped, OllamaChatLLMService, ThinkOption
-from voicedm.silence import SILENCE_MESSAGE, SilenceTimer
+from voicedm.silence import SilenceTimer, effective_silence_message
 from voicedm.sound_tags import spoken_system_prompt
 from voicedm.storage import SILENCE, Storage
 from voicedm.stt import (
@@ -548,6 +548,9 @@ class Bot:
         keep_alive = session["keep_alive"]
         vad_stop_ms = session["vad_stop_ms"]
         silence_timeout = session["silence_timeout"]
+        # The text the model gets for a silence; a change is sent the next time the
+        # timer fires.
+        silence_message = effective_silence_message(session["silence_message"])
         # Whether the model is asked to reason (Ollama's ``think``); a change applies
         # from the next reply, and never reloads the model.
         reasoning = session["reasoning"]
@@ -693,18 +696,24 @@ class Bot:
         )
         recorder.attach(aggregators)
 
-        async def on_silence() -> None:
-            """Tell the model the user said nothing. Not as a typed message is put in:
-            that starts a user turn, which would interrupt, count as the user saying
-            something and be stored as their words."""
+        async def on_silence(message: str) -> None:
+            """Tell the model the user said nothing, with the session's text for it.
+            Not as a typed message is put in: that starts a user turn, which would
+            interrupt, count as the user saying something and be stored as their
+            words."""
             send({"type": "silence"})  # the page shows a marker in the transcript
             silence.reply_requested()
-            await recorder.add_user_turn(SILENCE_MESSAGE, SILENCE)
+            await recorder.add_user_turn(message, SILENCE)
 
         output = transport.output()
         typed = UserTextInput()
         silence = SilenceTimer(
-            silence_timeout, on_silence, user=aggregators.user(), output=output, spawn=background
+            silence_timeout,
+            on_silence,
+            message=silence_message,
+            user=aggregators.user(),
+            output=output,
+            spawn=background,
         )
 
         # Words from the user, spoken or typed (which go in as a transcription).
@@ -776,6 +785,8 @@ class Bot:
                 tts.sound_tags = changes["sound_tags"]
             if "silence_timeout" in changes:
                 silence.set_seconds(changes["silence_timeout"])
+            if "silence_message" in changes:
+                silence.message = effective_silence_message(changes["silence_message"])
             frames = settings_frames(changes)
             if frames:
                 await worker.queue_frames(frames)

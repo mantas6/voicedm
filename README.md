@@ -55,8 +55,8 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   asked. Summaries are asked not to reason only when it is Off. A model that cannot
   take the setting gets the request again without it, and the page says so. A change
   applies from the next reply.
-- Settings is a dialog with five tabs: Prompt, Model, Speech, Sounds and Memory; it
-  opens on the tab used last.
+- Settings is a dialog with six tabs: Prompt, Model, Speech, Sounds, Silence and
+  Memory; it opens on the tab used last. On a phone the row of tabs scrolls sideways.
 - The Memory tab of Settings shows the memory in use: each Ollama server's loaded
   models (memory held, how much of it on the graphics card, context size, time until
   unloaded) with a total, and the RAM of the machine voicedm runs on and of voicedm
@@ -85,11 +85,15 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   It works in current Chrome (also on Android), Firefox and Safari (iOS/iPadOS 16.4
   and later; from a home-screen icon only from iOS 18.4). Where it is missing or
   refused (some battery savers), the screen turns off as usual.
-- Each session can let the bot go on when you say nothing (Settings, "When you say
-  nothing"; off by default): 15 seconds to 5 minutes after the bot has finished
-  speaking, the model is told you said nothing for a while and answers that. The
-  transcript shows it as a quiet note, and it never becomes the session's title.
-  After three in a row it waits until you speak again. A change applies at once.
+- Each session can let the bot go on when you say nothing (Settings, Silence tab,
+  "When you say nothing"; off by default): 15 seconds to 5 minutes after the bot has
+  finished speaking, a message goes to the model as if you had said it, and the model
+  answers that. By default it says you said nothing for a while; under "Said to the
+  model for you" each session can write its own, such as "Go on with the story" (with
+  Reset to default). The transcript shows it as a quiet note, and it never becomes the
+  session's title. After three in a row it waits until you speak again. A new time
+  applies at once, a new text the next time the time is up; messages already sent
+  keep their text.
 - Two separate settings in the Sounds tab let the bot make sounds such as a laugh or
   a sigh with Chatterbox's Turbo model, which performs nine tags such as `[laugh]`
   and reads any other bracket text aloud. "Voice actions as sounds" turns actions the

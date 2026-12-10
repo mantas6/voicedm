@@ -54,6 +54,12 @@ from voicedm.config import (
     Config,
 )
 from voicedm.host_memory import host_memory
+from voicedm.silence import (
+    DEFAULT_SILENCE_MESSAGE,
+    SILENCE_MESSAGE_LENGTH,
+    effective_silence_message,
+    stored_silence_message,
+)
 from voicedm.sound_tags import (
     DEFAULT_SOUND_TAG_PROMPT,
     SOUND_TAG_PROMPT_LENGTH,
@@ -348,8 +354,8 @@ class NewSession(BaseModel):
 class SessionPatch(BaseModel):
     """Fields to change. ``None`` defaults are never validated, so an explicit null is
     rejected (except for ``prompt_id``, where null means none, and
-    ``sound_tag_prompt``, where it means the built-in one); an empty system prompt is a
-    valid prompt (no system message)."""
+    ``sound_tag_prompt`` and ``silence_message``, where it means the built-in one); an
+    empty system prompt is a valid prompt (no system message)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -375,6 +381,10 @@ class SessionPatch(BaseModel):
     # Seconds the user may say nothing after a reply before the model is told so, 0
     # for never; one of ``SILENCE_TIMEOUTS``.
     silence_timeout: SilenceTimeout = Field(default=None)
+    # The session's own text the model gets for the silence; null, empty or the
+    # built-in text is stored as null, which stands for the built-in one. A call
+    # sends a new one the next time the timer fires.
+    silence_message: str | None = Field(default=None, max_length=SILENCE_MESSAGE_LENGTH)
     # Whether the model is asked to reason before it answers: "default" (not asked
     # either way), "on" or "off"; one of ``REASONINGS``.
     reasoning: Reasoning = Field(default=None)
@@ -468,12 +478,15 @@ def create_app(
 
     def with_call_state(session: dict) -> dict:
         """A session as the page gets it: whether a call runs on it, and the sound tag
-        instruction in use and the built-in one, for its Reset button."""
+        instruction and the silence message in use and the built-in ones, for their
+        Reset buttons."""
         return {
             **session,
             "in_call": active_call(session["id"]) is not None,
             "sound_tag_prompt_effective": effective_sound_tag_prompt(session["sound_tag_prompt"]),
             "sound_tag_prompt_default": DEFAULT_SOUND_TAG_PROMPT,
+            "silence_message_effective": effective_silence_message(session["silence_message"]),
+            "silence_message_default": DEFAULT_SILENCE_MESSAGE,
         }
 
     async def existing_session(request: Request, session_id: int) -> dict:
@@ -540,6 +553,7 @@ def create_app(
         expressions, context_size, prompt_id = False, DEFAULT_CONTEXT_SIZE, None
         keep_alive, vad_stop_ms = DEFAULT_KEEP_ALIVE, DEFAULT_VAD_STOP_MS
         stt_engine, silence_timeout = DEFAULT_STT_ENGINE, DEFAULT_SILENCE_TIMEOUT
+        silence_message = None
         reasoning, sound_tags, sound_tag_text = DEFAULT_REASONING, False, None
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
@@ -548,6 +562,7 @@ def create_app(
             keep_alive, vad_stop_ms = source["keep_alive"], source["vad_stop_ms"]
             silence_timeout, reasoning = source["silence_timeout"], source["reasoning"]
             sound_tags, sound_tag_text = source["sound_tags"], source["sound_tag_prompt"]
+            silence_message = source["silence_message"]
             # A recogniser this server no longer runs is not passed on.
             if source["stt_engine"] in config.stt_engines:
                 stt_engine = source["stt_engine"]
@@ -573,6 +588,7 @@ def create_app(
             vad_stop_ms=vad_stop_ms,
             stt_engine=stt_engine,
             silence_timeout=silence_timeout,
+            silence_message=silence_message,
             reasoning=reasoning,
             sound_tags=sound_tags,
             sound_tag_prompt=sound_tag_text,
@@ -614,6 +630,8 @@ def create_app(
             changes["ollama_server"] = None
         if "sound_tag_prompt" in changes:
             changes["sound_tag_prompt"] = stored_sound_tag_prompt(changes["sound_tag_prompt"])
+        if "silence_message" in changes:
+            changes["silence_message"] = stored_silence_message(changes["silence_message"])
         problem = None
         if "model" in changes or server is not None:
             problem = await upstreams.check_model(changes.get("model", current["model"]), server)

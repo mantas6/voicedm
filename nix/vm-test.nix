@@ -188,13 +188,24 @@ pkgs.testers.runNixOSTest {
         server.fail("ls -d /var/lib/voicedm/models/*parakeet*")
         server.fail("journalctl -u voicedm | grep -i parakeet")
 
-    with subtest("a silence timer is picked"):
+    with subtest("a silence timer is picked, with the session's own message"):
         assert created["silence_timeout"] == 0, created
         timed = send("PATCH", f"/api/sessions/{created['id']}", {"silence_timeout": 15})
         assert timed["silence_timeout"] == 15, timed
         client.fail(
             "curl -sf -X PATCH -H 'content-type: application/json' "
             f"-d '{{\"silence_timeout\": 10}}' http://server:8780/api/sessions/{created['id']}"
+        )
+        assert created["silence_message"] is None, created
+        assert created["silence_message_effective"] == created["silence_message_default"]
+        own = send(
+            "PATCH", f"/api/sessions/{created['id']}", {"silence_message": "Go on with the story."}
+        )
+        assert own["silence_message_effective"] == "Go on with the story.", own
+        client.fail(
+            "curl -sf -X PATCH -H 'content-type: application/json' "
+            f"-d '{{\"silence_message\": \"{'a' * 2001}\"}}' "
+            f"http://server:8780/api/sessions/{created['id']}"
         )
 
     with subtest("a reasoning setting is picked"):
@@ -249,6 +260,7 @@ pkgs.testers.runNixOSTest {
         assert 1 <= len(silent) <= 2, messages
         assert all(m["role"] == "user" for m in silent), messages
         assert messages[4]["kind"] == "silence", messages
+        assert {m["content"] for m in silent} == {"Go on with the story."}, messages
         assert set(bot) == {"Paris is the capital of France."}, messages
         assert len(bot) >= 3, messages
         server.succeed("journalctl -u voicedm | grep -q 'a typed message of 15 characters'")
@@ -280,8 +292,10 @@ pkgs.testers.runNixOSTest {
         # Asked to reason, the model refused once; the request went again without
         # the option, and so did every later one of the call. A warm-up never asks.
         chats = [line for line in requests.splitlines() if "/api/chat" in line]
-        assert [line.split("think=")[1] for line in chats[:2]] == ["True", "None"], chats
+        assert [line.split("think=")[1].split()[0] for line in chats[:2]] == ["True", "None"], chats
         assert sum("think=True" in line for line in requests.splitlines()) == 1, requests
+        # The silence went to the model with the session's own text.
+        assert 'last="Go on with the story."' in requests, requests
         server.succeed("journalctl -u voicedm | grep -q 'Ollama refused think=True'")
         # That Ollama gives the model only 8192, and the server notices.
         server.succeed(

@@ -13,7 +13,7 @@ its list of loaded models (``/api/ps``) then says, holding ``SIZE`` bytes of mem
 request without a prompt and with ``keep_alive`` 0 unloads the model, as on a real
 Ollama. Like a real Ollama for a model that cannot reason, it refuses a request with
 ``think: true``. Each request is logged with its context size, ``keep_alive`` and
-``think``.
+``think``, and a chat request also with its last message.
 """
 
 import io
@@ -105,9 +105,13 @@ class Handler(BaseHTTPRequestHandler):
         size = (request.get("options") or {}).get("num_ctx")
         keep_alive = request.get("keep_alive")
         if self.service == "ollama":
+            last = ""
+            if self.path == "/api/chat":
+                messages = request.get("messages") or [{}]
+                last = f" last={json.dumps(messages[-1].get('content'))}"
             print(
                 f"ollama {self.path} model={request.get('model')} num_ctx={size} "
-                f"keep_alive={keep_alive} think={request.get('think')}",
+                f"keep_alive={keep_alive} think={request.get('think')}{last}",
                 flush=True,
             )
         if self.service == "ollama" and request.get("model") != self.model:

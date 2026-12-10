@@ -185,8 +185,9 @@ turn starts would drop a second message sent right behind it. So:
 ### Settings and mid-call changes
 
 Each session stores its own model, context size, keep-alive time, speech pause, voice,
-system prompt, silence timer, whether actions are voiced as sounds and whether the
-model is asked for sound tags, with the instruction for them (below). The UI can
+system prompt, silence timer with the message it sends, whether actions are voiced as
+sounds and whether the model is asked for sound tags, with the instruction for them
+(below). The UI can
 change them at any time:
 
 - Between calls, the new values apply to the next call.
@@ -196,7 +197,7 @@ change them at any time:
   effect from the next turn. (The system prompt is the LLM service's `system_instruction` setting, not a
   message in the context: Pipecat deprecates system messages in `LLMContext`.)
   Voicing actions as sounds switches from the next sentence, and the silence timer
-  at once. A change to asking for sound tags, or to its instruction, goes to the LLM
+  at once; a new silence message is sent the next time the timer fires. A change to asking for sound tags, or to its instruction, goes to the LLM
   service as a new system instruction from the next turn (the TTS service cleans tags
   from the next sentence).
   The speech recogniser is the exception: it applies from the next call.
@@ -216,7 +217,7 @@ names alone, from `/api/tags`.
 A new session copies the settings of a session named in the request (the page sends the
 one it shows), else of the most recently used session, including the Ollama server its
 model is on, its context size, its keep-alive time, its speech pause and its silence
-timer. The very first session gets a context size of 4096, a keep-alive time of 2 hours,
+timer and message. The very first session gets a context size of 4096, a keep-alive time of 2 hours,
 a speech pause of 0.2 s, no silence timer and `VOICEDM_DEFAULT_MODEL` (on the first server
 that lists it) or else the first model of the first server that answers,
 `VOICEDM_DEFAULT_VOICE` or else the first listed voice, and a built-in default system
@@ -290,12 +291,20 @@ Each session can have the bot go on when the user says nothing (`silence_timeout
 seconds: 0 for off, the default and what older sessions get, or 15, 30, 60, 120 or
 300). In a call, `SilenceTimer` (`silence.py`) counts once a reply has been played to
 its end and the bot has stopped speaking; when the time is up it adds a user message,
-`[The user has said nothing for a while.]`, and the model answers it as it would
-speech. The message says only that, no instruction, so the character decides what to
-make of it. (Tried on a role-play model against `(silence)`, `*says nothing*` and
+by default `[The user has said nothing for a while.]`, and the model answers it as it
+would speech. The built-in message says only that, no instruction, so the character
+decides what to make of it. (Tried on a role-play model against `(silence)`, `*says nothing*` and
 `(Nothing is said for a while.)`: the bare ones were at times taken for no cue, and
 the model copied the parentheses into its spoken reply; the bracketed note was
 answered in character every time and never copied.)
+
+Each session can send its own text instead (`silence_message`, at most 2000
+characters), such as asking the model to go on with the story. It works like the
+instruction for sound tags: null stands for the built-in message, so a better one
+later reaches the sessions that never changed it, and empty text or the built-in text
+is stored as null. The text is sent on one line (runs of spaces and line breaks
+become one space), as messages are stored, so the call's context and the history hold
+the same text. A change during a call is sent the next time the timer fires.
 
 - The timer stops when the user starts speaking, while a reply is asked for and not
   yet played (from the user aggregator's context frame to the reply's end passing the
@@ -318,10 +327,11 @@ answered in character every time and never copied.)
   words. A typed message does count: like speech it stops the timer and starts the
   count of silences in a row again. It is stored as a `user` message with
   `kind` `'silence'` (null for everything else), with the text the model saw, so the
-  context of later calls and the fold's transcript have it as the model had it. The
-  page shows such a message as a quiet note ("You said nothing for a while") and is
-  told of a new one with `{"type": "silence"}`; a session's title and message count
-  leave them out.
+  context of later calls and the fold's transcript have it as the model had it; a
+  later change of the session's text leaves it as it was. The page shows such a
+  message as a quiet note ("You said nothing for a while") and is told of a new one
+  with `{"type": "silence"}`; a session's title and message count leave them out.
+  Only the kind marks a silence, never its text.
 
 ### Keeping models loaded
 
@@ -524,6 +534,7 @@ sessions (
   reasoning     TEXT NOT NULL DEFAULT 'default', -- Ollama's think: default (not sent), on, off
   sound_tags    INTEGER NOT NULL DEFAULT 0, -- ask the model for sound tags, clean them
   sound_tag_prompt TEXT,         -- the session's instruction for them; NULL: built-in
+  silence_message TEXT,          -- what a silence sends the model; NULL: built-in
   prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL
                                  -- saved prompt the text was picked from or saved as
 )
@@ -703,7 +714,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default` |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default` |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -757,26 +768,31 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   button in the top bar opens it (with the model and voice as its summary on wider
   screens), and Done, Escape or a tap beside it closes it. On a phone it is a sheet
   from the bottom; on a wider screen a centred dialog. It is closed when the page
-  loads and can be used during a call. Its controls are in five tabs under the
+  loads and can be used during a call. Its controls are in six tabs under the
   heading: Prompt (the system prompt and the saved prompts), Model (the model, context
   size, keep-alive, reasoning), Speech (voice, speech recognition, the pause that ends
-  what you said, "When you say nothing"), Sounds ("voice actions as sounds", "ask the
-  model for sound tags" with its instruction in a text field under it) and Memory
+  what you said), Sounds ("voice actions as sounds", "ask the model for sound tags"
+  with its instruction in a text field under it), Silence ("When you say nothing",
+  and under it "Said to the model for you", the message a silence sends) and Memory
   (the unload button and the memory in use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
   and right arrows move between them (round the ends), Home and End go to the first
   and last, and only the selected tab is in the Tab order. Settings opens on the tab
   used last, remembered in `localStorage` (if storage is blocked, only until the page
   is loaded again). The tab row stays in place while a tab's content scrolls, and the
   dialog keeps one height whichever tab is shown (the full sheet on a phone, where the
-  tabs share the width), so the row does not move under a finger. On a phone too
-  narrow for all five names the row scrolls sideways instead (no scroll bar, no
-  smaller text, no second row), and the tab shown is scrolled into sight, also when
-  Settings opens on it. The outcome note shows under the tabs. Every control applies at once; the system prompt is
+  tabs share the width), so the row does not move under a finger. On a desktop the six
+  names fit the dialog's width. On a phone too narrow for them (390 px is) the row
+  scrolls sideways instead (no scroll bar, no smaller text, no second row); an edge
+  with more tabs beyond it fades out, so a name cut there reads as one of more. The
+  tab shown is scrolled into sight, also when Settings opens on it, with about 32 px
+  of the tab beside it still showing (the first and last tab scroll the row to its
+  end). The outcome note shows under the tabs. Every control applies at once; the system prompt is
   stored when the field loses focus, its tab is left or the panel closes, if it
-  changed, and so is the sound tag instruction. That field stays editable while its
-  checkbox is off, shown dashed and dimmed with a line under it saying whether it is
-  the default or the session's own text and whether it is used; Reset to default is
-  offered while it is not the default. Text that could not be stored stays in the field, with the reason, and is
+  changed, and so are the sound tag instruction and the silence message. Those two
+  fields share their code and look: each stays editable while its setting is off (the
+  checkbox, or the timer at "Wait for me"), shown dashed and dimmed with a line under
+  it saying whether it is the default or the session's own text and whether it is
+  used; Reset to default is offered while it is not the default. Text that could not be stored stays in the field, with the reason, and is
   tried again the next time. With several Ollama servers the server comes first in the
   settings summary: `server · model · voice`. The server is shown by its host without
   the port (`gpu.example.lan`), or as host and port for servers that share a host;
@@ -967,6 +983,7 @@ src/voicedm/
   tts_chatterbox.py
   expressions.py           actions such as *laughs* to Chatterbox sound tags
   sound_tags.py            the instruction asking for sound tags, and their cleaning
+  silence.py               the silence timer and the message it sends
   storage.py               SQLite access and migrations
   memory.py                prompt layout, summary folding
   upstream.py              Ollama and Chatterbox listing, health, warm-up

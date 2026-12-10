@@ -159,6 +159,11 @@ MIGRATIONS: list[str] = [
     ALTER TABLE sessions ADD COLUMN sound_tags INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE sessions ADD COLUMN sound_tag_prompt TEXT;
     """,
+    # The session's own text the model gets when the user says nothing for a while
+    # (see ``silence``); null for the built-in one, as for older sessions.
+    """
+    ALTER TABLE sessions ADD COLUMN silence_message TEXT;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -172,6 +177,7 @@ SESSION_FIELDS = (
     "vad_stop_ms",
     "stt_engine",
     "silence_timeout",
+    "silence_message",
     "reasoning",
     "sound_tags",
     "sound_tag_prompt",
@@ -299,6 +305,7 @@ class Storage:
         vad_stop_ms: int,
         stt_engine: str,
         silence_timeout: int,
+        silence_message: str | None,
         reasoning: str,
         sound_tags: bool,
         sound_tag_prompt: str | None,
@@ -308,8 +315,9 @@ class Storage:
         cursor = self._conn.execute(
             "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
             " system_prompt, expressions, context_size, keep_alive, vad_stop_ms,"
-            " stt_engine, silence_timeout, reasoning, sound_tags, sound_tag_prompt, prompt_id)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " stt_engine, silence_timeout, silence_message, reasoning, sound_tags,"
+            " sound_tag_prompt, prompt_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 stamp,
                 stamp,
@@ -323,6 +331,7 @@ class Storage:
                 vad_stop_ms,
                 stt_engine,
                 silence_timeout,
+                silence_message,
                 reasoning,
                 int(sound_tags),
                 sound_tag_prompt,
@@ -386,6 +395,7 @@ class Storage:
         vad_stop_ms: int = DEFAULT_VAD_STOP_MS,
         stt_engine: str = DEFAULT_STT_ENGINE,
         silence_timeout: int = DEFAULT_SILENCE_TIMEOUT,
+        silence_message: str | None = None,
         reasoning: str = DEFAULT_REASONING,
         sound_tags: bool = False,
         sound_tag_prompt: str | None = None,
@@ -403,6 +413,7 @@ class Storage:
             vad_stop_ms,
             stt_engine,
             silence_timeout,
+            silence_message,
             reasoning,
             sound_tags,
             sound_tag_prompt,
@@ -411,10 +422,10 @@ class Storage:
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
         """Change some of model, Ollama server, voice, system prompt, expressions,
-        context size, keep-alive time, speech pause, speech recogniser, silence timer,
-        reasoning, sound tags (whether, and the instruction) and saved prompt id. None
-        if no such session; IntegrityError for the id of a saved prompt that does not
-        exist."""
+        context size, keep-alive time, speech pause, speech recogniser, silence timer
+        (how long, and the text the model gets), reasoning, sound tags (whether, and
+        the instruction) and saved prompt id. None if no such session; IntegrityError
+        for the id of a saved prompt that does not exist."""
         return await self._run(self._update_session, session_id, changes)
 
     async def delete_session(self, session_id: int) -> bool:

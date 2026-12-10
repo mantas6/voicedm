@@ -86,6 +86,9 @@
           <button id="tab-sounds" type="button" class="settings-tab" role="tab"
                   aria-selected="false" aria-controls="panel-sounds" tabindex="-1"
                   data-tab="sounds">Sounds</button>
+          <button id="tab-silence" type="button" class="settings-tab" role="tab"
+                  aria-selected="false" aria-controls="panel-silence" tabindex="-1"
+                  data-tab="silence">Silence</button>
           <button id="tab-memory" type="button" class="settings-tab" role="tab"
                   aria-selected="false" aria-controls="panel-memory" tabindex="-1"
                   data-tab="memory">Memory</button>
@@ -200,22 +203,6 @@
                 by the time added: 0.6 seconds later at 0.8.</small>
             </div>
           </div>
-          <div class="wide size-field">
-            <label for="silence-timeout">When you say nothing</label>
-            <div class="size-row">
-              <select id="silence-timeout" aria-describedby="silence-timeout-hint">
-                <option value="0">Wait for me (default)</option>
-                <option value="15">Go on after 15 seconds</option>
-                <option value="30">Go on after 30 seconds</option>
-                <option value="60">Go on after 1 minute</option>
-                <option value="120">Go on after 2 minutes</option>
-                <option value="300">Go on after 5 minutes</option>
-              </select>
-              <small id="silence-timeout-hint">If you stay quiet this long after the bot
-                has spoken, the bot is told you said nothing and answers that. After three
-                times in a row it waits until you speak again.</small>
-            </div>
-          </div>
         </div>
         <div id="panel-sounds" class="settings-body" role="tabpanel"
              aria-labelledby="tab-sounds" hidden>
@@ -235,13 +222,44 @@
                 Separate from the setting above. Needs Chatterbox's Turbo model.</small>
             </span>
           </label>
-          <div id="sound-tag-field" class="wide sound-tag-field">
+          <div id="sound-tag-field" class="wide default-text sound-tag-field">
             <label for="sound-tag-prompt">Added to the system prompt</label>
             <textarea id="sound-tag-prompt" rows="5" maxlength="2000"
                       aria-describedby="sound-tag-state"></textarea>
-            <div class="sound-tag-row">
+            <div class="default-text-row">
               <button id="reset-sound-tags" type="button" class="button">Reset to default</button>
-              <small id="sound-tag-state" class="sound-tag-state"></small>
+              <small id="sound-tag-state" class="default-text-state"></small>
+            </div>
+          </div>
+        </div>
+        <div id="panel-silence" class="settings-body" role="tabpanel"
+             aria-labelledby="tab-silence" hidden>
+          <div class="wide size-field">
+            <label for="silence-timeout">When you say nothing</label>
+            <div class="size-row">
+              <select id="silence-timeout" aria-describedby="silence-timeout-hint">
+                <option value="0">Wait for me (default)</option>
+                <option value="15">Go on after 15 seconds</option>
+                <option value="30">Go on after 30 seconds</option>
+                <option value="60">Go on after 1 minute</option>
+                <option value="120">Go on after 2 minutes</option>
+                <option value="300">Go on after 5 minutes</option>
+              </select>
+              <small id="silence-timeout-hint">If you stay quiet this long after the bot
+                has spoken, the bot is told you said nothing and answers that. After three
+                times in a row it waits until you speak again.</small>
+            </div>
+          </div>
+          <div id="silence-message-field" class="wide default-text">
+            <label for="silence-message">Said to the model for you</label>
+            <small id="silence-message-hint" class="default-text-hint">When the time is up,
+              this text goes to the model as if you had said it. Write what the model should
+              do when you go quiet, for example: Go on with the story.</small>
+            <textarea id="silence-message" rows="3" maxlength="2000"
+                      aria-describedby="silence-message-hint silence-message-state"></textarea>
+            <div class="default-text-row">
+              <button id="reset-silence-message" type="button" class="button">Reset to default</button>
+              <small id="silence-message-state" class="default-text-state"></small>
             </div>
           </div>
         </div>
