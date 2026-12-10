@@ -43,6 +43,7 @@ from voicedm.bot import (
     settings_frames,
 )
 from voicedm.memory import SUMMARY_HEADER, CallMemory, MemoryLLMService, build_context
+from voicedm.ollama_llm import ThinkOption
 from voicedm.storage import Storage
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.upstream import Upstreams
@@ -107,12 +108,18 @@ PROMPT_TOKENS = 120  # what the fake Ollama reports for each prompt
 class FakeOllama:
     """Ollama's native chat API, answering each request with the next scripted reply
     (a list for ``Reply``, or a whole ``httpx.Response`` such as an error). Records
-    the server, model, options, system instruction and messages of every request."""
+    the server, model, options, ``think`` option (None when not sent), system
+    instruction and messages of every request.
+
+    A request whose ``think`` value is in ``refuse_think`` is refused as a real
+    Ollama refuses ``think: true`` for a model that cannot reason, without taking a
+    reply."""
 
     def __init__(self, replies: list) -> None:
         self.replies = list(replies)
         self.requests: list[dict] = []
         self.streams: list[Reply] = []
+        self.refuse_think: set[bool] = set()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -125,10 +132,14 @@ class FakeOllama:
                 "stream": body["stream"],
                 "options": body["options"],
                 "keep_alive": body["keep_alive"],
+                "think": body.get("think"),
                 "system": system,
                 "messages": messages[1:] if system is not None else messages,
             }
         )
+        if "think" in body and body["think"] in self.refuse_think:
+            error = f'"{body["model"]}" does not support thinking'
+            return httpx.Response(400, json={"error": error})
         reply = self.replies.pop(0)
         if isinstance(reply, httpx.Response):
             return reply
@@ -188,6 +199,7 @@ class Call:
         self.ollama = FakeOllama(replies)
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(self._route))
         upstreams = Upstreams(SERVERS, "http://tts.test", self.http)
+        self.notices: list[str] = []  # what the call told the page of the reasoning
         self.llm = MemoryLLMService(
             summary=session["summary"],
             upstreams=upstreams,
@@ -197,7 +209,9 @@ class Call:
                 system_instruction=session["system_prompt"],
                 context_size=session["context_size"],
                 keep_alive=session["keep_alive"],
+                reasoning=session["reasoning"],
             ),
+            think=ThinkOption(notify=self.notices.append),
         )
         self.tts = ChatterboxTTSService(
             base_url="http://tts.test",
@@ -597,8 +611,9 @@ async def test_requests_carry_the_context_size_and_a_new_one_applies_next_turn(s
     )
 
 
-async def test_thinking_is_neither_spoken_nor_stored(store):
-    session = await store.create_session("model-a", "Alpha.wav", "")
+@pytest.mark.parametrize("reasoning", ["default", "on"])
+async def test_thinking_is_neither_spoken_nor_stored(store, reasoning):
+    session = await store.create_session("model-a", "Alpha.wav", "", reasoning=reasoning)
     reply = [("think", "The user greets me."), ("think", " Answer kindly."), "Hello", " there."]
     async with Call(store, session, [], [reply]) as call:
         await call.say("Hi")
@@ -704,6 +719,114 @@ def test_settings_frames_only_for_changed_services():
     assert (frame.delta.context_size, frame.delta.system_instruction) == (8192, "p")
     (frame,) = settings_frames({"keep_alive": 1800})
     assert frame.delta.keep_alive == 1800
+    (frame,) = settings_frames({"reasoning": "off"})
+    assert frame.delta.reasoning == "off"
+
+
+# -- reasoning --
+
+
+async def test_requests_ask_for_reasoning_as_set_and_a_change_applies_next_turn(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    assert session["reasoning"] == "default"
+    async with Call(store, session, [], [["One."], ["Two."], ["Three."]]) as call:
+        await call.say("First")
+        await call.wait_for_messages(2)
+        await call.worker.queue_frames(settings_frames({"reasoning": "on"}))
+        await call.say("Second")
+        await call.wait_for_messages(4)
+        await call.worker.queue_frames(settings_frames({"reasoning": "off"}))
+        await call.say("Third")
+        await call.wait_for_messages(6)
+    # The model and its context size stay as they were: nothing is reloaded.
+    assert [(r["think"], r["model"], r["options"]) for r in call.ollama.requests] == [
+        (None, "model-a", {"num_ctx": 4096}),
+        (True, "model-a", {"num_ctx": 4096}),
+        (False, "model-a", {"num_ctx": 4096}),
+    ]
+    assert call.notices == []
+
+
+async def test_a_refused_reasoning_setting_is_left_out_for_the_rest_of_the_call(store):
+    session = await store.create_session("model-a", "Alpha.wav", "", reasoning="on")
+    replies = [["One."], ["Two."], ["Three."]]
+    async with Call(store, session, [], replies) as call:
+        call.ollama.refuse_think = {True}  # a model that cannot reason
+        await call.say("First")
+        await call.wait_for_messages(2)
+        await call.say("Second")
+        await call.wait_for_messages(4)
+        # Another model is asked again: what one model refused says nothing of it.
+        await call.worker.queue_frames(settings_frames({"model": "model-b"}))
+        call.ollama.refuse_think = set()
+        await call.say("Third")
+        messages = await call.wait_for_messages(6)
+    # The refused request went once more without the option; the next reply was
+    # one request only.
+    assert [(r["model"], r["think"]) for r in call.ollama.requests] == [
+        ("model-a", True),
+        ("model-a", None),
+        ("model-a", None),
+        ("model-b", True),
+    ]
+    assert [m["content"] for m in messages if m["role"] == "assistant"] == [
+        "One.",
+        "Two.",
+        "Three.",
+    ]
+    assert call.reports == []  # no error: the call went on as if nothing happened
+    assert call.notices == [
+        "The model “model-a” cannot reason, so the Reasoning setting is left out."
+    ]
+
+
+async def test_a_refused_off_is_left_out_too(store):
+    session = await store.create_session("model-a", "Alpha.wav", "", reasoning="off")
+    async with Call(store, session, [], [["One."], ["Two."]]) as call:
+        call.ollama.refuse_think = {False}  # as an Ollama of another version might
+        await call.say("First")
+        await call.wait_for_messages(2)
+        await call.say("Second")
+        await call.wait_for_messages(4)
+    assert [r["think"] for r in call.ollama.requests] == [False, None, None]
+    assert call.reports == []
+    assert call.notices == [
+        "The model “model-a” cannot be asked not to reason, so the Reasoning setting is left out."
+    ]
+
+
+async def test_reasoning_written_into_the_answer_is_neither_spoken_nor_stored(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    # Tags split across pieces, as tokens come.
+    reply = ["<thi", "nk>The user greets me.", " Be kind.</th", "ink>Hello", " there."]
+    async with Call(store, session, [], [reply]) as call:
+        await call.say("Hi")
+        messages = await call.wait_for_messages(2)
+    assert messages[1]["content"] == "Hello there."
+    assert " ".join(r["input"].strip() for r in call.tts_requests) == "Hello there."
+    assert call.notices == []
+
+
+async def test_a_model_that_reasons_when_asked_not_to_is_no_longer_asked(store):
+    """Its template closes an empty reasoning block and it reasons on anyway, ending
+    with a lone closing tag; without the option, Ollama keeps its reasoning apart."""
+    session = await store.create_session("model-a", "Alpha.wav", "", reasoning="off")
+    first = ["The user greets me, so I greet back\n</think>\n\nHello", " there."]
+    second = [("think", "Again a greeting."), "Hi", " again."]
+    async with Call(store, session, [], [first, second]) as call:
+        await call.say("Hi")
+        messages = await call.wait_for_messages(2)
+        await call.say("Hi again")
+        messages = await call.wait_for_messages(4)
+    assert [m["content"] for m in messages if m["role"] == "assistant"] == [
+        "Hello there.",
+        "Hi again.",
+    ]
+    assert [r["think"] for r in call.ollama.requests] == [False, None]
+    assert call.notices == [
+        "The model “model-a” reasons even when asked not to, so the Reasoning setting is "
+        "left out and its reasoning is kept apart, unspoken."
+    ]
 
 
 # -- summary memory --

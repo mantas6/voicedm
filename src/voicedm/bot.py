@@ -60,7 +60,7 @@ from voicedm.memory import (
     build_context,
     ollama_summariser,
 )
-from voicedm.ollama_llm import OllamaChatLLMService
+from voicedm.ollama_llm import Dropped, OllamaChatLLMService, ThinkOption
 from voicedm.silence import SILENCE_MESSAGE, SilenceTimer
 from voicedm.storage import SILENCE, Storage
 from voicedm.stt import (
@@ -393,6 +393,8 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
         llm["context_size"] = changes["context_size"]
     if "keep_alive" in changes:
         llm["keep_alive"] = changes["keep_alive"]
+    if "reasoning" in changes:
+        llm["reasoning"] = changes["reasoning"]
     if llm:
         frames.append(LLMUpdateSettingsFrame(delta=OllamaChatLLMService.Settings(**llm)))
     if "voice" in changes:
@@ -469,6 +471,9 @@ class Bot:
         self.config = config
         self.whisper: WhisperModel | None = None
         self.parakeet = ParakeetLoader(config) if PARAKEET in config.stt_engines else None
+        # The ``think`` values left out for a model, learnt in earlier calls (see
+        # ``ThinkOption``); kept until the server stops.
+        self.think_dropped: Dropped = {}
 
     async def load(self) -> None:
         """Load Whisper once, at startup."""
@@ -535,6 +540,9 @@ class Bot:
         keep_alive = session["keep_alive"]
         vad_stop_ms = session["vad_stop_ms"]
         silence_timeout = session["silence_timeout"]
+        # Whether the model is asked to reason (Ollama's ``think``); a change applies
+        # from the next reply, and never reloads the model.
+        reasoning = session["reasoning"]
         # The speech recogniser is the session's at the start of the call; a change
         # applies from the next call. One the server does not offer (any more) gives
         # way to Whisper.
@@ -548,8 +556,8 @@ class Bot:
         context = LLMContext(messages=build_context(session, history))
         logger.info(
             f"Call {pc_id} on session {call.session_id}: model {model} on {server}, context "
-            f"{context_size}, kept loaded {keep_alive}s, voice {voice}, speech pause "
-            f"{vad_stop_ms} ms, speech recognition {engine}, silence timer "
+            f"{context_size}, kept loaded {keep_alive}s, reasoning {reasoning}, voice "
+            f"{voice}, speech pause {vad_stop_ms} ms, speech recognition {engine}, silence timer "
             f"{f'{silence_timeout}s' if silence_timeout else 'off'}, {len(history)} earlier "
             f"messages, {len(context.messages)} of them after the summary "
             f"({len(session['summary'])} characters)"
@@ -578,6 +586,13 @@ class Bot:
         def stt_fell_back(message: str) -> None:
             send({"type": "notice", "key": "stt", "message": message})
 
+        def think_left_out(message: str) -> None:
+            send({"type": "notice", "key": "think", "message": message})
+
+        # What did not work of the reasoning setting for a model, shared by the
+        # replies and the summaries and with later calls, so none sends it again.
+        think = ThinkOption(notify=think_left_out, dropped=self.think_dropped)
+
         stt: SharedWhisperSTTService | ParakeetSTTService
         if engine == PARAKEET and self.parakeet is not None:
             stt = ParakeetSTTService(
@@ -600,7 +615,9 @@ class Bot:
                 system_instruction=session["system_prompt"],
                 context_size=context_size,
                 keep_alive=keep_alive,
+                reasoning=reasoning,
             ),
+            think=think,
         )
         tts = ChatterboxTTSService(
             base_url=config.chatterbox_url,
@@ -614,7 +631,7 @@ class Bot:
         )
         # Summarises with the call's current model, server, context size and keep-alive
         # time, as the session has them, so no second model gets loaded and none is
-        # reloaded.
+        # reloaded; asked not to reason when the session's reasoning is off.
         summarise = ollama_summariser(
             upstreams,
             lambda: model,
@@ -623,6 +640,8 @@ class Bot:
             lambda: server,
             lambda: context_size,
             lambda: keep_alive,
+            lambda: reasoning,
+            think,
         )
 
         def memory_news(message: dict) -> None:
@@ -723,7 +742,7 @@ class Bot:
             await worker.cancel(reason=reason)
 
         async def update_settings(changes: dict[str, Any]) -> None:
-            nonlocal server, model, context_size, keep_alive
+            nonlocal server, model, context_size, keep_alive, reasoning
             logger.info(f"Call {pc_id}: settings changed: {sorted(changes)}")
             moved = changes.get("ollama_server") or server
             if moved != server:
@@ -732,6 +751,7 @@ class Bot:
             model = changes.get("model", model)
             context_size = changes.get("context_size", context_size)
             keep_alive = changes.get("keep_alive", keep_alive)
+            reasoning = changes.get("reasoning", reasoning)
             if "expressions" in changes:
                 tts.expressions = changes["expressions"]
             if "silence_timeout" in changes:

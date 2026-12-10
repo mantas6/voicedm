@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -25,9 +26,13 @@ OLLAMA_UNLOAD_TIMEOUT = 10.0
 # Ollama keeps a model asked to stay for no limit until a time centuries away; one
 # that ends further away than this is shown as kept with no limit.
 NO_LIMIT_AFTER = timedelta(days=3650)
+# A quoted name in an error message, such as a model's.
+QUOTED = re.compile(r'"[^"]*"')
 
 
-def ollama_body(model: str, context_size: int, keep_alive: int, **fields: Any) -> dict[str, Any]:
+def ollama_body(
+    model: str, context_size: int, keep_alive: int, *, think: bool | None, **fields: Any
+) -> dict[str, Any]:
     """The body of every request to Ollama that uses a model (all but an unload).
 
     Ollama keeps one copy of a model loaded with one context size, and reloads it,
@@ -36,13 +41,49 @@ def ollama_body(model: str, context_size: int, keep_alive: int, **fields: Any) -
     ``context_size``. ``keep_alive`` (seconds, -1 for no limit) is how long the model
     then stays loaded after the request: each request restarts that timer with its
     own value, and one without it would leave the previous one.
+
+    ``think`` asks the model to reason before it answers (true) or not to (false);
+    None sends nothing, and the model does as it does by default. Every caller has to
+    say which (see ``think_option``). The option changes only how the model writes,
+    so a change never reloads it.
     """
-    return {
+    body = {
         "model": model,
         **fields,
         "keep_alive": keep_alive,
         "options": {"num_ctx": context_size},
     }
+    if think is not None:
+        body["think"] = think
+    return body
+
+
+def think_option(reasoning: str, *, side: bool = False) -> bool | None:
+    """Ollama's ``think`` option for a session's ``reasoning`` setting ("default",
+    "on" or "off"; see ``config.REASONINGS``): None (not sent) for the model's own
+    default.
+
+    A ``side`` request, one whose answer is not spoken (a summary), never asks for
+    reasoning: there it only costs time. It asks for none when the setting is off.
+    """
+    if reasoning == "off":
+        return False
+    if reasoning == "on" and not side:
+        return True
+    return None
+
+
+def think_refused(error: UpstreamError) -> bool:
+    """Whether Ollama refused a request because of its ``think`` option.
+
+    Ollama answers ``think: true`` for a model that cannot reason with HTTP 400 and
+    "<model> does not support thinking"; other versions may refuse other values in
+    other words, which all name the option. A model's name, which the message
+    quotes, does not count: it may have "think" in it.
+    """
+    if error.kind != "status" or error.status is None or not 400 <= error.status < 500:
+        return False
+    return error.status != 404 and "think" in QUOTED.sub("", error.detail).lower()
 
 
 OLLAMA = "the language model server (Ollama)"
@@ -319,14 +360,18 @@ class Upstreams:
         *,
         context_size: int,
         keep_alive: int,
+        think: bool | None,
     ) -> str:
         """A one-off chat completion on Ollama's native API, not streamed; the reply text.
 
         Used for side requests such as summarisation, apart from the call's own LLM.
-        ``limit`` bounds the whole request, in seconds.
+        ``limit`` bounds the whole request, in seconds. Any reasoning comes apart from
+        the text (``message.thinking``) and is dropped.
         """
         url = f"{self.ollama_url(server)}/api/chat"
-        body = ollama_body(model, context_size, keep_alive, messages=messages, stream=False)
+        body = ollama_body(
+            model, context_size, keep_alive, think=think, messages=messages, stream=False
+        )
         reply = await self._request("POST", url, limit, json=body)
         try:
             content = reply["message"]["content"]
@@ -345,6 +390,7 @@ class Upstreams:
         *,
         context_size: int,
         keep_alive: int,
+        think: bool | None,
     ) -> AsyncIterator[dict]:
         """A streamed chat completion on Ollama's native API: each piece of the answer
         as Ollama sends it (``message.content``, ``message.thinking``; the last one has
@@ -355,7 +401,9 @@ class Upstreams:
         makes Ollama stop generating.
         """
         url = f"{self.ollama_url(server)}/api/chat"
-        body = ollama_body(model, context_size, keep_alive, messages=messages, stream=True)
+        body = ollama_body(
+            model, context_size, keep_alive, think=think, messages=messages, stream=True
+        )
         try:
             async with self.client.stream(
                 "POST", url, json=body, timeout=OLLAMA_CHAT_TIMEOUT
@@ -374,9 +422,12 @@ class Upstreams:
     ) -> None:
         """Load ``model`` into memory with ``context_size`` for ``keep_alive``: a
         generate request without a prompt does only that, and leaves the cache of a
-        model already loaded with that size alone."""
+        model already loaded with that size alone.
+
+        It sends no ``think``: nothing is written, so it would change nothing, and
+        asking a model that cannot reason to would get the warm-up refused."""
         url = f"{self.ollama_url(server)}/api/generate"
-        body = ollama_body(model, context_size, keep_alive, stream=False)
+        body = ollama_body(model, context_size, keep_alive, think=None, stream=False)
         started = time.monotonic()
         await self._request("POST", url, OLLAMA_WARMUP_TIMEOUT, json=body)
         # Ollama reports no load time for a request without a prompt.

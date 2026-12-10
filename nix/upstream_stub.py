@@ -11,7 +11,9 @@ with at most ``MAX_CONTEXT`` tokens of context (by default as many as asked for)
 its list of loaded models (``/api/ps``) then says, holding ``SIZE`` bytes of memory,
 ``VRAM`` of them on a graphics card, until ``keep_alive`` runs out. A generate
 request without a prompt and with ``keep_alive`` 0 unloads the model, as on a real
-Ollama. Each request is logged with its context size and ``keep_alive``.
+Ollama. Like a real Ollama for a model that cannot reason, it refuses a request with
+``think: true``. Each request is logged with its context size, ``keep_alive`` and
+``think``.
 """
 
 import io
@@ -105,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.service == "ollama":
             print(
                 f"ollama {self.path} model={request.get('model')} num_ctx={size} "
-                f"keep_alive={keep_alive}",
+                f"keep_alive={keep_alive} think={request.get('think')}",
                 flush=True,
             )
         if self.service == "ollama" and request.get("model") != self.model:
@@ -126,6 +128,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send(400, b'{"error": "no num_ctx: the model would be reloaded"}')
         elif self.service == "ollama" and not isinstance(keep_alive, int):
             self.send(400, b'{"error": "no keep_alive: the model would keep the last time"}')
+        elif self.service == "ollama" and request.get("think") is True:
+            error = f'"{self.model}" does not support thinking'
+            self.send(400, json.dumps({"error": error}).encode())
         elif self.service == "ollama" and self.path == "/api/generate":
             self.load(size, keep_alive)
             self.send_json(

@@ -230,7 +230,9 @@ async def test_chat_returns_the_reply_text():
     ups, client = make(handler)
     async with client:
         messages = [{"role": "user", "content": "hi"}]
-        reply = await ups.chat("m", messages, limit=5, context_size=16384, keep_alive=-1)
+        reply = await ups.chat(
+            "m", messages, limit=5, context_size=16384, keep_alive=-1, think=None
+        )
         assert reply == "A summary."
     body = {
         "model": "m",
@@ -247,7 +249,7 @@ async def test_chat_failures_raise_upstream_error():
         ups, client = make(lambda request, r=response: r)
         async with client:
             with pytest.raises(UpstreamError):
-                await ups.chat("m", [], limit=5, context_size=4096, keep_alive=300)
+                await ups.chat("m", [], limit=5, context_size=4096, keep_alive=300, think=None)
 
 
 def ndjson(*pieces: dict) -> bytes:
@@ -272,7 +274,7 @@ async def test_stream_chat_yields_each_piece_and_sends_the_context_size_and_keep
         pieces = [
             p
             async for p in ups.stream_chat(
-                "m", messages, "cpu.test:11434", context_size=8192, keep_alive=1800
+                "m", messages, "cpu.test:11434", context_size=8192, keep_alive=1800, think=None
             )
         ]
     assert [p["message"]["content"] for p in pieces] == ["", "Hello.", ""]
@@ -304,7 +306,9 @@ async def test_stream_chat_failures(respond, kind, status):
     ups, client = make(respond)
     async with client:
         with pytest.raises(UpstreamError) as failure:
-            async for _ in ups.stream_chat("m", [], None, context_size=4096, keep_alive=300):
+            async for _ in ups.stream_chat(
+                "m", [], None, context_size=4096, keep_alive=300, think=None
+            ):
                 pass
     assert (failure.value.kind, failure.value.status) == (kind, status)
 
@@ -320,7 +324,9 @@ async def test_stream_chat_unreachable_and_timeout():
         ups, client = make(handler)
         async with client:
             with pytest.raises(UpstreamError) as failure:
-                async for _ in ups.stream_chat("m", [], None, context_size=4096, keep_alive=300):
+                async for _ in ups.stream_chat(
+                    "m", [], None, context_size=4096, keep_alive=300, think=None
+                ):
                     pass
         assert failure.value.kind == kind
 
@@ -549,7 +555,7 @@ async def test_side_requests_go_to_the_named_server():
     ups, client = make(handler, servers=THREE)
     async with client:
         reply = await ups.chat(
-            "small:1b", [], 5, "cpu.test:11434", context_size=4096, keep_alive=300
+            "small:1b", [], 5, "cpu.test:11434", context_size=4096, keep_alive=300, think=None
         )
         assert reply == "from cpu.test"
         assert (

@@ -153,6 +153,19 @@
                 memory for this long after the last reply.</small>
             </div>
           </div>
+          <div class="wide size-field">
+            <label for="reasoning">Reasoning</label>
+            <div class="size-row">
+              <select id="reasoning" aria-describedby="reasoning-hint">
+                <option value="default">Model default</option>
+                <option value="on">On</option>
+                <option value="off">Off</option>
+              </select>
+              <small id="reasoning-hint">A model that reasons first starts its answer
+                later, often by many seconds; Off gives the fastest spoken reply. Some
+                models reason whatever is asked.</small>
+            </div>
+          </div>
         </div>
         <div id="panel-speech" class="settings-body" role="tabpanel"
              aria-labelledby="tab-speech" hidden>

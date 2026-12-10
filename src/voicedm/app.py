@@ -41,11 +41,13 @@ from voicedm.config import (
     CONTEXT_SIZES,
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_KEEP_ALIVE,
+    DEFAULT_REASONING,
     DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_STT_ENGINE,
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_VAD_STOP_MS,
     KEEP_ALIVES,
+    REASONINGS,
     SILENCE_TIMEOUTS,
     STT_ENGINES,
     VAD_STOP_PAUSES,
@@ -299,6 +301,15 @@ def known_stt_engine(engine: str) -> str:
 SttEngine = Annotated[StrictStr, AfterValidator(known_stt_engine)]
 
 
+def offered_reasoning(reasoning: str) -> str:
+    if reasoning not in REASONINGS:
+        raise ValueError(f"the reasoning must be one of {', '.join(REASONINGS)}")
+    return reasoning
+
+
+Reasoning = Annotated[StrictStr, AfterValidator(offered_reasoning)]
+
+
 class NewPrompt(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -357,6 +368,9 @@ class SessionPatch(BaseModel):
     # Seconds the user may say nothing after a reply before the model is told so, 0
     # for never; one of ``SILENCE_TIMEOUTS``.
     silence_timeout: SilenceTimeout = Field(default=None)
+    # Whether the model is asked to reason before it answers: "default" (not asked
+    # either way), "on" or "off"; one of ``REASONINGS``.
+    reasoning: Reasoning = Field(default=None)
     # The saved prompt the system prompt was picked from or saved as; null for none.
     # The page keeps it so that it can offer to save the text over that prompt.
     prompt_id: StrictInt | None = None
@@ -505,12 +519,13 @@ def create_app(
         expressions, context_size, prompt_id = False, DEFAULT_CONTEXT_SIZE, None
         keep_alive, vad_stop_ms = DEFAULT_KEEP_ALIVE, DEFAULT_VAD_STOP_MS
         stt_engine, silence_timeout = DEFAULT_STT_ENGINE, DEFAULT_SILENCE_TIMEOUT
+        reasoning = DEFAULT_REASONING
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
             server, expressions = source["ollama_server"], source["expressions"]
             context_size, prompt_id = source["context_size"], source["prompt_id"]
             keep_alive, vad_stop_ms = source["keep_alive"], source["vad_stop_ms"]
-            silence_timeout = source["silence_timeout"]
+            silence_timeout, reasoning = source["silence_timeout"], source["reasoning"]
             # A recogniser this server no longer runs is not passed on.
             if source["stt_engine"] in config.stt_engines:
                 stt_engine = source["stt_engine"]
@@ -536,6 +551,7 @@ def create_app(
             vad_stop_ms=vad_stop_ms,
             stt_engine=stt_engine,
             silence_timeout=silence_timeout,
+            reasoning=reasoning,
             prompt_id=prompt_id,
         )
         return {**with_call_state(session), "messages": []}

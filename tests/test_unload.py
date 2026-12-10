@@ -77,7 +77,7 @@ def new_session(client: TestClient, **settings) -> int:
 
 
 def test_every_model_request_carries_the_context_size_and_keep_alive_together():
-    assert ollama_body("m", 8192, 7200, stream=False) == {
+    assert ollama_body("m", 8192, 7200, think=None, stream=False) == {
         "model": "m",
         "stream": False,
         "keep_alive": 7200,

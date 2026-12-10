@@ -48,6 +48,13 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   re-read of the conversation. Switching a session to another model unloads the one
   it left, and Settings has a button that unloads every model on every configured
   Ollama server, also models other programs loaded.
+- Each session picks whether its model reasons before it answers (Settings, Model
+  tab, "Reasoning"): Model default (the default; the model does as Ollama does for it),
+  On or Off. Reasoning is never spoken, but it makes the answer start later, often by
+  many seconds; Off gives the fastest spoken reply. Some models reason whatever is
+  asked. Summaries are asked not to reason only when it is Off. A model that cannot
+  take the setting gets the request again without it, and the page says so. A change
+  applies from the next reply.
 - Settings is a dialog with four tabs: Prompt, Model, Speech and Memory; it opens on
   the tab used last.
 - The Memory tab of Settings shows the memory in use: each Ollama server's loaded

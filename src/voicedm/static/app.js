@@ -38,6 +38,7 @@ const els = {
   refreshMemory: $("refresh-memory"),
   voice: $("voice"),
   expressions: $("expressions"),
+  reasoning: $("reasoning"),
   prompt: $("system-prompt"),
   savedPrompt: $("saved-prompt"),
   promptActions: $("prompt-actions"),
@@ -727,6 +728,7 @@ function renderSettings() {
   els.vadStop.value = String(s.vad_stop_ms);
   renderSttEngine(s);
   els.silenceTimeout.value = String(s.silence_timeout);
+  els.reasoning.value = s.reasoning;
   els.expressions.checked = s.expressions;
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   renderSavedPrompts();
@@ -2156,6 +2158,7 @@ els.sttEngine.addEventListener("change", () => patchSession({ stt_engine: els.st
 els.silenceTimeout.addEventListener("change", () =>
   patchSession({ silence_timeout: Number(els.silenceTimeout.value) }),
 );
+els.reasoning.addEventListener("change", () => patchSession({ reasoning: els.reasoning.value }));
 els.unloadModels.addEventListener("click", unloadModels);
 els.refreshMemory.addEventListener("click", refreshMemory);
 els.expressions.addEventListener("change", () =>

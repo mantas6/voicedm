@@ -18,6 +18,7 @@ from typing import Any, TypeVar
 from voicedm.config import (
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_KEEP_ALIVE,
+    DEFAULT_REASONING,
     DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_STT_ENGINE,
     DEFAULT_VAD_STOP_MS,
@@ -145,6 +146,12 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE messages ADD COLUMN kind TEXT;
     """,
+    # Whether the session's model is asked to reason before it answers: 'default'
+    # (not asked either way), 'on' or 'off'. Older sessions get the default, which is
+    # how they ran.
+    """
+    ALTER TABLE sessions ADD COLUMN reasoning TEXT NOT NULL DEFAULT 'default';
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -158,6 +165,7 @@ SESSION_FIELDS = (
     "vad_stop_ms",
     "stt_engine",
     "silence_timeout",
+    "reasoning",
     "prompt_id",
 )
 
@@ -281,14 +289,15 @@ class Storage:
         vad_stop_ms: int,
         stt_engine: str,
         silence_timeout: int,
+        reasoning: str,
         prompt_id: int | None,
     ) -> dict:
         stamp = now()
         cursor = self._conn.execute(
             "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
             " system_prompt, expressions, context_size, keep_alive, vad_stop_ms,"
-            " stt_engine, silence_timeout, prompt_id)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " stt_engine, silence_timeout, reasoning, prompt_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 stamp,
                 stamp,
@@ -302,6 +311,7 @@ class Storage:
                 vad_stop_ms,
                 stt_engine,
                 silence_timeout,
+                reasoning,
                 prompt_id,
             ),
         )
@@ -362,6 +372,7 @@ class Storage:
         vad_stop_ms: int = DEFAULT_VAD_STOP_MS,
         stt_engine: str = DEFAULT_STT_ENGINE,
         silence_timeout: int = DEFAULT_SILENCE_TIMEOUT,
+        reasoning: str = DEFAULT_REASONING,
         prompt_id: int | None = None,
     ) -> dict:
         return await self._run(
@@ -376,14 +387,15 @@ class Storage:
             vad_stop_ms,
             stt_engine,
             silence_timeout,
+            reasoning,
             prompt_id,
         )
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
         """Change some of model, Ollama server, voice, system prompt, expressions,
-        context size, keep-alive time, speech pause, speech recogniser, silence timer
-        and saved prompt id. None if no such session; IntegrityError for the id of a
-        saved prompt that does not exist."""
+        context size, keep-alive time, speech pause, speech recogniser, silence timer,
+        reasoning and saved prompt id. None if no such session; IntegrityError for the
+        id of a saved prompt that does not exist."""
         return await self._run(self._update_session, session_id, changes)
 
     async def delete_session(self, session_id: int) -> bool:

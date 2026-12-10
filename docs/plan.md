@@ -84,11 +84,13 @@ transport.input()
   or for none, so every request of a call (turns, warm-up, summaries) sends the
   session's context size as `options.num_ctx`. Each of them also sends the session's
   `keep_alive` (see Keeping models loaded); one body builder (`ollama_body` in
-  `upstream.py`) puts the two into every request that uses a model.
+  `upstream.py`) puts the two into every request that uses a model, with the `think`
+  option of the session's reasoning setting (see Reasoning), which each caller has to
+  give.
   The service works like Pipecat's own: each context frame is answered with the
   streamed text between `LLMFullResponseStartFrame` and `LLMFullResponseEndFrame`; the
-  model, system instruction, context size and keep-alive time change through
-  update-settings frames;
+  model, system instruction, context size, keep-alive time and reasoning change
+  through update-settings frames;
   it reports time to first byte, processing time and token usage, and logs one line
   per reply (prompt and reply tokens, load time). An interruption cancels the request,
   which closes the connection, and Ollama stops generating. A failure (unreachable,
@@ -97,9 +99,8 @@ transport.input()
   model writes the service off until the model changes, as before.
   A model that reasons sends its thinking apart from the answer (`message.thinking`):
   it is neither spoken nor stored nor kept in the context, as with the
-  OpenAI-compatible endpoint before. The `think` option is not sent, so each model
-  thinks as Ollama does by default (asking a model that cannot think either way is
-  refused by Ollama); the user-visible behaviour is unchanged.
+  OpenAI-compatible endpoint before. Reasoning a model writes into the answer text
+  itself is taken out too (see Reasoning).
 - **TTS:** a custom `ChatterboxTTSService` (about 50 lines). It requests `wav` for each
   sentence, parses the RIFF header and yields mono PCM frames at the server's rate
   (24 kHz); Pipecat resamples if that differs from the pipeline's output rate. Pipecat's sentence
@@ -343,6 +344,44 @@ server's `/api/ps` and unloads every model listed there, including ones other
 programs loaded. It may be used during a call; the call's next reply loads its model
 again.
 
+### Reasoning
+
+Some models reason before they answer, which adds seconds (on a CPU, often many) of
+silence before each spoken reply. Each session has a reasoning setting (`reasoning`):
+`default`, the default and what older sessions get, sends no `think` option, so the
+model does as Ollama does for it by default; `on` sends `think: true`, `off` sends
+`think: false`. A change during a call applies from the next reply, through an
+update-settings frame, and never reloads the model (the option only changes how the
+model writes). Summaries are not spoken, so reasoning there only costs time: they
+send `think: false` when the setting is off and nothing otherwise, never `true`. The
+warm-up writes nothing and sends no `think`.
+
+A call must never fail because of the setting:
+
+- Ollama answers `think: true` for a model that cannot reason (one whose capabilities
+  lack `thinking`) with HTTP 400 and `"<model>" does not support thinking`; current
+  versions take `think: false` for every model, but other versions may refuse it. A request
+  refused with a 4xx whose message names the option (the model's quoted name aside)
+  is sent once more without it, and the value is then left out for that model on that
+  server (`ThinkOption` in `ollama_llm.py`), for replies and summaries alike, so no
+  reply needs two requests. What was learnt is kept until the server stops, for later
+  calls too. The page gets a notice (key `think`) in each call where a value is left
+  out, as for other fallbacks: "The model “…” cannot reason, so the Reasoning setting
+  is left out."
+- A model can ignore `think: false`: its template closes an empty reasoning block,
+  and it reasons on in the answer text and ends that with a lone `</think>` before
+  the answer. The service drops reasoning in the answer text
+  as it streams (`InlineThinking`): text between `<think>` and `</think>`, and a lone
+  `</think>` with what came before it in the same piece; the earlier pieces of that
+  first reply have been spoken by then (and stored, as spoken). After such a reply
+  `think: false` is left out for that model as above, with a notice: without the
+  option Ollama keeps the model's reasoning apart, where it is not spoken. Keeping
+  this past the call means only the first call of a server run pays for it. Summaries drop the same
+  (`clean_summary`).
+- A model can reason through its template although its capabilities do not list
+  `thinking`: `think: true` is refused (and left out as above), while `think: false`
+  does stop the reasoning.
+
 ### Memory in use
 
 `GET /api/memory` is read-only and stores nothing. For each configured Ollama server,
@@ -438,6 +477,7 @@ sessions (
   vad_stop_ms   INTEGER NOT NULL DEFAULT 200,  -- silence that ends a piece of speech (VAD)
   stt_engine    TEXT NOT NULL DEFAULT 'whisper', -- speech recogniser: whisper or parakeet
   silence_timeout INTEGER NOT NULL DEFAULT 0, -- seconds of silence the model is told of; 0: off
+  reasoning     TEXT NOT NULL DEFAULT 'default', -- Ollama's think: default (not sent), on, off
   prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL
                                  -- saved prompt the text was picked from or saved as
 )
@@ -563,7 +603,8 @@ prompt, so the prompt layout is designed to keep that start stable:
 - **Model:** the call's current model summarises, on the call's current server and
   with its context size, so no second model has to be loaded and the loaded one is not
   reloaded. Its thinking comes apart from the summary on the native API; inline
-  `<think>` blocks are dropped too.
+  `<think>` blocks are dropped too, and so is what comes before a lone `</think>`. It
+  is asked not to reason when the session's reasoning is off (see Reasoning).
 - **When:** a fold is checked after each reply has ended and been saved (between
   turns), when a changed context size or system prompt reaches the LLM service, when
   the model turns out to have less context than asked for, and right after a call
@@ -616,7 +657,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions` or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -637,6 +678,7 @@ fields (422 for unknown fields, nulls, an empty model or voice, a `context_size`
 is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is not
 one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 400,
 600, 800 and 1000, a `silence_timeout` that is not one of 0, 15, 30, 60, 120 and 300,
+a `reasoning` that is not one of `default`, `on` and `off`,
 an `stt_engine` that the server does not offer, an `ollama_server` that is
 not configured, and a model or voice that the server or Chatterbox does not list; a
 model sent without a server is looked for on all of them, and one sent alone moves the
@@ -670,9 +712,9 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   from the bottom; on a wider screen a centred dialog. It is closed when the page
   loads and can be used during a call. Its controls are in four tabs under the
   heading: Prompt (the system prompt and the saved prompts), Model (the model, context
-  size, keep-alive), Speech (voice, "voice actions as sounds", speech recognition, the
-  pause that ends what you said, "When you say nothing") and Memory (the unload button
-  and the memory in use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
+  size, keep-alive, reasoning), Speech (voice, "voice actions as sounds", speech
+  recognition, the pause that ends what you said, "When you say nothing") and Memory
+  (the unload button and the memory in use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
   and right arrows move between them (round the ends), Home and End go to the first
   and last, and only the selected tab is in the Tab order. Settings opens on the tab
   used last, remembered in `localStorage` (if storage is blocked, only until the page
@@ -929,6 +971,7 @@ docs/
   module, its firewall on and `openFirewall`, fake Ollama and Chatterbox
   (`nix/upstream_stub.py`; two Ollama servers with a model each, which refuse any
   other model and any chat or warm-up request without a context size or `keep_alive`,
+  refuse `think: true` as for a model that cannot reason,
   unload their model for a generate request with `keep_alive` 0, the second of
   which loads its model with at most 8192 tokens, and a third configured one that is
   down), and a pinned `faster-whisper-tiny.en` model (about 75 MB,
@@ -939,7 +982,9 @@ docs/
   which must be transcribed, answered (by the second server, streamed from its native
   chat API) and stored; every request to that server must carry `num_ctx=16384` and
   the session's `keep_alive` (8 hours, picked before the call), and the server must
-  log that the model got only 8192. Moving the session off the first server's model
+  log that the model got only 8192. The call runs with reasoning on: the first reply's
+  request must be refused for `think: true` and sent again without it, and no later
+  request may ask again. Moving the session off the first server's model
   must unload it there, a refused keep-alive time is checked, `/api/memory` after
   the call must list the second server's model with its size, 8192 tokens and about
   8 hours left, the third server as unreachable, and the machine's total RAM and the

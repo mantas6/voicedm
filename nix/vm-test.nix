@@ -197,6 +197,17 @@ pkgs.testers.runNixOSTest {
             f"-d '{{\"silence_timeout\": 10}}' http://server:8780/api/sessions/{created['id']}"
         )
 
+    with subtest("a reasoning setting is picked"):
+        assert created["reasoning"] == "default", created
+        # The fake Ollama refuses to let its model reason, as a real one does for a
+        # model that cannot: the call below must answer all the same.
+        asked = send("PATCH", f"/api/sessions/{created['id']}", {"reasoning": "on"})
+        assert asked["reasoning"] == "on", asked
+        client.fail(
+            "curl -sf -X PATCH -H 'content-type: application/json' "
+            f"-d '{{\"reasoning\": \"maybe\"}}' http://server:8780/api/sessions/{created['id']}"
+        )
+
     with subtest("the page is served"):
         page = client.succeed("curl -sf http://server:8780/")
         assert "<html" in page.lower(), page[:200]
@@ -230,6 +241,7 @@ pkgs.testers.runNixOSTest {
         # The call ran with the session's speech pause.
         server.succeed("journalctl -u voicedm | grep -q 'speech pause 800 ms'")
         server.succeed("journalctl -u voicedm | grep -q 'speech recognition whisper'")
+        server.succeed("journalctl -u voicedm | grep -q 'reasoning on'")
         # The fake servers refuse models they do not have, so the answer came from
         # the second one.
         server.succeed(
@@ -247,6 +259,12 @@ pkgs.testers.runNixOSTest {
         ), requests
         assert "num_ctx=None" not in requests, requests
         assert "keep_alive=None" not in requests, requests
+        # Asked to reason, the model refused once; the request went again without
+        # the option, and so did every later one of the call. A warm-up never asks.
+        chats = [line for line in requests.splitlines() if "/api/chat" in line]
+        assert [line.split("think=")[1] for line in chats[:2]] == ["True", "None"], chats
+        assert sum("think=True" in line for line in requests.splitlines()) == 1, requests
+        server.succeed("journalctl -u voicedm | grep -q 'Ollama refused think=True'")
         # That Ollama gives the model only 8192, and the server notices.
         server.succeed(
             "journalctl -u voicedm | grep -q 'loaded with 8192 tokens of context, not the 16384'"

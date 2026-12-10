@@ -46,7 +46,8 @@ from pipecat.frames.frames import ControlFrame, Frame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 
-from voicedm.ollama_llm import OllamaChatLLMService, reply_room
+from voicedm.config import DEFAULT_REASONING
+from voicedm.ollama_llm import THINK_CLOSE, OllamaChatLLMService, ThinkOption, reply_room
 
 if TYPE_CHECKING:
     from voicedm.storage import Storage
@@ -153,8 +154,11 @@ def summary_request(prompt: str, previous: str, messages: list[dict]) -> list[di
 
 
 def clean_summary(text: str) -> str:
-    """The summary without any reasoning the model wrote inline, whitespace-tidied."""
-    return _THINKING.sub("", text).strip()
+    """The summary without any reasoning the model wrote inline, whitespace-tidied:
+    what is between ``<think>`` and ``</think>``, and what comes before a lone
+    ``</think>`` (from a model asked not to reason that reasoned anyway)."""
+    text = _THINKING.sub("", text)
+    return text.rpartition(THINK_CLOSE)[2].strip()
 
 
 def ollama_summariser(
@@ -165,21 +169,45 @@ def ollama_summariser(
     server: Callable[[], str | None],
     context_size: Callable[[], int],
     keep_alive: Callable[[], int],
+    reasoning: Callable[[], str] = lambda: DEFAULT_REASONING,
+    think: ThinkOption | None = None,
 ) -> Summariser:
     """Summarise with the call's current model on its server and with its context
     size, so no second model has to be loaded and the loaded one is not reloaded, and
-    with its keep-alive time, so the fold does not shorten how long it stays."""
+    with its keep-alive time, so the fold does not shorten how long it stays.
+
+    A summary is not spoken, so reasoning there only costs time: the model is asked
+    not to reason when the session's ``reasoning`` is off, and asked nothing
+    otherwise (``think_option``). ``think`` is the call's: a value Ollama refuses is
+    dropped there for the spoken replies too, and the other way round.
+    """
+    think = think or ThinkOption()
 
     async def summarise(previous: str, messages: list[dict]) -> str:
         request = summary_request(prompt, previous, messages)
-        return await upstreams.chat(
-            model(),
-            request,
-            timeout,
-            server(),
-            context_size=context_size(),
-            keep_alive=keep_alive(),
-        )
+        name, where = model(), server()
+        value = think.value(reasoning(), name, where, side=True)
+
+        async def ask(value: bool | None) -> str:
+            return await upstreams.chat(
+                name,
+                request,
+                timeout,
+                where,
+                context_size=context_size(),
+                keep_alive=keep_alive(),
+                think=value,
+            )
+
+        try:
+            text = await ask(value)
+        except Exception as e:
+            if not think.refused(e, value, name, where):
+                raise
+            return await ask(None)
+        if value is False and THINK_CLOSE in _THINKING.sub("", text):
+            think.ignored(name, where)  # ``clean_summary`` drops the reasoning
+        return text
 
     return summarise
 

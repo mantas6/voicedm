@@ -49,6 +49,16 @@ DEFAULT_STT_ENGINE = WHISPER
 SILENCE_TIMEOUTS = (0, 15, 30, 60, 120, 300)
 DEFAULT_SILENCE_TIMEOUT = 0
 
+# Whether a session's model reasons before it answers (``reasoning``): as the model
+# does by default (Ollama's ``think`` option is not sent, as before the setting), or
+# asked to (on) or not to (off). Reasoning makes the spoken reply start later. Later
+# sessions copy theirs.
+REASONING_DEFAULT = "default"
+REASONING_ON = "on"
+REASONING_OFF = "off"
+REASONINGS = (REASONING_DEFAULT, REASONING_ON, REASONING_OFF)
+DEFAULT_REASONING = REASONING_DEFAULT
+
 # The builds of the Parakeet model the server can run (``VOICEDM_PARAKEET``), and the
 # default. On noisy test speech the full-precision build (2.5 GB, about 2.5 GB of
 # memory once loaded) got about a sixth fewer words wrong than the quantised one
