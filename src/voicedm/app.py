@@ -53,8 +53,17 @@ from voicedm.config import (
     STT_ENGINES,
     VAD_STOP_PAUSES,
     Config,
+    Secret,
 )
 from voicedm.host_memory import host_memory
+from voicedm.openrouter import (
+    MAX_KEY_LENGTH,
+    KeyFile,
+    OpenRouterBackend,
+    clean_key,
+    explain_openrouter,
+    key_hint,
+)
 from voicedm.silence import (
     DEFAULT_SILENCE_MESSAGE,
     SILENCE_MESSAGE_LENGTH,
@@ -68,7 +77,7 @@ from voicedm.sound_tags import (
     stored_sound_tag_prompt,
 )
 from voicedm.storage import NameTaken, Storage
-from voicedm.upstream import CHATTERBOX, UpstreamError, Upstreams, explain
+from voicedm.upstream import CHATTERBOX, OPENROUTER, UpstreamError, Upstreams, explain
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -348,6 +357,14 @@ class TypedMessage(BaseModel):
     text: TypedText
 
 
+class NewKey(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Checked by ``openrouter.clean_key``, which says what is wrong in plain words;
+    # this only stops a value far too long to be looked at.
+    key: StrictStr = Field(max_length=MAX_KEY_LENGTH * 4)
+
+
 class NewSession(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -444,6 +461,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.store = Storage.in_dir(config.data_dir)
+        key_file = KeyFile.in_dir(config.data_dir)
+        app.state.key_file = key_file
+        seeded = await app.state.store.seed_models(config.openrouter_models)
+        if seeded:
+            logger.info(f"Saved the configured OpenRouter models: {', '.join(seeded)}")
         pruning: asyncio.Task | None = None
         await bot.load()
         try:
@@ -451,12 +473,27 @@ def create_app(
                 await prune(app.state.store)
                 pruning = asyncio.create_task(prune_now_and_then(app.state.store))
             async with httpx.AsyncClient(transport=transport) as client:
+                # Always there, offered only while a key is stored.
+                openrouter = OpenRouterBackend(
+                    client,
+                    await asyncio.to_thread(key_file.load),
+                    config.openrouter_url,
+                    allow_data_collection=config.openrouter_allow_data_collection,
+                    saved=app.state.store,
+                )
+                app.state.openrouter = openrouter
                 app.state.upstreams = Upstreams(
                     config.ollama_servers,
                     config.chatterbox_url,
                     client,
                     tts_timeout=config.tts_timeout,
+                    backends=[openrouter],
                 )
+                if not app.state.upstreams.backends:
+                    logger.warning(
+                        "No LLM server: no Ollama server is configured and no OpenRouter "
+                        "key is stored. Add a key in Settings."
+                    )
                 yield
                 # Shutting down: end a running call (the page is told to call again
                 # once the server is back) and wait a bounded time for it.
@@ -475,6 +512,9 @@ def create_app(
 
     def upstreams_of(request: Request) -> Upstreams:
         return request.app.state.upstreams
+
+    def openrouter_of(request: Request) -> OpenRouterBackend:
+        return request.app.state.openrouter
 
     def store_of(request: Request) -> Storage:
         return request.app.state.store
@@ -508,17 +548,23 @@ def create_app(
         recognisers this server runs.
 
         ``upstreams.ollama`` is true while at least one Ollama server answers;
-        ``ollama_servers`` has each server's answer, by name. Whether Chatterbox
-        answers (``upstreams.chatterbox``) is only asked with ``?chatterbox=true``,
-        else it is null: the page polls this, and must not keep a voice server that
-        is stopped when left alone running.
+        ``ollama_servers`` has each server's answer, by name. ``llm_servers`` has
+        every LLM server offered now, by name: each Ollama server's answer, and true
+        for OpenRouter while a key is stored (it is never asked: nothing goes to
+        OpenRouter by itself); ``openrouter_key`` says whether one is. Whether
+        Chatterbox answers (``upstreams.chatterbox``) is only asked with
+        ``?chatterbox=true``, else it is null: the page polls this, and must not keep
+        a voice server that is stopped when left alone running.
         """
         call = {"session_id": slot.call.session_id} if slot.call else None
-        upstreams, servers = await upstreams_of(request).health(chatterbox)
+        all_upstreams = upstreams_of(request)
+        upstreams, servers = await all_upstreams.health(chatterbox)
         return {
             "status": "ok",
             "upstreams": upstreams,
             "ollama_servers": servers,
+            "llm_servers": all_upstreams.llm_health(servers),
+            "openrouter_key": openrouter_of(request).present,
             "call": call,
             "stt_engines": list(config.stt_engines),
         }
@@ -641,6 +687,10 @@ def create_app(
         upstreams = upstreams_of(request)
         server = changes.get("llm_server")
         if server is not None and server not in upstreams.backends:
+            if server in upstreams.known:  # OpenRouter, without a key
+                model = changes.get("model", current["model"])
+                error = UpstreamError("no OpenRouter key is stored", "nokey")
+                raise HTTPException(status_code=422, detail=explain(error, OPENROUTER, model))
             raise HTTPException(status_code=422, detail=f"No Ollama server is called “{server}”.")
         engine = changes.get("stt_engine")
         if engine is not None and engine not in config.stt_engines:
@@ -735,6 +785,83 @@ def create_app(
             }
             for name, (unloaded, error) in results.items()
         ]
+
+    # -- OpenRouter --
+
+    def key_state(backend: OpenRouterBackend, check: dict | None = None) -> dict:
+        """What the page is told of the key: whether one is stored and its last
+        characters, never the key; ``check`` when it was checked."""
+        return {"set": backend.present, "hint": key_hint(backend.key), "check": check}
+
+    async def checked(backend: OpenRouterBackend, key: Secret) -> dict:
+        """What OpenRouter says of ``key`` (see ``OpenRouterBackend.key_status``),
+        with ``checked`` false and the reason in ``error`` when it cannot be asked."""
+        try:
+            return {"checked": True, **await backend.key_status(key)}
+        except UpstreamError as e:
+            logger.warning(f"Checking the OpenRouter key failed: {e}")
+            return {"checked": False, "valid": None, "error": explain_openrouter(e)}
+
+    @app.get("/api/openrouter/key")
+    async def openrouter_key(request: Request, check: bool = False) -> dict:
+        """Whether a key is stored, with its last four characters to tell it by; with
+        ``?check=true`` also whether OpenRouter takes it and the credit it has left
+        (one request to OpenRouter; only when a person asks)."""
+        backend = openrouter_of(request)
+        if not check or backend.key is None:
+            return key_state(backend)
+        return key_state(backend, await checked(backend, backend.key))
+
+    @app.put("/api/openrouter/key")
+    async def store_openrouter_key(request: Request, body: NewKey) -> dict:
+        """Store a pasted key, replacing any other, once OpenRouter has taken it (one
+        request). A key OpenRouter does not accept is not stored; one that cannot be
+        checked (OpenRouter cannot be reached) is stored, and the answer says it was
+        not checked. The ``openrouter`` server is there from now on."""
+        try:
+            key = clean_key(body.key)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+        backend = openrouter_of(request)
+        check = await checked(backend, key)
+        if check["checked"] and not check["valid"]:
+            raise HTTPException(
+                status_code=422,
+                detail="OpenRouter does not accept this key, so it was not stored. Check "
+                "that it was copied whole.",
+            )
+        key_file: KeyFile = request.app.state.key_file
+        try:
+            await asyncio.to_thread(key_file.store, key)
+        except OSError as e:
+            logger.error(f"Storing the OpenRouter key in {key_file.path} failed: {e.strerror}")
+            raise HTTPException(
+                status_code=500, detail=f"The key could not be stored: {e.strerror}."
+            ) from None
+        backend.set_key(key)
+        logger.info(
+            "An OpenRouter key was stored"
+            + ("" if check["checked"] else "; OpenRouter could not be asked to check it")
+        )
+        if not check["checked"]:
+            check["error"] = f"The key is stored, but it could not be checked: {check['error']}"
+        return key_state(backend, check)
+
+    @app.delete("/api/openrouter/key", status_code=204)
+    async def remove_openrouter_key(request: Request) -> Response:
+        """Remove the stored key: OpenRouter is not offered from now on, and a call
+        on one of its models gets a message saying a key is needed."""
+        key_file: KeyFile = request.app.state.key_file
+        try:
+            await asyncio.to_thread(key_file.remove)
+        except OSError as e:
+            logger.error(f"Removing the OpenRouter key {key_file.path} failed: {e.strerror}")
+            raise HTTPException(
+                status_code=500, detail=f"The key could not be removed: {e.strerror}."
+            ) from None
+        openrouter_of(request).set_key(None)
+        logger.info("The OpenRouter key was removed")
+        return Response(status_code=204)
 
     @app.get("/api/memory")
     async def memory(request: Request) -> dict:

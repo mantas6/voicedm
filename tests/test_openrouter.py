@@ -38,9 +38,12 @@ from voicedm.llm import ThinkOption
 from voicedm.memory import llm_summariser
 from voicedm.openrouter import (
     CHEAPEST,
+    KeyFile,
     MemorySaved,
     ModelInfo,
     OpenRouterBackend,
+    clean_key,
+    key_hint,
     parse_catalogue,
     per_million,
     reasoning_choices,
@@ -809,26 +812,20 @@ async def test_the_key_status_without_the_key():
         "limit_remaining": 17.5,
         "limit_reset": "monthly",
         "usage": 2.5,
-        "usage_daily": 0.25,
-        "usage_weekly": 1.0,
-        "usage_monthly": 2.5,
         "is_free_tier": False,
-        "credits": {"total": 25.0, "used": 7.5, "remaining": 17.5},
+        "expires_at": "2027-06-30T00:00:00Z",
     }
-    assert [(r["path"], r["key"]) for r in fake.requests] == [
-        ("/api/v1/key", True),
-        ("/api/v1/credits", True),
-    ]
+    assert [(r["path"], r["key"]) for r in fake.requests] == [("/api/v1/key", True)]
     assert "sk-or" not in json.dumps(status)  # not even the label's part of it
     await client.aclose()
 
 
-async def test_a_key_that_cannot_read_the_credits():
+async def test_a_key_without_a_limit_or_an_end():
     fake = FakeOpenRouter()
-    fake.credits = None
+    fake.key_data.update(limit=None, limit_remaining=None, expires_at=None)
     backend, client = backend_for(fake)
     status = await backend.key_status()
-    assert status["valid"] and status["credits"] is None
+    assert (status["limit"], status["limit_remaining"], status["expires_at"]) == (None,) * 3
     await client.aclose()
 
 
@@ -844,6 +841,16 @@ async def test_a_key_that_is_not_accepted():
     await client.aclose()
 
 
+async def test_a_key_not_stored_yet_can_be_checked():
+    fake = FakeOpenRouter()
+    client = httpx.AsyncClient(transport=httpx.MockTransport(fake))
+    backend = OpenRouterBackend(client, None, URL)
+    assert not backend.present
+    assert (await backend.key_status(Secret(OPENROUTER_KEY)))["valid"]
+    assert not (await backend.key_status(Secret("sk-or-v1-wrong")))["valid"]
+    await client.aclose()
+
+
 async def test_the_key_status_when_openrouter_is_down():
     fake = FakeOpenRouter()
     fake.down = True
@@ -856,6 +863,83 @@ async def test_the_key_status_when_openrouter_is_down():
 def test_the_backend_wants_its_key_hidden():
     with pytest.raises(TypeError):
         OpenRouterBackend(httpx.AsyncClient(), OPENROUTER_KEY, URL)  # type: ignore[arg-type]
+
+
+async def test_without_a_key_nothing_is_sent_and_a_reply_says_what_is_missing():
+    fake = FakeOpenRouter([["Hi."]])
+    client = httpx.AsyncClient(transport=httpx.MockTransport(fake))
+    backend = OpenRouterBackend(client, None, URL, saved=MemorySaved([CATALOGUE[PLAIN]]))
+    with pytest.raises(UpstreamError) as caught:
+        await collect(stream(backend))
+    assert caught.value.kind == "nokey"
+    assert explain(caught.value, OPENROUTER, PLAIN) == (
+        f"“{PLAIN}” is an OpenRouter model, and no OpenRouter key is stored. Add one in "
+        "Settings, or pick another model."
+    )
+    assert fake.requests == []
+    # The catalogue needs no key.
+    assert PLAIN in (await backend.catalogue()).models
+    backend.set_key(Secret(OPENROUTER_KEY))
+    assert [p.text for p in await collect(stream(backend))][0] == "Hi."
+    await client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("pasted", "message"),
+    [
+        ("", "Paste an OpenRouter key."),
+        ("  \n ", "Paste an OpenRouter key."),
+        ("x" * 501, "That is too long to be an OpenRouter key."),
+        ("sk-or-v1-abc def", "An OpenRouter key has no spaces in it; paste the key alone."),
+        (
+            "sk-or-v1-abcdé",
+            "That is not an OpenRouter key: it has characters a key does not have.",
+        ),
+    ],
+)
+def test_a_pasted_value_that_cannot_be_a_key(pasted, message):
+    with pytest.raises(ValueError) as caught:
+        clean_key(pasted)
+    assert str(caught.value) == message
+
+
+def test_a_pasted_key_is_trimmed_and_needs_no_prefix():
+    assert clean_key(f"  {OPENROUTER_KEY}\n").reveal() == OPENROUTER_KEY
+    assert clean_key("another-kind-of-key-1234").reveal() == "another-kind-of-key-1234"
+    assert key_hint(Secret(OPENROUTER_KEY)) == "…hown"
+    assert key_hint(Secret("short")) == "…"
+    assert key_hint(None) is None
+
+
+def test_the_key_file_is_private_and_written_whole(tmp_path):
+    keys = KeyFile.in_dir(tmp_path / "data")
+    assert keys.load() is None
+    keys.store(Secret(OPENROUTER_KEY))
+    assert keys.path.stat().st_mode & 0o777 == 0o600
+    assert keys.load() == Secret(OPENROUTER_KEY)
+    keys.store(Secret("sk-or-v1-the-next-one-0000"))
+    assert keys.load() == Secret("sk-or-v1-the-next-one-0000")
+    assert [p.name for p in keys.path.parent.iterdir()] == ["openrouter-key"]  # no leftovers
+    assert keys.remove() is True
+    assert keys.remove() is False
+    assert keys.load() is None
+
+
+def test_a_key_file_others_could_read_is_made_private(tmp_path):
+    keys = KeyFile(tmp_path / "openrouter-key")
+    keys.path.write_text(OPENROUTER_KEY)
+    keys.path.chmod(0o644)
+    assert keys.load() == Secret(OPENROUTER_KEY)
+    assert keys.path.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_key_file_that_holds_no_key_leaves_openrouter_off(tmp_path):
+    keys = KeyFile(tmp_path / "openrouter-key")
+    keys.path.write_text("two words\n")
+    keys.path.chmod(0o600)
+    assert keys.load() is None
+    (tmp_path / "dir").mkdir()
+    assert KeyFile(tmp_path / "dir").load() is None  # cannot be read
 
 
 # -- among the other servers --

@@ -259,10 +259,11 @@ class FakeOpenRouter:
     ``httpx.Response`` such as an error.
 
     Every request is recorded in ``requests`` (method, path, whether it carried the
-    key, and the body); one without the right key is refused as OpenRouter refuses
-    it. A chat request that turns off reasoning on a model whose reasoning is
-    mandatory is refused as OpenRouter refuses it, without taking a reply. Any other
-    reasoning setting is taken, as OpenRouter takes a level a model does not list."""
+    key, and the body); one without the right key (``key``, which a test stores
+    through ``PUT /api/openrouter/key``) is refused as OpenRouter refuses it. A chat
+    request that turns off reasoning on a model whose reasoning is mandatory is
+    refused as OpenRouter refuses it, without taking a reply. Any other reasoning
+    setting is taken, as OpenRouter takes a level a model does not list."""
 
     def __init__(self, replies: list | None = None, models: dict | None = None) -> None:
         self.replies = list(replies or [])
@@ -270,6 +271,7 @@ class FakeOpenRouter:
         self.requests: list[dict] = []
         self.streams: list[StreamedReply] = []
         self.key = OPENROUTER_KEY
+        # As a real key's answer, with its label, a masked form of the key.
         self.key_data = {
             "label": "sk-or-v1-012...own",
             "limit": 20,
@@ -281,8 +283,10 @@ class FakeOpenRouter:
             "usage_monthly": 2.5,
             "is_free_tier": False,
             "is_management_key": False,
+            "expires_at": "2027-06-30T00:00:00Z",
+            "rate_limit": {"requests": -1, "interval": "10s"},
         }
-        self.credits: dict | None = {"total_credits": 25.0, "total_usage": 7.5}
+        self.key_answer: httpx.Response | None = None  # instead of key_data
         self.down = False
 
     def mandatory(self, model: str) -> bool:
@@ -311,11 +315,7 @@ class FakeOpenRouter:
         if not authorised:
             return or_error(401, WRONG_KEY)
         if path.endswith("/key"):
-            return httpx.Response(200, json={"data": self.key_data})
-        if path.endswith("/credits"):
-            if self.credits is None:
-                return or_error(403, "Only management keys can fetch credits")
-            return httpx.Response(200, json={"data": self.credits})
+            return self.key_answer or httpx.Response(200, json={"data": self.key_data})
         if not path.endswith("/chat/completions"):
             return or_error(404, "Not Found")
         if self.mandatory(body["model"]) and body.get("reasoning") in (

@@ -2334,9 +2334,15 @@ async function refreshHealth() {
 
 // Whether the Ollama server of the session shown answers (before a session is
 // loaded: any of them).
+// Whether the session's LLM server can take a call: each Ollama server's answer, and
+// OpenRouter while a key is stored (the health check never asks OpenRouter itself).
 function sessionServerUp(h) {
   const server = state.session ? sessionServer(state.session) : null;
-  return h.ollama_servers?.[server] ?? h.upstreams?.ollama;
+  return h.llm_servers?.[server] ?? h.ollama_servers?.[server] ?? h.upstreams?.ollama;
+}
+
+function openrouterKeyMissing(h) {
+  return state.session?.llm_server === "openrouter" && h.openrouter_key === false;
 }
 
 function renderAvailability() {
@@ -2347,6 +2353,8 @@ function renderAvailability() {
     reason = null;
   } else if (h.status !== "ok") {
     reason = "The voicedm server is not reachable.";
+  } else if (openrouterKeyMissing(h)) {
+    reason = "No OpenRouter key is stored, so a call on this OpenRouter model cannot start. Add one in Settings, or pick another model.";
   } else if (!sessionServerUp(h)) {
     const server = manyServers() && state.session ? ` at ${sessionServer(state.session)}` : "";
     reason = `The language model server (Ollama)${server} is not reachable, so a call cannot start. Checking again every few seconds.`;

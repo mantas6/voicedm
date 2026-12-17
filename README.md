@@ -41,6 +41,15 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   (`VOICEDM_OLLAMA_URL=http://gpu.example.lan:11434,http://localhost:11434`). The model
   screen then shows the models of one server or of all of them (servers are named by
   host and port), and each session uses its model on the server it was picked from.
+- A session can also use a model from [OpenRouter](https://openrouter.ai), a paid
+  service; the conversation is then sent to OpenRouter and to the provider it picks.
+  It is off until an OpenRouter API key is pasted into Settings. voicedm checks the
+  key with OpenRouter, keeps it in a file of its own, `openrouter-key` in
+  `VOICEDM_DATA_DIR` (readable only by the user voicedm runs as; not in the
+  database), and never shows it again, only its last four characters. Removing it
+  there turns OpenRouter off. **voicedm has no login: anyone who can open the page
+  can set, replace or remove the key and spend its credit.** Keep the page on a
+  network you trust, or put a login in front of it (the HTTPS proxy can).
 - The model is chosen on its own screen: Settings, Model tab, **Change**. It lists the
   models of the server picked at the top (with several servers), each with its
   parameter size, quantisation and size on disk, and marked when the server has it

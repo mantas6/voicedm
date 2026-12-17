@@ -637,7 +637,7 @@ A session can use a model from an Ollama server, as before, or from
 of many providers of many models; and it can switch between them, also in the middle of
 a call. With an OpenRouter model the conversation leaves the network: it is sent to
 OpenRouter and to the provider OpenRouter picks. This is the one exception to "no
-cloud LLM" in the goals, and only when the owner configures a key.
+cloud LLM" in the goals, and only once someone pastes a key into the page.
 
 The work is done in four phases, one after the other, on one branch
 (`feat/openrouter`) with one pull request. Each phase marks itself done here and
@@ -665,9 +665,9 @@ checked already.
 The project already supports several Ollama servers: each has a name, each session
 stores which server its model is on, `/api/models` lists models by server and the model
 screen filters by server. OpenRouter becomes one more LLM server, named `openrouter`,
-present only when a key is configured, and listed after the Ollama servers (so a new
-session without `VOICEDM_DEFAULT_MODEL` still takes the first Ollama server's first
-model). Ollama servers are named by host and port, so an Ollama URL whose name would be
+offered only while a key is stored (it comes and goes with the key, without a
+restart), and listed after the Ollama servers (so a new session without
+`VOICEDM_DEFAULT_MODEL` still takes the first Ollama server's first model). Ollama servers are named by host and port, so an Ollama URL whose name would be
 `openrouter` (`http://openrouter/`) is refused at startup.
 
 - A session stores `llm_server = 'openrouter'` and the OpenRouter model id (such as
@@ -675,9 +675,17 @@ model). Ollama servers are named by host and port, so an Ollama URL whose name w
   mid-call moves the call there from the next turn, exactly as picking a model on
   another Ollama server does (`LLMServerFrame` ahead of the model change), and the
   other way round. The summariser follows the call's server, as now.
-- A session whose stored server is `openrouter` while no key is configured is
-  resolved as any session whose server is gone (the first server that lists the
-  model, else the first server, whose "not available" message then explains).
+- A session whose stored server is `openrouter` while no key is stored keeps it (the
+  backend is always there, only not offered: `Upstreams.known` has every server,
+  `Upstreams.backends` the ones offered now). Moving a session there is refused
+  (422), a call on it gets the message below at its warm-up and on each reply, and
+  nothing crashes: "“vendor/model” is an OpenRouter model, and no OpenRouter key is
+  stored. Add one in Settings, or pick another model." The page shows "No OpenRouter
+  key is stored, so a call on this OpenRouter model cannot start. Add one in
+  Settings, or pick another model." instead of the Call button's usual reason.
+- Without a key the catalogue can still be browsed and models saved or removed (both
+  need no key); the saved models are listed in `/api/models` only while a key is
+  stored, and "Use now" needs one (the 422 above).
 - Messages about OpenRouter name it "OpenRouter" (a constant beside `OLLAMA` and
   `CHATTERBOX` in `upstream.py`), whether or not other servers are configured.
 
@@ -748,29 +756,78 @@ servers mid-call, and the summariser shares the client with the call.
 
 ### The key
 
-`VOICEDM_OPENROUTER_API_KEY`, or better `VOICEDM_OPENROUTER_API_KEY_FILE` (a file
-holding the key). It is sent as `Authorization: Bearer <key>`, and only to the
-requests that need it (chat, `/key`, `/credits`; the public model list gets none).
-The key stays on the server: never sent to the page, never logged (the request
-logging does not print headers), never stored in SQLite. No attribution headers
-(`HTTP-Referer`, `X-Title`) are sent.
+The key is pasted into the page (Settings), not given in an environment variable:
+there is no variable and no NixOS option for it. It is sent as `Authorization: Bearer
+<key>`, and only to the requests that need it (chat and `/key`; the public model list
+gets none). No attribution headers (`HTTP-Referer`, `X-Title`) are sent.
 
-- In the program the key is a `config.Secret`, whose `repr` and `str` hide it, so a
-  dump of the configuration, an exception or a log line that shows the config does
-  not show the key; the `Config` field is also left out of its `repr`. Error text
-  from OpenRouter is cleaned of the key before it is logged or shown, should a
-  server ever echo it. Tests check the log (loguru and the standard `logging`, at
-  DEBUG), every OpenRouter endpoint's answers and the database file.
-- Setting both variables is refused at startup, as is a key file that cannot be
-  read, is empty, or holds more than one word (white space around the key is
-  dropped). The server does not start then, rather than run without the OpenRouter
-  the owner meant to have; the message names the file, never its content.
-- OpenRouter alone: `VOICEDM_OLLAMA_URL=off` configures no Ollama server, which is
-  allowed only with a key. Everything that needs an Ollama server asks
-  `Upstreams.can` already, so nothing else changes: `/api/health` then has no
-  Ollama servers (`upstreams.ollama` is false, `llm_servers` has `openrouter`), the
-  Memory tab and "Unload all" list nothing. A new session takes the first saved
-  OpenRouter model.
+- **Where it is kept**: `openrouter-key` in `VOICEDM_DATA_DIR`, a file of its own,
+  mode 0600 (readable and writable only by the service user), written whole or not at
+  all (a new file, made 0600 whatever the umask, synced and renamed over the old one;
+  `openrouter.KeyFile`). Not in SQLite, so a copy of the database does not carry the
+  key. A key file others could read is made private when it is read at startup; one
+  that cannot be read or holds no key leaves OpenRouter off, with a warning that never
+  quotes it.
+- **Never shown**: in the program the key is a `config.Secret`, whose `repr` and
+  `str` hide it. Error text from OpenRouter is cleaned of it before it is logged or
+  shown, and of an error answer only `error.message` is kept (an answer may carry the
+  account's `user_id` beside it). The page only ever gets whether a key is stored and
+  its last four characters (none for a key shorter than 16). `GET /api/v1/key`
+  answers with a `label`, a masked form of the key; it is never passed on.
+  `tests/test_openrouter_api.py` checks every answer of the API, the log (loguru and
+  the standard `logging`, at DEBUG) and the database files through storing, checking,
+  using and removing a key, with OpenRouter repeating the key in an error; and the
+  file's mode.
+- **Checked when pasted**: one `GET {base}/key` with the new key (a person asked, so
+  the "nothing in the background" rule allows it). A key OpenRouter does not accept
+  (401) is not stored, and a key stored before stays. If OpenRouter cannot be asked
+  (no connection, a timeout, an error status other than 401, an answer that cannot be
+  read), the key is stored and the answer says it could not be checked.
+- **Coming and going**: storing a key makes the `openrouter` server offered at once
+  (`OpenRouterBackend.set_key`); removing it takes it away. A call already running on
+  an OpenRouter model gets the "no key" message on its next reply.
+- **No login**: voicedm has none, so anyone who can open the page can set, replace or
+  remove the key and spend its credit. The README says so where the key is described.
+- **OpenRouter alone**: `VOICEDM_OLLAMA_URL=off` configures no Ollama server. Until a
+  key is stored there is then no LLM server at all: the page loads, the log says
+  "No LLM server: no Ollama server is configured and no OpenRouter key is stored. Add
+  a key in Settings.", and a first session cannot be made (503 "No OpenRouter key is
+  stored. Add one in Settings."). Everything that needs an Ollama server asks
+  `Upstreams.can` already: `/api/health` has no Ollama servers (`upstreams.ollama` is
+  false, `llm_servers` has `openrouter` once a key is stored), the Memory tab and
+  "Unload all" list nothing. A new session takes the first saved OpenRouter model.
+
+The key endpoints (exact shapes for the page):
+
+- `GET /api/openrouter/key` → 200 `{"set": bool, "hint": "…wxyz" | null, "check":
+  null}`. No request to OpenRouter.
+- `GET /api/openrouter/key?check=true` → the same with, when a key is set, `"check"`
+  the result of one `GET /key` to OpenRouter: `{"checked": true, "valid": true,
+  "error": null, "limit": number | null, "limit_remaining": number | null,
+  "limit_reset": string | null, "usage": number | null, "is_free_tier": bool | null,
+  "expires_at": "ISO time" | null}` (amounts in US dollars of credit; `limit` null:
+  no spending limit; `limit_remaining` is the remaining credit to show; `expires_at`
+  to show when set); `{"checked": true, "valid": false, "error": "OpenRouter does not
+  accept the stored key. Add a working key in Settings."}` for a key OpenRouter
+  rejects; `{"checked": false, "valid": null, "error": "Cannot reach OpenRouter."}`
+  (or another message from the Errors table) when it cannot be asked.
+- `PUT /api/openrouter/key` with `{"key": "..."}` → 200 `{"set": true, "hint",
+  "check"}` as above (`check.checked` false with `"error": "The key is stored, but it
+  could not be checked: Cannot reach OpenRouter."` when OpenRouter cannot be asked).
+  422 with `{"detail": message}`: "Paste an OpenRouter key." (empty or only white
+  space), "That is too long to be an OpenRouter key." (over 500 characters), "An
+  OpenRouter key has no spaces in it; paste the key alone.", "That is not an
+  OpenRouter key: it has characters a key does not have." (outside printable ASCII),
+  "OpenRouter does not accept this key, so it was not stored. Check that it was
+  copied whole." White space around the key is dropped; no prefix is asked for. A
+  body that is not `{"key": string}` gets FastAPI's usual 422. 500 "The key could not
+  be stored: <reason>." when the file cannot be written.
+- `DELETE /api/openrouter/key` → 204, also when no key was stored. 500 "The key could
+  not be removed: <reason>." when the file cannot be deleted.
+- `GET /api/health` gains `llm_servers` (every LLM server offered now, by name: each
+  Ollama server's answer, and `true` for `openrouter` while a key is stored; it is
+  never asked) and `openrouter_key` (bool). The page's `sessionServerUp` reads
+  `llm_servers` first.
 
 ### Requests
 
@@ -886,13 +943,12 @@ offers no size above the model's.
 
 voicedm sends OpenRouter nothing on its own while no call is running, the rule it
 already follows for the voice server. The health polling never reaches OpenRouter;
-`/api/health` only says whether it is configured. The catalogue is fetched when the
+`/api/health` only says whether a key is stored. The catalogue is fetched when the
 page asks for it and kept for about an hour (one fetch at a time; a failed fetch
-keeps the old copy, marked stale). The key is checked (`GET {base}/key`, which says
-whether it is valid and its limit and usage) when a person opens the catalogue view
-or the Model tab with an OpenRouter model, and never otherwise. Requests that a
-person's action causes (a `PATCH` checking a model against the catalogue, a call)
-are fine.
+keeps the old copy, marked stale). The key is checked (`GET {base}/key`) when it is
+pasted in, and when the page asks with `?check=true` (when a person opens the place
+that shows the credit), never otherwise. Requests that a person's action causes (a
+`PATCH` checking a model against the catalogue, a call) are fine.
 
 ### Errors
 
@@ -985,8 +1041,9 @@ which providers that cache on their own benefit from.
   catalogue no longer lists stays, marked as not offered any more.
 - `reasoning` keeps storing a string and takes the level names.
 - `VOICEDM_OPENROUTER_MODELS` (ids, separated by commas) fills the saved list on the
-  first start with a key only; that it was done is recorded in the database, so
-  removing every saved model does not bring them back.
+  first start of a database, key or not (only their ids: their details come with the
+  first catalogue read); that it was done is recorded in `app_state`, so removing
+  every saved model does not bring them back.
 
 ### Models: two views
 
@@ -1016,8 +1073,7 @@ which providers that cache on their own benefit from.
   (FastAPI `{model:path}`: ids contain a slash, and may contain `:` and `~`). `PUT`
   takes the model's details from the catalogue (fetched if not cached) and refuses an
   id the catalogue does not list.
-- `GET /api/openrouter/key`: whether the key works, with its limit and usage (the
-  key itself is never included).
+- `GET`, `PUT` and `DELETE /api/openrouter/key`: see The key.
 - `GET /api/models` lists the saved models under the `openrouter` server. Each server
   entry gains `kind` (`ollama` or `openrouter`) and `can` (its capabilities), so the
   page hides controls without checking names.
@@ -1037,16 +1093,16 @@ settings summary names the server "OpenRouter".
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `VOICEDM_OPENROUTER_API_KEY` | unset | OpenRouter API key; without a key (here or in the file) OpenRouter is off |
-| `VOICEDM_OPENROUTER_API_KEY_FILE` | unset | File holding the key (preferred) |
 | `VOICEDM_OPENROUTER_MODELS` | unset | Model ids to save on the first start, separated by commas |
 | `VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION` | `false` | `true` drops `data_collection: "deny"` |
 | `VOICEDM_OPENROUTER_URL` | `https://openrouter.ai/api/v1` | For the VM test's imitation only |
 
-NixOS module: `openrouter.enable`, `openrouter.apiKeyFile` (a path outside the Nix
-store, given to the service with systemd `LoadCredential=openrouter-key:<path>` and
-`VOICEDM_OPENROUTER_API_KEY_FILE=%d/openrouter-key`; the key never enters the store),
-`openrouter.models` (the starting list) and `openrouter.allowDataCollection`. The VM
+There is no variable for the key: it is pasted into the page (see The key).
+
+NixOS module: `openrouter.models` (the starting list) and
+`openrouter.allowDataCollection`; no option for the key, which is kept in the state
+directory as above (the module's `StateDirectory` must stay private to the service
+user, as it is). The VM
 test gets an OpenRouter imitation in `nix/upstream_stub.py` (`/api/v1/models`,
 `/api/v1/key`, `/api/v1/chat/completions` streamed as server-sent events, which
 checks the key header and `provider.data_collection`) and moves a call onto one of
@@ -1566,7 +1622,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_HOST` | `0.0.0.0` | Listen address |
 | `VOICEDM_PORT` | `8780` | Listen port |
 | `VOICEDM_DATA_DIR` | `./data` | SQLite database and model cache |
-| `VOICEDM_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL, or several separated by commas; `off` for none (only with an OpenRouter key) |
+| `VOICEDM_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL, or several separated by commas; `off` for none (OpenRouter only, once a key is pasted into the page) |
 | `VOICEDM_CHATTERBOX_URL` | `http://localhost:8004` | Chatterbox TTS server base URL |
 | `VOICEDM_WHISPER_MODEL` | `base.en` | faster-whisper model name, or a directory holding a converted model |
 | `VOICEDM_PARAKEET` | `fp32` | Parakeet build to offer (`fp32` or `int8`), or `off` |
@@ -1578,9 +1634,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_SUMMARY_TIMEOUT` | `300` | Seconds for one summarisation request |
 | `VOICEDM_SESSION_MAX_AGE_DAYS` | `14` | Sessions not used for this many days are deleted; `0` keeps them all |
 | `VOICEDM_LOG_LEVEL` | `INFO` | Log level; `DEBUG` adds Pipecat's per-frame detail, including conversation text |
-| `VOICEDM_OPENROUTER_API_KEY` | unset | OpenRouter API key; without a key (here or in the file) OpenRouter is off |
-| `VOICEDM_OPENROUTER_API_KEY_FILE` | unset | File holding the key (preferred); setting both is refused |
-| `VOICEDM_OPENROUTER_MODELS` | unset | Model ids to save on the first start with a key, separated by commas |
+| `VOICEDM_OPENROUTER_MODELS` | unset | Model ids to save on the first start, separated by commas (the key itself is pasted into the page) |
 | `VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION` | `false` | `true` drops `data_collection: "deny"` (yes/no, on/off and 1/0 work too) |
 | `VOICEDM_OPENROUTER_URL` | `https://openrouter.ai/api/v1` | For a stand-in in tests and the VM test only |
 

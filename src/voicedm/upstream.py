@@ -119,8 +119,9 @@ class UpstreamError(RuntimeError):
     ``error`` (an error reported in the middle of an answer, in ``detail``, with the
     code the server gives it in ``status``, if any), ``cut`` (a streamed answer that
     stopped before its end), ``invalid`` (an answer that could not be used) or
-    ``empty`` (nothing installed). ``meta`` has what else a server says of it (for
-    OpenRouter, its ``error_type`` and ``limit_source``).
+    ``empty`` (nothing installed) or ``nokey`` (OpenRouter without a stored key).
+    ``meta`` has what else a server says of it (for OpenRouter, its ``error_type``,
+    ``limit_source`` and ``routing_step``).
     """
 
     def __init__(
@@ -295,6 +296,12 @@ class LLMBackend(ABC):
     def label(self) -> str:
         """How a short message names it ("not available on …")."""
         return self.name
+
+    @property
+    def present(self) -> bool:
+        """Whether the server is offered now. An Ollama server always is; OpenRouter
+        only while a key is stored."""
+        return True
 
     def think_option(self, reasoning: str, *, side: bool = False) -> Think:
         """The think value for a session's ``reasoning`` setting (Ollama's: see
@@ -546,8 +553,10 @@ class Upstreams:
 
     ``ollama`` maps each Ollama server's name (see ``config.server_name``) to its base
     URL, in the configured order; ``backends`` are any other LLM servers, after them.
-    Each server has its backend in ``self.backends``, by name. Methods for one LLM
-    server take its name and pass the call to its backend; None means the first one.
+    Each server has its backend in ``self.backends``, by name, while it is offered
+    (``LLMBackend.present``: OpenRouter comes and goes with its key); ``known`` has
+    all of them. Methods for one LLM server take its name and pass the call to its
+    backend; None means the first one.
     """
 
     def __init__(
@@ -559,28 +568,35 @@ class Upstreams:
         *,
         backends: Iterable[LLMBackend] = (),
     ) -> None:
-        self.backends: dict[str, LLMBackend] = {
+        self.known: dict[str, LLMBackend] = {
             name: OllamaBackend(name, url, client) for name, url in ollama.items()
         }
         for backend in backends:
-            if backend.name in self.backends:
+            if backend.name in self.known:
                 raise ValueError(f"two LLM servers are called {backend.name!r}")
-            self.backends[backend.name] = backend
-        if not self.backends:
+            self.known[backend.name] = backend
+        if not self.known:
             raise ValueError("at least one LLM server is needed")
         self.chatterbox_url = chatterbox_url.rstrip("/")
         self.client = client
         self.tts_timeout = tts_timeout
 
     @property
+    def backends(self) -> dict[str, LLMBackend]:
+        """The LLM servers offered now, by name in order."""
+        return {name: b for name, b in self.known.items() if b.present}
+
+    @property
     def first_server(self) -> str:
-        return next(iter(self.backends))
+        """The first server offered, or the first known one when none is (OpenRouter
+        alone without a key, whose requests then say a key is needed)."""
+        return next(iter(self.backends or self.known))
 
     def backend(self, server: str | None = None) -> LLMBackend:
-        """The backend of LLM server ``server`` (None: the first one). A name that
-        is not configured is a ``KeyError``: callers resolve a stored server first
-        (see ``resolve_server``)."""
-        return self.backends[server or self.first_server]
+        """The backend of LLM server ``server`` (None: the first one), offered now
+        or not. A name that is not configured is a ``KeyError``: callers resolve a
+        stored server first (see ``resolve_server``)."""
+        return self.known[server or self.first_server]
 
     def can(self, server: str | None, capability: str) -> bool:
         """Whether LLM server ``server`` has ``capability`` (such as ``WARM_UP``)."""
@@ -670,8 +686,8 @@ class Upstreams:
         Sessions from before several servers could be configured have none stored,
         and a stored server can have been removed from the configuration since.
         """
-        if stored in self.backends:
-            return stored
+        if stored in self.known:
+            return stored  # OpenRouter without a key too: its error says so
         if len(self.backends) > 1:
             for name, models in (await self.list_all_models()).items():
                 if isinstance(models, list) and model in models:
@@ -700,6 +716,8 @@ class Upstreams:
         configured or every other one answered with none, never because another one
         is down, which would send the first conversation to a paid service unasked.
         """
+        if not self.backends:
+            raise UpstreamError("no LLM server is offered", "nokey")
         if preferred and len(self.backends) == 1:
             return preferred, self.first_server
         listings = await self.list_all_models()
@@ -795,6 +813,10 @@ class Upstreams:
         """Load ``model`` on LLM server ``server`` with ``context_size`` for
         ``keep_alive``. None if it answered (or there is nothing to load: a server
         without ``WARM_UP``), else a message saying why not."""
+        if not self.backend(server).present:
+            # Nothing to load, but the call cannot go on there: the page says why.
+            error = UpstreamError(f"{server} is not offered", "nokey")
+            return explain(error, self.service(server), model)
         if not self.can(server, WARM_UP):
             return None
         try:
@@ -899,6 +921,8 @@ class Upstreams:
         A server that cannot be asked right now does not block the change: it is only
         checked when it answers.
         """
+        if server and not self.backend(server).present:
+            return explain(UpstreamError(f"{server} is not offered", "nokey"), OPENROUTER, model)
         names = [server] if server else list(self.backends)
         answered = True
         for name in names:

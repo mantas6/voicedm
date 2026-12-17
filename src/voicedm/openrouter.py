@@ -1,4 +1,4 @@
-"""OpenRouter: one more LLM server, named ``openrouter``, present when a key is set.
+"""OpenRouter: one more LLM server, named ``openrouter``, present while a key is stored.
 
 OpenRouter passes each request on to one of many providers of many models. Its
 chat API is OpenAI's (``/chat/completions``), streamed as server-sent events; its
@@ -18,6 +18,11 @@ model list (``/models``) is public. What voicedm uses of it:
   sends the session's reasoning setting (``reasoning_field``). No ``max_tokens``:
   reasoning counts against it, and a reply cut there is billed all the same.
 
+- **The key**: pasted into the page, checked with one request (``key_status``) and
+  kept in a file of its own in the data directory, readable only by the service user
+  (``KeyFile``), not in the database. Storing or removing it makes the ``openrouter``
+  server come or go at once (``OpenRouterBackend.set_key``).
+
 The key goes only into the requests that need it, and nothing here logs or shows it
 (see ``config.Secret``); error text OpenRouter sends back is cleaned of it too.
 """
@@ -26,11 +31,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import secrets
 import time
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
@@ -74,6 +82,108 @@ CHAT_ENDPOINT = "/api/v1/chat/completions"
 CHEAPEST = "cheapest"
 # Effort levels OpenRouter knows, highest first, with ``none`` (off) at the end.
 ALL_EFFORTS = (*EFFORTS, "none")
+# The file in the data directory that holds the key.
+KEY_FILE = "openrouter-key"
+# Longer than any key could be (OpenRouter's are about 75 characters).
+MAX_KEY_LENGTH = 500
+# The last characters of the key the page is shown, to tell keys apart.
+HINT_LENGTH = 4
+# A key shorter than this gets no hint: four characters would be too much of it.
+HINT_FROM = 16
+
+
+# -- the key --
+
+
+def clean_key(text: str) -> Secret:
+    """A key as pasted, without white space around it. A value that cannot be a key
+    is refused with a message for the page (``ValueError``); no prefix is asked for,
+    should OpenRouter's keys ever change."""
+    key = text.strip()
+    if not key:
+        raise ValueError("Paste an OpenRouter key.")
+    if len(key) > MAX_KEY_LENGTH:
+        raise ValueError("That is too long to be an OpenRouter key.")
+    if any(char.isspace() for char in key):
+        raise ValueError("An OpenRouter key has no spaces in it; paste the key alone.")
+    if not key.isascii() or not key.isprintable():
+        raise ValueError("That is not an OpenRouter key: it has characters a key does not have.")
+    return Secret(key)
+
+
+def key_hint(key: Secret | None) -> str | None:
+    """What the page shows of a stored key: its last four characters."""
+    if key is None:
+        return None
+    value = key.reveal()
+    return f"…{value[-HINT_LENGTH:]}" if len(value) >= HINT_FROM else "…"
+
+
+class KeyFile:
+    """The stored key: a file of its own, readable and writable only by the service
+    user (mode 0600), written whole or not at all (a new file renamed over the old)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    @classmethod
+    def in_dir(cls, data_dir: Path) -> KeyFile:
+        return cls(data_dir / KEY_FILE)
+
+    def load(self) -> Secret | None:
+        """The stored key; None when there is none. A file that cannot be read or
+        does not hold a key leaves OpenRouter off, with a warning that never quotes
+        it. A file others may read is made private."""
+        try:
+            mode = self.path.stat().st_mode & 0o777
+            if mode & 0o077:
+                os.chmod(self.path, 0o600)
+                logger.warning(f"{self.path} could be read by others; it is private now")
+            text = self.path.read_text(encoding="ascii")
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError) as e:
+            reason = e.strerror if isinstance(e, OSError) and e.strerror else type(e).__name__
+            logger.warning(f"Cannot read the OpenRouter key in {self.path}: {reason}")
+            return None
+        try:
+            return clean_key(text)
+        except ValueError:
+            logger.warning(f"{self.path} does not hold an OpenRouter key; OpenRouter stays off")
+            return None
+
+    def store(self, key: Secret) -> None:
+        """Write ``key``, replacing any stored one. Raises ``OSError``."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_name(f".{self.path.name}.{secrets.token_hex(6)}")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)  # whatever the umask
+            os.write(fd, key.reveal().encode("ascii") + b"\n")
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            temporary.unlink(missing_ok=True)
+            raise
+        os.close(fd)
+        try:
+            os.replace(temporary, self.path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        directory = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def remove(self) -> bool:
+        """Delete the stored key. False if there was none. Raises ``OSError``."""
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            return False
+        return True
 
 
 # -- the models --
@@ -473,6 +583,13 @@ def explain_openrouter(error: UpstreamError, what: str = "", *, deny: bool = Tru
         return "OpenRouter did not answer in time."
     if error.kind == "cut":
         return "OpenRouter stopped answering before the reply was complete."
+    if error.kind == "nokey":
+        if what:
+            return (
+                f"“{what}” is an OpenRouter model, and no OpenRouter key is stored. Add "
+                "one in Settings, or pick another model."
+            )
+        return "No OpenRouter key is stored. Add one in Settings."
     if error.kind == "empty":
         return "No OpenRouter models are saved. Save one from the OpenRouter catalogue."
     if error.kind == "invalid":
@@ -584,7 +701,7 @@ class OpenRouterBackend(LLMBackend):
     def __init__(
         self,
         client: httpx.AsyncClient,
-        key: Secret,
+        key: Secret | None = None,
         url: str = OPENROUTER_URL,
         *,
         allow_data_collection: bool = False,
@@ -592,9 +709,8 @@ class OpenRouterBackend(LLMBackend):
         name: str = OPENROUTER_SERVER,
     ) -> None:
         super().__init__(name, client)
-        if not isinstance(key, Secret):
-            raise TypeError("the OpenRouter key must be a Secret")
-        self._key = key
+        self._key: Secret | None = None
+        self.set_key(key)
         self.url = url.rstrip("/")
         self.allow_data_collection = allow_data_collection
         self.saved: SavedModels = saved if saved is not None else MemorySaved()
@@ -610,23 +726,45 @@ class OpenRouterBackend(LLMBackend):
     def label(self) -> str:
         return OPENROUTER
 
-    def _auth(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._key.reveal()}"}
+    @property
+    def present(self) -> bool:
+        """Whether a key is stored: without one, OpenRouter is not offered."""
+        return self._key is not None
 
-    def _clean(self, text: str) -> str:
+    @property
+    def key(self) -> Secret | None:
+        return self._key
+
+    def set_key(self, key: Secret | None) -> None:
+        """Use ``key`` from the next request on (None: no key, no OpenRouter)."""
+        if key is not None and not isinstance(key, Secret):
+            raise TypeError("the OpenRouter key must be a Secret")
+        self._key = key
+
+    def _auth(self, key: Secret | None = None) -> dict[str, str]:
+        key = key or self._key
+        if key is None:
+            raise UpstreamError("no OpenRouter key is stored", "nokey")
+        return {"Authorization": f"Bearer {key.reveal()}"}
+
+    def _clean(self, text: str, key: Secret | None = None) -> str:
         """``text`` without the key, should an answer ever repeat it."""
-        key = self._key.reveal()
-        return text.replace(key, "[key]") if key else text
+        for secret in (key, self._key):
+            if secret is not None and secret.reveal():
+                text = text.replace(secret.reveal(), "[key]")
+        return text
 
     # -- errors --
 
-    def _status_error(self, method: str, url: str, response: httpx.Response) -> UpstreamError:
+    def _status_error(
+        self, method: str, url: str, response: httpx.Response, key: Secret | None = None
+    ) -> UpstreamError:
         """The ``UpstreamError`` of an error answer (``{"error": {...}}``)."""
         try:
             found = problem(response.json().get("error"))
         except (ValueError, AttributeError):
             found = Problem(None, response.text[:200].strip())
-        detail = self._clean(found.message)[:300]
+        detail = self._clean(found.message, key)[:300]
         return UpstreamError(
             f"{method} {url}: HTTP {response.status_code}: {detail}",
             "status",
@@ -648,23 +786,26 @@ class OpenRouterBackend(LLMBackend):
             meta=found.meta(),
         )
 
-    def _transport_error(self, method: str, url: str, e: Exception) -> UpstreamError:
+    def _transport_error(
+        self, method: str, url: str, e: Exception, key: Secret | None = None
+    ) -> UpstreamError:
         if isinstance(e, httpx.HTTPStatusError):
-            return self._status_error(method, url, e.response)
+            return self._status_error(method, url, e.response, key)
         kind = "timeout" if isinstance(e, httpx.TimeoutException | TimeoutError) else "unreachable"
-        return UpstreamError(f"{method} {url}: {self._clean(repr(e))}", kind)
+        return UpstreamError(f"{method} {url}: {self._clean(repr(e), key)}", kind)
 
-    async def _get(self, path: str, *, auth: bool) -> Any:
-        """GET a JSON answer (the model list, the key); ``auth`` sends the key."""
+    async def _get(self, path: str, *, auth: bool, key: Secret | None = None) -> Any:
+        """GET a JSON answer (the model list, the key); ``auth`` sends the key (or
+        ``key``, one not stored yet)."""
         url = f"{self.url}{path}"
-        headers = self._auth() if auth else {}
+        headers = self._auth(key) if auth else {}
         try:
             async with asyncio.timeout(KEY_TIMEOUT if auth else LIST_TIMEOUT):
                 response = await self.client.get(url, headers=headers, timeout=LIST_TIMEOUT)
         except (httpx.HTTPError, TimeoutError) as e:
-            raise self._transport_error("GET", url, e) from None
+            raise self._transport_error("GET", url, e, key) from None
         if response.is_error:
-            raise self._status_error("GET", url, response)
+            raise self._status_error("GET", url, response, key)
         try:
             return response.json()
         except ValueError:
@@ -941,21 +1082,24 @@ class OpenRouterBackend(LLMBackend):
 
     # -- the key --
 
-    async def key_status(self) -> dict[str, Any]:
-        """Whether the key works, with its own spending limit and usage
-        (``/key``) and the account's credits (``/credits``, which some keys may not
-        read: then null). Never the key itself, nor its label, which shows part of
-        it."""
+    async def key_status(self, key: Secret | None = None) -> dict[str, Any]:
+        """What OpenRouter says of ``key`` (by default the stored one), from one
+        request (``GET /key``): ``valid`` false with the reason in ``error`` for a key
+        it does not accept, else its spending ``limit`` (null: none), what is left of
+        it (``limit_remaining``, the remaining credit), when that resets, what it has
+        spent (``usage``), whether it is a free-tier key and when it expires
+        (``expires_at``, null: never). Never the key, nor its ``label``, which shows
+        part of it. Raises ``UpstreamError`` when OpenRouter cannot be asked."""
         try:
-            data = (await self._get("/key", auth=True)).get("data")
+            data = (await self._get("/key", auth=True, key=key)).get("data")
         except UpstreamError as e:
             if e.status == 401:
                 return {"valid": False, "error": explain_openrouter(e)}
             raise
         except AttributeError:
-            raise UpstreamError("GET /key: unexpected answer") from None
+            raise UpstreamError("GET /key: unexpected answer", "invalid") from None
         if not isinstance(data, dict):
-            raise UpstreamError("GET /key: unexpected answer")
+            raise UpstreamError("GET /key: unexpected answer", "invalid")
 
         def number(value: Any) -> float | None:
             return (
@@ -964,26 +1108,14 @@ class OpenRouterBackend(LLMBackend):
                 else None
             )
 
-        status: dict[str, Any] = {
+        free = data.get("is_free_tier")
+        return {
             "valid": True,
             "error": None,
             "limit": number(data.get("limit")),
             "limit_remaining": number(data.get("limit_remaining")),
             "limit_reset": _text(data.get("limit_reset")),
             "usage": number(data.get("usage")),
-            "usage_daily": number(data.get("usage_daily")),
-            "usage_weekly": number(data.get("usage_weekly")),
-            "usage_monthly": number(data.get("usage_monthly")),
-            "is_free_tier": data.get("is_free_tier")
-            if isinstance(data.get("is_free_tier"), bool)
-            else None,
-            "credits": None,
+            "is_free_tier": free if isinstance(free, bool) else None,
+            "expires_at": _text(data.get("expires_at")),
         }
-        try:
-            credits = (await self._get("/credits", auth=True)).get("data")
-            total, used = number(credits.get("total_credits")), number(credits.get("total_usage"))
-            if total is not None and used is not None:
-                status["credits"] = {"total": total, "used": used, "remaining": total - used}
-        except (UpstreamError, AttributeError) as e:
-            logger.info(f"The account's OpenRouter credits cannot be read with this key: {e}")
-        return status
