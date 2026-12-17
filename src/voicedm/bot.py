@@ -52,14 +52,14 @@ from pipecat.utils.time import time_now_iso8601
 from pipecat.workers.runner import WorkerRunner
 
 from voicedm.config import PARAKEET, WHISPER, Config
+from voicedm.llm import ChatLLMService, Dropped, Reasoned, ThinkOption
 from voicedm.memory import (
     CallMemory,
+    LLMServerFrame,
     MemoryLLMService,
-    OllamaServerFrame,
     build_context,
-    ollama_summariser,
+    llm_summariser,
 )
-from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOption
 from voicedm.replies import context_aggregators, continued, resume_point
 from voicedm.silence import SilenceTimer, effective_silence_message
 from voicedm.sound_tags import spoken_system_prompt
@@ -74,7 +74,7 @@ from voicedm.stt import (
 )
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.unheard import SpeechStopStrategy
-from voicedm.upstream import OLLAMA, UpstreamError, Upstreams, explain
+from voicedm.upstream import OLLAMA, WARM_UP, UpstreamError, Upstreams, explain
 
 if TYPE_CHECKING:
     from faster_whisper import WhisperModel
@@ -422,7 +422,7 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     """Update-settings frames for changed session settings, to queue into a running call.
 
     The LLM and TTS services apply them when the frames reach them, between turns.
-    ``ollama_server`` (the Ollama server a newly picked model is on) goes ahead of the
+    ``llm_server`` (the LLM server a newly picked model is on) goes ahead of the
     model, so no request pairs the new model with the old server. A new speech pause
     goes to the user aggregator's voice detection, which applies it as the frame
     passes, so from the next piece of speech on. The system instruction is put
@@ -432,8 +432,8 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     frames: list[Frame] = []
     if "vad_stop_ms" in changes:
         frames.append(VADParamsUpdateFrame(params=vad_params(changes["vad_stop_ms"])))
-    if changes.get("ollama_server"):
-        frames.append(OllamaServerFrame(server=changes["ollama_server"]))
+    if changes.get("llm_server"):
+        frames.append(LLMServerFrame(server=changes["llm_server"]))
     llm: dict[str, Any] = {}
     if "model" in changes:
         llm["model"] = changes["model"]
@@ -447,8 +447,10 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
         llm["keep_alive"] = changes["keep_alive"]
     if "reasoning" in changes:
         llm["reasoning"] = changes["reasoning"]
+    if "fast_provider" in changes:
+        llm["fast_provider"] = changes["fast_provider"]
     if llm:
-        frames.append(LLMUpdateSettingsFrame(delta=OllamaChatLLMService.Settings(**llm)))
+        frames.append(LLMUpdateSettingsFrame(delta=ChatLLMService.Settings(**llm)))
     if "voice" in changes:
         delta = ChatterboxTTSService.Settings(voice=changes["voice"])
         frames.append(TTSUpdateSettingsFrame(delta=delta))
@@ -484,7 +486,7 @@ class ErrorReporter:
 
     def __init__(
         self,
-        llm: OllamaChatLLMService,
+        llm: ChatLLMService,
         tts: ChatterboxTTSService,
         report: Callable[[str, str], None],
         give_up: Callable[[str], None],
@@ -586,7 +588,7 @@ class Bot:
         model, voice = session["model"], session["voice"]
         # The Ollama server the call's requests go to; a model picked mid-call on
         # another server moves it.
-        server = await upstreams.resolve_server(model, session["ollama_server"])
+        server = await upstreams.resolve_server(model, session["llm_server"])
         # What every request to Ollama asks the model to be loaded with: a request
         # with another size would make Ollama reload it.
         context_size = session["context_size"]
@@ -601,6 +603,9 @@ class Bot:
         # Whether the model is asked to reason (Ollama's ``think``); a change applies
         # from the next reply, and never reloads the model.
         reasoning = session["reasoning"]
+        # Whether a server that picks among providers (OpenRouter) is asked for the
+        # one that answers first; for replies and summaries alike.
+        fast_provider = session["fast_provider"]
         # What the system prompt of the replies is made of: the session's prompt and,
         # when the model is asked for sound tags, the instruction for them. Kept whole,
         # so a change to one of them puts it together again.
@@ -655,7 +660,10 @@ class Bot:
         # What did not work of the reasoning setting for a model, shared by the
         # replies and the summaries and with later calls, so none sends it again.
         think = ThinkOption(
-            notify=think_left_out, dropped=self.think_dropped, reasoned=self.reasoned
+            notify=think_left_out,
+            dropped=self.think_dropped,
+            reasoned=self.reasoned,
+            option=upstreams.think_option,
         )
 
         stt: SharedWhisperSTTService | ParakeetSTTService
@@ -682,6 +690,7 @@ class Bot:
                 context_size=context_size,
                 keep_alive=keep_alive,
                 reasoning=reasoning,
+                fast_provider=fast_provider,
             ),
             think=think,
         )
@@ -713,7 +722,7 @@ class Bot:
         # Summarises with the call's current model, server, context size and keep-alive
         # time, as the session has them, so no second model gets loaded and none is
         # reloaded; asked not to reason when the session's reasoning is off.
-        summarise = ollama_summariser(
+        summarise = llm_summariser(
             upstreams,
             lambda: model,
             config.summary_prompt,
@@ -723,6 +732,7 @@ class Bot:
             lambda: keep_alive,
             lambda: reasoning,
             think,
+            lambda: fast_provider,
         )
 
         def memory_news(message: dict) -> None:
@@ -829,9 +839,9 @@ class Bot:
             await worker.cancel(reason=reason)
 
         async def update_settings(changes: dict[str, Any]) -> None:
-            nonlocal server, model, context_size, keep_alive, reasoning
+            nonlocal server, model, context_size, keep_alive, reasoning, fast_provider
             logger.info(f"Call {pc_id}: settings changed: {sorted(changes)}")
-            moved = changes.get("ollama_server") or server
+            moved = changes.get("llm_server") or server
             if moved != server:
                 server = moved
                 logger.info(f"Call {pc_id}: the model is now on {server}")
@@ -839,6 +849,7 @@ class Bot:
             context_size = changes.get("context_size", context_size)
             keep_alive = changes.get("keep_alive", keep_alive)
             reasoning = changes.get("reasoning", reasoning)
+            fast_provider = changes.get("fast_provider", fast_provider)
             if changes.keys() & prompt.keys():
                 prompt.update((name, changes[name]) for name in PROMPT_FIELDS if name in changes)
                 changes = {**changes, **prompt}
@@ -858,9 +869,15 @@ class Bot:
                 # model; a new model is a fresh start.
                 await llm.set_usable(True)
             if "model" in changes or "context_size" in changes:
-                # Load the model (again, with the new size) now rather than on the
-                # next turn.
-                background(warm_up({"ollama": model}))
+                if upstreams.can(server, WARM_UP):
+                    # Load the model (again, with the new size) now rather than on
+                    # the next turn.
+                    background(warm_up({"ollama": model}))
+                else:
+                    # Nothing to load (OpenRouter), so nothing for the page to wait
+                    # for: only what the model takes is checked, and a missing key
+                    # is said at once.
+                    background(check_unloaded(model))
 
         async def warm_up(targets: dict[str, str]) -> None:
             """Warm the upstreams in ``targets`` (name -> model or voice), telling the
@@ -891,6 +908,18 @@ class Bot:
             logger.info(f"Warm-up finished in {time.monotonic() - started:.1f}s: {result}")
             send({"type": "warmup", "state": "done", **result, "errors": errors})
 
+        async def check_unloaded(name: str) -> None:
+            error = await warm_up_model(name)
+            if error:
+                send(
+                    {
+                        "type": "warmup",
+                        "state": "done",
+                        "ollama": False,
+                        "errors": {"ollama": error},
+                    }
+                )
+
         async def warm_up_model(name: str) -> str | None:
             """Load the model with the call's context size, then see what size it got."""
             where, size = server, context_size
@@ -902,16 +931,19 @@ class Bot:
             return error
 
         async def check_loaded_context(name: str, where: str, size: int) -> None:
-            """Ollama gives a model no more context than it was made for. The memory
-            budget then follows the size the model really got, and the page says so."""
-            loaded = await upstreams.loaded_context(name, where)
+            """Ollama gives a model no more context than it was made for, and an
+            OpenRouter model takes no more than its ``context_length``. The memory
+            budget then follows the smaller size, and the page says so."""
+            loaded = await upstreams.context_limit(name, where)
             if loaded is None:
                 return
+            loaded = min(loaded, size)  # OpenRouter's is the most it takes
             llm.note_loaded_context(name, size, loaded)
             message = None
             if loaded < size:
+                done = "was loaded with" if upstreams.can(where, WARM_UP) else "takes at most"
                 logger.warning(
-                    f"Call {pc_id}: {name} was loaded with {loaded} tokens of context, "
+                    f"Call {pc_id}: {name} {done} {loaded} tokens of context, "
                     f"not the {size} asked for; the memory budget follows {loaded}"
                 )
                 message = (

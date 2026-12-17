@@ -48,7 +48,10 @@
         <footer class="controls">
           <div class="state">
             <span id="state-dot" class="dot" data-state="idle"></span>
-            <span id="status" role="status">Idle</span>
+            <span class="state-text">
+              <span id="status" role="status">Idle</span>
+              <span id="call-cost" class="call-cost" hidden></span>
+            </span>
           </div>
           <button id="open-message" type="button" class="button type-button" hidden
                   aria-haspopup="dialog" aria-controls="message-dialog"
@@ -129,6 +132,10 @@
                       aria-haspopup="dialog" aria-controls="model-dialog"
                       aria-label="Change model" aria-describedby="model-current">Change</button>
             </div>
+            <p id="model-cloud" class="model-cloud" hidden>While this model is chosen, the
+              conversation is sent to OpenRouter and to the provider it picks.
+              <button id="model-key" type="button" class="link-button"
+                      aria-haspopup="dialog" aria-controls="key-dialog">OpenRouter key</button></p>
           </div>
           <div class="wide size-field">
             <label for="context-size">Context size</label>
@@ -145,7 +152,7 @@
                 sizes need more memory and are slower; a change reloads the model.</small>
             </div>
           </div>
-          <div class="wide size-field">
+          <div id="keep-alive-field" class="wide size-field">
             <label for="keep-alive">Keep the model loaded</label>
             <div class="size-row">
               <select id="keep-alive" aria-describedby="keep-alive-hint">
@@ -173,6 +180,12 @@
                 their server does not take On.</small>
             </div>
           </div>
+          <label id="fast-provider-field" class="wide check" hidden>
+            <input id="fast-provider" type="checkbox">
+            <span>Prefer the fastest provider
+              <small>Replies start sooner, but may cost more.</small>
+            </span>
+          </label>
         </div>
         <div id="panel-speech" class="settings-body" role="tabpanel"
              aria-labelledby="tab-speech" hidden>
@@ -308,6 +321,124 @@
               aria-describedby="model-keys"></ul>
           <p id="model-keys" hidden>Arrow keys move through the models; Enter or Space
             chooses one.</p>
+          <div id="saved-edit" class="saved-edit" hidden>
+            <p class="model-problem">Removing a model here takes it off this screen.
+              Sessions using it keep it.</p>
+            <ul id="saved-edit-list" class="saved-edit-list" aria-label="Saved OpenRouter models"></ul>
+          </div>
+        </div>
+        <footer id="model-foot" class="model-foot">
+          <p id="model-or-note" class="model-or-note" role="status"></p>
+          <div class="model-foot-buttons">
+            <button id="edit-saved" type="button" class="button small" hidden
+                    aria-pressed="false">Edit saved</button>
+            <button id="open-key-from-models" type="button" class="button small" hidden
+                    aria-haspopup="dialog" aria-controls="key-dialog">OpenRouter key</button>
+            <button id="open-catalogue" type="button" class="button small"
+                    aria-haspopup="dialog" aria-controls="catalogue-dialog">Browse OpenRouter models</button>
+          </div>
+        </footer>
+      </div>
+    </dialog>
+    <dialog id="catalogue-dialog" class="settings catalogue-dialog" aria-labelledby="catalogue-heading">
+      <div class="settings-frame">
+        <header class="settings-head">
+          <h2 id="catalogue-heading">OpenRouter models</h2>
+          <button id="close-catalogue" type="button" class="button">Close</button>
+        </header>
+        <div class="catalogue-key">
+          <p id="catalogue-key-text"></p>
+          <button id="open-key-from-catalogue" type="button" class="button small"
+                  aria-haspopup="dialog" aria-controls="key-dialog"></button>
+        </div>
+        <div class="catalogue-tools">
+          <input id="catalogue-search" type="search" placeholder="Search by name or provider"
+                 aria-label="Search the models by name or provider" autocomplete="off"
+                 spellcheck="false" enterkeyhint="search">
+          <details id="catalogue-filters" class="catalogue-filters">
+            <summary id="catalogue-filters-summary">Filters and order</summary>
+            <div class="catalogue-filter-grid">
+              <label class="catalogue-check"><input id="filter-free" type="checkbox"> Free only</label>
+              <label class="catalogue-check"><input id="filter-reasons" type="checkbox"> Can reason</label>
+              <label class="catalogue-check"><input id="filter-off" type="checkbox"> Can turn reasoning off</label>
+              <label class="catalogue-check"><input id="filter-saved" type="checkbox"> Saved only</label>
+              <label class="catalogue-select">Output price at most
+                <select id="filter-price">
+                  <option value="">Any price</option>
+                  <option value="0.5">$0.50 per million tokens</option>
+                  <option value="1">$1 per million tokens</option>
+                  <option value="3">$3 per million tokens</option>
+                  <option value="10">$10 per million tokens</option>
+                  <option value="30">$30 per million tokens</option>
+                </select>
+              </label>
+              <label class="catalogue-select">Context at least
+                <select id="filter-context">
+                  <option value="">Any size</option>
+                  <option value="16000">16k tokens</option>
+                  <option value="32000">32k tokens</option>
+                  <option value="128000">128k tokens</option>
+                  <option value="256000">256k tokens</option>
+                  <option value="1000000">1M tokens</option>
+                </select>
+              </label>
+              <label class="catalogue-select">Order
+                <select id="catalogue-sort">
+                  <option value="price">Price, lowest first</option>
+                  <option value="context">Context, largest first</option>
+                  <option value="newest">Newest first</option>
+                  <option value="name">Name</option>
+                </select>
+              </label>
+            </div>
+          </details>
+        </div>
+        <div class="catalogue-status">
+          <p id="catalogue-count" role="status"></p>
+          <button id="refresh-catalogue" type="button" class="button small">Refresh</button>
+        </div>
+        <div id="catalogue-body" class="catalogue-body">
+          <div id="catalogue-problem" class="catalogue-problem" hidden>
+            <p id="catalogue-problem-text"></p>
+            <button id="catalogue-problem-action" type="button" class="button small"></button>
+          </div>
+          <ul id="catalogue-list" class="catalogue-list" aria-labelledby="catalogue-heading"></ul>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="key-dialog" class="settings key-dialog" aria-labelledby="key-heading">
+      <div class="settings-frame">
+        <header class="settings-head">
+          <h2 id="key-heading">OpenRouter key</h2>
+          <button id="close-key" type="button" class="button">Done</button>
+        </header>
+        <div class="key-body">
+          <p id="key-purpose" class="key-purpose" hidden></p>
+          <p class="key-intro">OpenRouter is a paid service that runs many models. To use
+            them, paste an API key made at
+            <a href="https://openrouter.ai/settings/keys" target="_blank"
+               rel="noopener noreferrer">openrouter.ai/settings/keys</a>.</p>
+          <div class="key-state" role="group" aria-labelledby="key-state-title">
+            <p id="key-state-title" class="key-state-title"></p>
+            <p id="key-check" class="key-check" role="status"></p>
+            <div id="key-stored-actions" class="key-actions" hidden>
+              <button id="check-key" type="button" class="button small">Check again</button>
+              <button id="remove-key" type="button" class="button small danger">Remove key</button>
+            </div>
+          </div>
+          <form id="key-form" class="key-form">
+            <label for="key-input" id="key-label">Paste a key</label>
+            <div class="key-row">
+              <input id="key-input" type="password" autocomplete="off" spellcheck="false"
+                     autocapitalize="off" maxlength="500" aria-describedby="key-warning"
+                     placeholder="sk-or-…">
+              <button id="store-key" type="submit" class="button call">Store</button>
+            </div>
+          </form>
+          <p id="key-note" class="prompt-note" role="status"></p>
+          <p id="key-warning" class="key-warning">The key is kept on the voicedm server, not
+            in this browser, and is never shown again. Anyone who can open this page can
+            use it, replace it or remove it.</p>
         </div>
       </div>
     </dialog>

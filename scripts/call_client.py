@@ -10,7 +10,8 @@ files are spoken one after another from the start of the call (after ``--delay``
 seconds); with ``--wait-reply`` each one after the first waits until the bot has
 answered the previous one (its audio started and then stayed quiet for ``--quiet``
 seconds). ``--patch`` is a JSON body sent as a PATCH to the session after the first
-reply, before the next ``--say``, to check mid-call settings changes. ``--barge-in``
+reply, before the next turn, to check mid-call settings changes; given again, the
+second is sent after the second reply, and so on. ``--barge-in``
 is spoken ``--barge-in-after`` seconds after the bot's audio first starts, to check
 that talking over the bot stops it. ``--type`` messages are sent as typed text
 (``POST /api/sessions/{id}/messages``) after the ``--say`` files, in the same way;
@@ -184,7 +185,13 @@ async def main() -> None:
     parser.add_argument("--delay", type=float, default=2.0, help="seconds before --say")
     parser.add_argument("--wait-reply", action="store_true", help="say the next after a reply")
     parser.add_argument("--quiet", type=float, default=3.0, help="silence that ends a reply")
-    parser.add_argument("--patch", type=json.loads, help="JSON PATCH body after the 1st reply")
+    parser.add_argument(
+        "--patch",
+        type=json.loads,
+        action="append",
+        default=[],
+        help="JSON PATCH body after the 1st reply (again: after the 2nd, ...)",
+    )
     parser.add_argument("--barge-in", type=Path)
     parser.add_argument("--barge-in-after", type=float, default=2.0)
     parser.add_argument("--type", action="append", default=[], help="a typed message")
@@ -270,9 +277,10 @@ async def main() -> None:
         for number, (path, what) in enumerate(turns):
             if number and args.wait_reply:
                 await reply_done(stretches)
-            if number == 1 and args.patch is not None:
-                response = await http.patch(f"/api/sessions/{session_id}", json=args.patch)
-                log(f"PATCH {args.patch} -> HTTP {response.status_code}")
+            if number and number <= len(args.patch):
+                patch = args.patch[number - 1]
+                response = await http.patch(f"/api/sessions/{session_id}", json=patch)
+                log(f"PATCH {patch} -> HTTP {response.status_code}")
             stretches = len(recorder.stretches)
             if path is None:
                 await type_text(what)

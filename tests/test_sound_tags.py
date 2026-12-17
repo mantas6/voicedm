@@ -437,7 +437,7 @@ async def test_the_call_asks_for_sounds_as_set_and_follows_changes(store):
     again from all three settings, the summary stays after it, and the TTS cleans
     tags only while the setting is on."""
     session = await store.create_session(
-        "m", "v", "Be brief.", ollama_server="ollama.test", sound_tags=True
+        "m", "v", "Be brief.", llm_server="ollama.test", sound_tags=True
     )
     await store.set_summary(session["id"], "They like tea.", 0)
     bot = Bot(Config(data_dir=store.path.parent))

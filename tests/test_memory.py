@@ -19,8 +19,8 @@ from voicedm.memory import (
     clean_summary,
     fold_count,
     live_prefix,
+    llm_summariser,
     memory_budget,
-    ollama_summariser,
     summary_instruction,
     summary_request,
 )
@@ -391,7 +391,7 @@ async def test_summariser_asks_the_call_s_current_model_server_context_size_and_
     current = {"model": "big:70b", "server": "gpu.test", "size": 8192, "keep": 7200}
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         upstreams = Upstreams(servers, "http://tts.test", client)
-        summarise = ollama_summariser(
+        summarise = llm_summariser(
             upstreams,
             lambda: current["model"],
             "Summarise.",

@@ -6,7 +6,7 @@ from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.utils.errors import ErrorCategory
 
 from voicedm.bot import MAX_TTS_FAILURES, TTS_GAVE_UP, ErrorReporter, explain_llm_error
-from voicedm.ollama_llm import OllamaChatLLMService
+from voicedm.llm import ChatLLMService
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.upstream import UpstreamError, Upstreams
 
@@ -14,9 +14,7 @@ from voicedm.upstream import UpstreamError, Upstreams
 def services():
     client = httpx.AsyncClient()
     upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", client)
-    llm = OllamaChatLLMService(
-        upstreams=upstreams, settings=OllamaChatLLMService.Settings(model="small:1b")
-    )
+    llm = ChatLLMService(upstreams=upstreams, settings=ChatLLMService.Settings(model="small:1b"))
     tts = ChatterboxTTSService(base_url="http://tts.test", voice="Alpha.wav", client=client)
     return llm, tts
 

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from voicedm.config import DEFAULT_SUMMARY_PROMPT, Config
+from voicedm.config import DEFAULT_SUMMARY_PROMPT, Config, Secret
 
 
 def test_defaults():
@@ -96,8 +96,6 @@ def test_server_names_leave_out_credentials():
 def test_an_empty_list_of_ollama_servers_is_refused(value):
     with pytest.raises(ValueError, match="at least one Ollama server"):
         Config.from_env({"VOICEDM_OLLAMA_URL": value})
-    with pytest.raises(ValueError, match="at least one Ollama server"):
-        Config(ollama_urls=())
 
 
 def test_two_urls_with_the_same_name_are_refused():
@@ -109,3 +107,77 @@ def test_two_urls_with_the_same_name_are_refused():
 def test_an_ollama_url_must_be_http():
     with pytest.raises(ValueError, match="not an http"):
         Config.from_env({"VOICEDM_OLLAMA_URL": "gpu.example.lan:11434"})
+
+
+# -- OpenRouter --
+
+KEY = "sk-or-v1-test-key-that-must-stay-hidden"
+
+
+def test_the_openrouter_defaults():
+    config = Config.from_env({})
+    assert config.openrouter_url == "https://openrouter.ai/api/v1"
+    assert config.openrouter_allow_data_collection is False
+    assert config.openrouter_models == ()
+
+
+def test_the_key_is_no_setting():
+    """The key is pasted into the page; a variable that once held it does nothing."""
+    config = Config.from_env(
+        {"VOICEDM_OPENROUTER_API_KEY": KEY, "VOICEDM_OPENROUTER_API_KEY_FILE": "/nowhere"}
+    )
+    assert KEY not in repr(config)
+    assert not hasattr(config, "openrouter_key")
+
+
+def test_a_secret_hides_its_value():
+    secret = Secret(KEY)
+    assert secret.reveal() == KEY
+    for shown in (repr(secret), str(secret), f"{secret}", repr([secret])):
+        assert KEY not in shown
+
+
+def test_the_other_openrouter_settings():
+    config = Config.from_env(
+        {
+            "VOICEDM_OPENROUTER_URL": "http://openrouter.test:9000/api/v1/",
+            "VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION": "true",
+            "VOICEDM_OPENROUTER_MODELS": " vendor/a:free, ~vendor/b-latest ,,vendor/a:free",
+        }
+    )
+    assert config.openrouter_url == "http://openrouter.test:9000/api/v1"
+    assert config.openrouter_allow_data_collection is True
+    assert config.openrouter_models == ("vendor/a:free", "~vendor/b-latest")
+
+
+@pytest.mark.parametrize(
+    "value, allowed", [("false", False), ("0", False), ("yes", True), ("On", True)]
+)
+def test_allowing_data_collection_takes_yes_or_no(value, allowed):
+    env = {"VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION": value}
+    assert Config.from_env(env).openrouter_allow_data_collection is allowed
+
+
+def test_allowing_data_collection_refuses_anything_else():
+    with pytest.raises(ValueError, match="true or false"):
+        Config.from_env({"VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION": "maybe"})
+
+
+def test_no_ollama_at_all_leaves_openrouter():
+    config = Config.from_env({"VOICEDM_OLLAMA_URL": "off"})
+    assert config.ollama_urls == ()
+    assert config.ollama_servers == {}
+
+
+def test_an_ollama_server_cannot_take_the_name_of_openrouter():
+    with pytest.raises(ValueError, match="cannot be called 'openrouter'"):
+        Config.from_env({"VOICEDM_OLLAMA_URL": "http://openrouter/"})
+    # Another port is another name.
+    assert Config.from_env({"VOICEDM_OLLAMA_URL": "http://openrouter:11434"}).ollama_urls
+
+
+def test_a_secret_is_not_pickled():
+    import pickle
+
+    with pytest.raises(TypeError):
+        pickle.dumps(Secret(KEY))

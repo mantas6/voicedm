@@ -414,7 +414,9 @@ body {
 /* 16px at least: iOS zooms the page into a smaller form control when it is focused. */
 select,
 textarea,
-input[type="text"] {
+input[type="text"],
+input[type="search"],
+input[type="password"] {
   width: 100%;
   min-height: 44px;
   padding: 0.5rem 0.6rem;
@@ -1414,5 +1416,494 @@ textarea {
 
   .model-option {
     min-height: 52px;
+  }
+}
+
+/* -- OpenRouter: the call's cost, the Model tab's lines, the model screen's foot, the
+   catalogue and the key -- */
+
+/* What the call has cost so far: quiet, after the state, never taking its room; on a
+   phone on a line of its own under it. */
+.state-text {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.call-cost {
+  flex: none;
+  font-size: 0.8rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.call-cost::before {
+  content: "· ";
+}
+
+@media (max-width: 720px) {
+  .state-text {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+  }
+
+  .call-cost {
+    font-size: 0.75rem;
+  }
+
+  .call-cost::before {
+    content: none;
+  }
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+/* A button that reads as a link inside a line of text. */
+.link-button {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.link-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.model-cloud {
+  margin: 0.15rem 0 0;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.model-mark.gone {
+  border-color: currentColor;
+  color: var(--warn);
+}
+
+.model-mark.unsaved {
+  border-style: dashed;
+}
+
+.model-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.4rem 0.75rem;
+  padding: 0.5rem 0.75rem calc(0.5rem + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border);
+}
+
+.model-or-note {
+  flex: 1 1 14rem;
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.model-or-note:empty {
+  display: none;
+}
+
+.model-foot-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.4rem;
+}
+
+.saved-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.35rem 0.5rem;
+}
+
+.saved-edit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.saved-edit-item {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 52px;
+  padding: 0.35rem 0;
+  border-bottom: 1px solid var(--border);
+}
+
+/* The catalogue: a larger dialog of one height, the list scrolling inside it. */
+.catalogue-dialog {
+  width: min(56rem, calc(100vw - 2rem));
+  height: min(48rem, calc(100dvh - 2rem));
+}
+
+.catalogue-key,
+.catalogue-status {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  padding: 0.45rem 1rem;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.catalogue-key p,
+.catalogue-status p {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  line-height: 1.35;
+}
+
+.catalogue-status p.error {
+  color: var(--warn);
+}
+
+.catalogue-key .button,
+.catalogue-status .button {
+  flex: none;
+}
+
+.catalogue-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.6rem 1rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.catalogue-filters summary {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  font-size: 0.85rem;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.catalogue-filters summary::before {
+  content: "▸";
+  margin-right: 0.4rem;
+}
+
+.catalogue-filters[open] summary::before {
+  content: "▾";
+}
+
+.catalogue-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, auto)) ;
+  justify-content: start;
+  gap: 0.4rem 1.25rem;
+  padding-top: 0.4rem;
+}
+
+.catalogue-check {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 36px;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.catalogue-check input {
+  width: 1.2rem;
+  height: 1.2rem;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.catalogue-select {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+/* The selects take a row of their own under the checkboxes. */
+.catalogue-select:nth-of-type(1) {
+  grid-column: 1 / 2;
+}
+
+.catalogue-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 0.5rem 0.5rem;
+}
+
+.catalogue-problem {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 1rem 0.5rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.catalogue-problem p {
+  margin: 0;
+}
+
+.catalogue-problem.error p {
+  color: var(--danger);
+}
+
+.catalogue-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.catalogue-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.55rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.catalogue-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.catalogue-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.catalogue-id {
+  font-size: 0.75rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.catalogue-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.star-button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.star-button svg {
+  fill: none;
+}
+
+.star-button.saved {
+  color: var(--accent);
+}
+
+.star-button.saved svg {
+  fill: currentColor;
+}
+
+.star-button:hover {
+  background: var(--bg);
+}
+
+.star-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.star-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.use-button {
+  min-width: 5.5rem;
+}
+
+/* The key: a small dialog over whatever opened it. */
+.key-dialog {
+  width: min(32rem, calc(100vw - 2rem));
+  height: fit-content;
+}
+
+.key-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1rem;
+  font-size: 0.9rem;
+  line-height: 1.4;
+}
+
+.key-body p {
+  margin: 0;
+}
+
+.key-body a {
+  color: var(--accent);
+}
+
+.key-purpose {
+  padding: 0.5rem 0.75rem;
+  border-left: 4px solid var(--accent);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.key-state {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.key-state-title {
+  font-weight: 600;
+}
+
+.key-check {
+  color: var(--muted);
+}
+
+.key-check:empty {
+  display: none;
+}
+
+.key-check.error {
+  color: var(--danger);
+}
+
+.key-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.15rem;
+}
+
+.key-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.key-form label {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.key-row {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.key-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.key-row .button {
+  flex: none;
+  min-width: 6rem;
+}
+
+.key-warning {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+@media (prefers-color-scheme: dark) {
+  .link-button,
+  .key-body a,
+  .star-button.saved {
+    color: #f9a8d4;
+  }
+}
+
+@media (max-width: 720px) {
+  .catalogue-dialog {
+    width: 100%;
+    height: calc(100dvh - env(safe-area-inset-top) - 2.5rem);
+  }
+
+  .catalogue-filter-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.3rem 0.75rem;
+  }
+
+  .catalogue-select:nth-of-type(1) {
+    grid-column: auto;
+  }
+
+  .catalogue-select {
+    grid-column: 1 / -1;
+  }
+
+  .catalogue-key,
+  .catalogue-status,
+  .catalogue-tools {
+    padding-left: calc(1rem + env(safe-area-inset-left));
+    padding-right: calc(1rem + env(safe-area-inset-right));
+  }
+
+  .catalogue-body {
+    padding-bottom: calc(0.5rem + env(safe-area-inset-bottom));
+  }
+
+  .catalogue-row {
+    align-items: flex-start;
+  }
+
+  .key-dialog {
+    width: 100%;
+    height: fit-content;
+    max-height: calc(100dvh - env(safe-area-inset-top) - 2.5rem);
+    margin: auto 0 0;
+  }
+
+  .key-body {
+    padding-bottom: calc(1rem + env(safe-area-inset-bottom));
   }
 }

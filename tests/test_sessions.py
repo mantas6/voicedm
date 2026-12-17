@@ -216,34 +216,34 @@ def servers_client(bot: FakeBot | None = None, config: Config = SERVERS) -> Test
 def test_first_session_is_on_the_first_server_that_answers():
     with servers_client() as client:
         session = client.post("/api/sessions").json()
-    assert (session["model"], session["ollama_server"]) == ("big:70b", "gpu.test:11434")
+    assert (session["model"], session["llm_server"]) == ("big:70b", "gpu.test:11434")
 
 
 def test_first_session_takes_the_default_model_on_the_server_that_has_it():
     config = replace(SERVERS, default_model="small:1b")
     with servers_client(config=config) as client:
         session = client.post("/api/sessions").json()
-    assert (session["model"], session["ollama_server"]) == ("small:1b", "cpu.test:11434")
+    assert (session["model"], session["llm_server"]) == ("small:1b", "cpu.test:11434")
 
 
 def test_single_server_sessions_store_it():
     with client_for() as client:
-        assert client.post("/api/sessions").json()["ollama_server"] == "ollama.test"
+        assert client.post("/api/sessions").json()["llm_server"] == "ollama.test"
 
 
 def test_patch_takes_the_server_with_the_model_and_new_sessions_copy_it():
     with servers_client() as client:
         sid = client.post("/api/sessions").json()["id"]
         response = client.patch(
-            f"/api/sessions/{sid}", json={"model": "shared:8b", "ollama_server": "cpu.test:11434"}
+            f"/api/sessions/{sid}", json={"model": "shared:8b", "llm_server": "cpu.test:11434"}
         )
         assert response.status_code == 200, response.text
-        assert (response.json()["model"], response.json()["ollama_server"]) == (
+        assert (response.json()["model"], response.json()["llm_server"]) == (
             "shared:8b",
             "cpu.test:11434",
         )
         copy = client.post("/api/sessions", json={"copy_from": sid}).json()
-    assert (copy["model"], copy["ollama_server"]) == ("shared:8b", "cpu.test:11434")
+    assert (copy["model"], copy["llm_server"]) == ("shared:8b", "cpu.test:11434")
 
 
 def test_patch_checks_the_model_on_the_server_sent_with_it():
@@ -253,26 +253,26 @@ def test_patch_checks_the_model_on_the_server_sent_with_it():
         def patch(body: dict):
             return client.patch(f"/api/sessions/{sid}", json=body)
 
-        wrong = patch({"model": "small:1b", "ollama_server": "gpu.test:11434"})
+        wrong = patch({"model": "small:1b", "llm_server": "gpu.test:11434"})
         assert wrong.status_code == 422
         assert wrong.json()["detail"] == "The model “small:1b” is not available on gpu.test:11434."
-        unknown = patch({"model": "small:1b", "ollama_server": "other.test:11434"})
+        unknown = patch({"model": "small:1b", "llm_server": "other.test:11434"})
         assert unknown.status_code == 422
         assert "No Ollama server is called “other.test:11434”" in unknown.json()["detail"]
-        assert patch({"model": "small:1b", "ollama_server": None}).status_code == 422
+        assert patch({"model": "small:1b", "llm_server": None}).status_code == 422
         # A server that cannot be asked does not block the change.
-        assert patch({"model": "small:1b", "ollama_server": "down.test:11434"}).status_code == 200
+        assert patch({"model": "small:1b", "llm_server": "down.test:11434"}).status_code == 200
         # A server alone moves the session's model there, if that server has it.
-        assert patch({"model": "shared:8b", "ollama_server": "gpu.test:11434"}).status_code == 200
-        moved = patch({"ollama_server": "cpu.test:11434"})
+        assert patch({"model": "shared:8b", "llm_server": "gpu.test:11434"}).status_code == 200
+        moved = patch({"llm_server": "cpu.test:11434"})
         assert moved.status_code == 200
-        assert (moved.json()["model"], moved.json()["ollama_server"]) == (
+        assert (moved.json()["model"], moved.json()["llm_server"]) == (
             "shared:8b",
             "cpu.test:11434",
         )
         # A model alone is looked for on every server, and found when it is used.
         alone = patch({"model": "small:1b"})
-        assert (alone.status_code, alone.json()["ollama_server"]) == (200, None)
+        assert (alone.status_code, alone.json()["llm_server"]) == (200, None)
 
 
 def test_a_model_picked_mid_call_goes_to_the_call_with_its_server(offer):
@@ -281,15 +281,15 @@ def test_a_model_picked_mid_call_goes_to_the_call_with_its_server(offer):
         sid = client.post("/api/sessions").json()["id"]
         assert client.post("/api/offer", json={**offer, "session_id": sid}).status_code == 200
         client.patch(
-            f"/api/sessions/{sid}", json={"model": "small:1b", "ollama_server": "cpu.test:11434"}
+            f"/api/sessions/{sid}", json={"model": "small:1b", "llm_server": "cpu.test:11434"}
         )
         # Without a server, the call gets the one the model is found on.
         client.patch(f"/api/sessions/{sid}", json={"model": "big:70b"})
         client.patch(f"/api/sessions/{sid}", json={"voice": "Beta.wav"})
         client.patch(f"/api/sessions/{sid}", json={"context_size": 8192})
     assert bot.settings_changes == [
-        {"model": "small:1b", "ollama_server": "cpu.test:11434"},
-        {"model": "big:70b", "ollama_server": "gpu.test:11434"},
+        {"model": "small:1b", "llm_server": "cpu.test:11434"},
+        {"model": "big:70b", "llm_server": "gpu.test:11434"},
         {"voice": "Beta.wav"},
         {"context_size": 8192},
     ]
@@ -339,3 +339,16 @@ def test_a_typed_message_needs_a_call():
         assert response.status_code == 409
         assert client.post("/api/sessions/999/messages", json={"text": "Hi"}).status_code == 404
         assert client.get(f"/api/sessions/{sid}").json()["messages"] == []
+
+
+def test_the_fastest_provider_is_preferred_until_turned_off_and_copied():
+    with client_for() as client:
+        first = client.post("/api/sessions").json()
+        assert first["fast_provider"] is True
+        sid = first["id"]
+        response = client.patch(f"/api/sessions/{sid}", json={"fast_provider": False})
+        assert response.status_code == 200 and response.json()["fast_provider"] is False
+        assert client.post("/api/sessions").json()["fast_provider"] is False
+        for wrong in (None, "no", 0):
+            response = client.patch(f"/api/sessions/{sid}", json={"fast_provider": wrong})
+            assert response.status_code == 422, wrong

@@ -17,6 +17,7 @@ from typing import Any, TypeVar
 
 from voicedm.config import (
     DEFAULT_CONTEXT_SIZE,
+    DEFAULT_FAST_PROVIDER,
     DEFAULT_KEEP_ALIVE,
     DEFAULT_REASONING,
     DEFAULT_SILENCE_TIMEOUT,
@@ -164,11 +165,53 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions ADD COLUMN silence_message TEXT;
     """,
+    # The server the session's model is on may now be any LLM server, not only an
+    # Ollama one, so its column is named for that. The names stored stay as they are.
+    """
+    ALTER TABLE sessions RENAME COLUMN ollama_server TO llm_server;
+    """,
+    # 20: "Prefer the fastest provider" (OpenRouter's ``provider.sort: "latency"``), on
+    # unless turned off.
+    """
+    ALTER TABLE sessions ADD COLUMN fast_provider INTEGER NOT NULL DEFAULT 1;
+    """,
+    # 21: the OpenRouter models saved for the model screen, with enough of each that
+    # the screen works without the catalogue; ``offered`` is whether the catalogue
+    # last read lists it (NULL: not read since it was saved). And small facts about
+    # the server's own state, such as whether the configured models were saved once.
+    """
+    CREATE TABLE saved_models (
+        id               TEXT PRIMARY KEY,
+        name             TEXT NOT NULL,
+        context_length   INTEGER,
+        prompt_price     TEXT,
+        completion_price TEXT,
+        reasoning        TEXT,
+        created          INTEGER,
+        offered          INTEGER,
+        saved_at         TEXT NOT NULL
+    );
+    CREATE TABLE app_state (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    """,
 ]
+
+# The ``app_state`` key that says the configured OpenRouter models were saved once.
+SEEDED = "openrouter_models_seeded"
+SAVED_MODEL_DETAILS = (
+    "name",
+    "context_length",
+    "prompt_price",
+    "completion_price",
+    "reasoning",
+    "created",
+)
 
 SESSION_FIELDS = (
     "model",
-    "ollama_server",
+    "llm_server",
     "voice",
     "system_prompt",
     "expressions",
@@ -179,6 +222,7 @@ SESSION_FIELDS = (
     "silence_timeout",
     "silence_message",
     "reasoning",
+    "fast_provider",
     "sound_tags",
     "sound_tag_prompt",
     "prompt_id",
@@ -232,7 +276,7 @@ def auto_title(text: str) -> str:
 def session_from(row: sqlite3.Row) -> dict:
     session = dict(row)
     title = auto_title(session.pop("last_message") or "") or None
-    flags = {name: bool(row[name]) for name in ("expressions", "sound_tags")}
+    flags = {name: bool(row[name]) for name in ("expressions", "sound_tags", "fast_provider")}
     return {**session, "title": title, **flags}
 
 
@@ -299,7 +343,7 @@ class Storage:
         voice: str,
         system_prompt: str,
         expressions: bool,
-        ollama_server: str | None,
+        llm_server: str | None,
         context_size: int,
         keep_alive: int,
         vad_stop_ms: int,
@@ -307,22 +351,23 @@ class Storage:
         silence_timeout: int,
         silence_message: str | None,
         reasoning: str,
+        fast_provider: bool,
         sound_tags: bool,
         sound_tag_prompt: str | None,
         prompt_id: int | None,
     ) -> dict:
         stamp = now()
         cursor = self._conn.execute(
-            "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
+            "INSERT INTO sessions (created_at, updated_at, model, llm_server, voice,"
             " system_prompt, expressions, context_size, keep_alive, vad_stop_ms,"
-            " stt_engine, silence_timeout, silence_message, reasoning, sound_tags,"
-            " sound_tag_prompt, prompt_id)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " stt_engine, silence_timeout, silence_message, reasoning, fast_provider,"
+            " sound_tags, sound_tag_prompt, prompt_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 stamp,
                 stamp,
                 model,
-                ollama_server,
+                llm_server,
                 voice,
                 system_prompt,
                 int(expressions),
@@ -333,6 +378,7 @@ class Storage:
                 silence_timeout,
                 silence_message,
                 reasoning,
+                int(fast_provider),
                 int(sound_tags),
                 sound_tag_prompt,
                 prompt_id,
@@ -389,7 +435,7 @@ class Storage:
         system_prompt: str,
         *,
         expressions: bool = False,
-        ollama_server: str | None = None,
+        llm_server: str | None = None,
         context_size: int = DEFAULT_CONTEXT_SIZE,
         keep_alive: int = DEFAULT_KEEP_ALIVE,
         vad_stop_ms: int = DEFAULT_VAD_STOP_MS,
@@ -397,6 +443,7 @@ class Storage:
         silence_timeout: int = DEFAULT_SILENCE_TIMEOUT,
         silence_message: str | None = None,
         reasoning: str = DEFAULT_REASONING,
+        fast_provider: bool = DEFAULT_FAST_PROVIDER,
         sound_tags: bool = False,
         sound_tag_prompt: str | None = None,
         prompt_id: int | None = None,
@@ -407,7 +454,7 @@ class Storage:
             voice,
             system_prompt,
             expressions,
-            ollama_server,
+            llm_server,
             context_size,
             keep_alive,
             vad_stop_ms,
@@ -415,17 +462,18 @@ class Storage:
             silence_timeout,
             silence_message,
             reasoning,
+            fast_provider,
             sound_tags,
             sound_tag_prompt,
             prompt_id,
         )
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
-        """Change some of model, Ollama server, voice, system prompt, expressions,
+        """Change some of model, LLM server, voice, system prompt, expressions,
         context size, keep-alive time, speech pause, speech recogniser, silence timer
-        (how long, and the text the model gets), reasoning, sound tags (whether, and
-        the instruction) and saved prompt id. None if no such session; IntegrityError
-        for the id of a saved prompt that does not exist."""
+        (how long, and the text the model gets), reasoning, fastest provider, sound
+        tags (whether, and the instruction) and saved prompt id. None if no such
+        session; IntegrityError for the id of a saved prompt that does not exist."""
         return await self._run(self._update_session, session_id, changes)
 
     async def delete_session(self, session_id: int) -> bool:
@@ -601,3 +649,110 @@ class Storage:
             return self._conn.execute("DELETE FROM prompts WHERE id = ?", (prompt_id,)).rowcount > 0
 
         return await self._run(delete)
+
+    # -- saved OpenRouter models (see ``openrouter.SavedModels``) --
+
+    async def saved_models(self) -> list[dict]:
+        """The saved OpenRouter models, in the order they were saved."""
+
+        def listing() -> list[dict]:
+            rows = self._conn.execute("SELECT * FROM saved_models ORDER BY saved_at, rowid")
+            return [{**dict(row), "offered": _flag(row["offered"])} for row in rows]
+
+        return await self._run(listing)
+
+    async def save_model(self, row: dict[str, Any]) -> bool:
+        """Save an OpenRouter model (``ModelInfo.row``), or bring the details of one
+        saved already up to date. True if it was not saved before."""
+
+        def save() -> bool:
+            details = {name: row.get(name) for name in SAVED_MODEL_DETAILS}
+            details["name"] = details["name"] or row["id"]
+            known = self._conn.execute(
+                "SELECT 1 FROM saved_models WHERE id = ?", (row["id"],)
+            ).fetchone()
+            if known:
+                assignments = ", ".join(f"{name} = ?" for name in details)
+                self._conn.execute(
+                    f"UPDATE saved_models SET {assignments} WHERE id = ?",
+                    (*details.values(), row["id"]),
+                )
+                return False
+            names = ", ".join(details)
+            self._conn.execute(
+                f"INSERT INTO saved_models (id, {names}, offered, saved_at)"
+                f" VALUES (?, {', '.join('?' for _ in details)}, ?, ?)",
+                (row["id"], *details.values(), _stored_flag(row.get("offered")), now()),
+            )
+            return True
+
+        return await self._run(save)
+
+    async def remove_model(self, model: str) -> bool:
+        """Take an OpenRouter model off the saved list. False if it was not on it."""
+
+        def remove() -> bool:
+            cursor = self._conn.execute("DELETE FROM saved_models WHERE id = ?", (model,))
+            return cursor.rowcount > 0
+
+        return await self._run(remove)
+
+    async def refresh_saved_models(self, models: dict[str, dict[str, Any]]) -> None:
+        """Bring the saved models up to date with a catalogue just read (id -> row):
+        the details of each one it lists, and whether it lists it (``offered``)."""
+
+        def refresh() -> None:
+            with self._conn:
+                self._conn.execute("BEGIN")
+                saved = [r["id"] for r in self._conn.execute("SELECT id FROM saved_models")]
+                for model in saved:
+                    row = models.get(model)
+                    if row is None:
+                        self._conn.execute(
+                            "UPDATE saved_models SET offered = 0 WHERE id = ?", (model,)
+                        )
+                        continue
+                    details = {name: row.get(name) for name in SAVED_MODEL_DETAILS}
+                    details["name"] = details["name"] or model
+                    assignments = ", ".join(f"{name} = ?" for name in details)
+                    self._conn.execute(
+                        f"UPDATE saved_models SET {assignments}, offered = 1 WHERE id = ?",
+                        (*details.values(), model),
+                    )
+
+        await self._run(refresh)
+
+    async def seed_models(self, models: tuple[str, ...]) -> list[str]:
+        """Save ``models`` (ids, with no details yet) if this has never been done for
+        this database, and note that it was, so that models the owner removes later
+        do not come back. The ids saved now; none after the first time."""
+
+        def seed() -> list[str]:
+            with self._conn:
+                self._conn.execute("BEGIN")
+                if self._conn.execute(
+                    "SELECT 1 FROM app_state WHERE key = ?", (SEEDED,)
+                ).fetchone():
+                    return []
+                added = []
+                for model in models:
+                    cursor = self._conn.execute(
+                        "INSERT OR IGNORE INTO saved_models (id, name, saved_at) VALUES (?, ?, ?)",
+                        (model, model, now()),
+                    )
+                    if cursor.rowcount:
+                        added.append(model)
+                self._conn.execute(
+                    "INSERT INTO app_state (key, value) VALUES (?, ?)", (SEEDED, now())
+                )
+                return added
+
+        return await self._run(seed)
+
+
+def _flag(value: int | None) -> bool | None:
+    return None if value is None else bool(value)
+
+
+def _stored_flag(value: bool | None) -> int | None:
+    return None if value is None else int(value)

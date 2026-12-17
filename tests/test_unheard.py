@@ -7,7 +7,7 @@ import pytest
 from test_pipeline import SENTENCE_SECONDS, Call, eventually, starts_with, summary
 from test_silence import SilentCall, silences
 
-from voicedm.replies import continued, restarted, resume_point
+from voicedm.replies import continued, joined, restarted, resume_point
 from voicedm.storage import SILENCE, Storage
 from voicedm.unheard import MAX_RESUMES_IN_A_ROW
 
@@ -338,4 +338,65 @@ def test_the_resume_point_leaves_out_the_start_of_the_cut_sentence(spoken, point
 )
 def test_starting_over_is_told_from_going_on(before, after, over):
     assert restarted(before, after) is over
-    assert continued(before, after) == (after if over else before + after)
+    assert continued(before, after) == (after if over else joined(before, after))
+
+
+# Seen from OpenRouter models asked to go on with "Once upon a time there was a small
+# grey cat named Miso. She lived above a bakery,": a plain model, a reasoning model with
+# reasoning off, and a model that always reasons, which told the story over.
+MISO = "Once upon a time there was a small grey cat named Miso. She lived above a bakery,"
+MISO_RETOLD = (
+    "Once to the left of the bakery, a small grey cat named Miso watched the bread come "
+    "out of the oven."
+)
+
+# Seen from a model that always reasons, asked to go on with a story cut after its
+# third sentence: it told it over with another name.
+OWL = (
+    "In a quiet old library, there lived an owl named Hoot. Every night, Hoot would "
+    "perch on the top shelf and watch over the silent stacks. He loved the scent of old "
+    "paper and the rustle of turning pages."
+)
+OWL_RETOLD = (
+    "In a quiet, ancient library, an owl named Orion perched on the highest shelf and "
+    "watched over the rows of books."
+)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "together"),
+    [
+        (MISO, " and every morning she woke up.", MISO + " and every morning she woke up."),
+        (MISO, "and every morning she woke up.", MISO + " and every morning she woke up."),
+        (MISO + " ", " and every morning", MISO + " and every morning"),
+        (MISO + " ", "and every morning", MISO + " and every morning"),
+        (MISO, ", and every morning", MISO + ", and every morning"),
+        ("He nods.", "\n\nShe smiles.", "He nods.\n\nShe smiles."),
+        ("He nods.\n\n", " She smiles.", "He nods.\n\nShe smiles."),
+        ("He nods. ", "\n\nShe smiles.", "He nods.\n\nShe smiles."),
+    ],
+)
+def test_a_continuation_joins_with_one_gap(before, after, together):
+    assert continued(before, after) == together
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "over"),
+    [
+        (MISO, MISO_RETOLD, True),
+        (MISO + " ", MISO_RETOLD, True),
+        # Going on, with the same things named again: not a new beginning.
+        (MISO, "and every morning a small grey cat named Miso woke up.", False),
+        (MISO + " ", "Once a day, Miso went down to the shop.", False),
+        (MISO + " ", "Every morning, the small grey cat named Miso woke up.", False),
+        ("Once upon a time.", "Once upon a time.", True),
+        (OWL, OWL_RETOLD, True),
+        (OWL + " ", OWL_RETOLD, True),
+        # The same first words once more, but going on.
+        (OWL + " ", "In a quiet corner, he found a book nobody had opened.", False),
+        (OWL + " ", "In the morning, the owl named Hoot slept.", False),
+    ],
+)
+def test_telling_the_reply_over_in_other_words_counts_as_starting_over(before, after, over):
+    assert restarted(before, after) is over
+    assert continued(before, after) == (after if over else joined(before, after))

@@ -6,7 +6,21 @@ import httpx
 import pytest
 
 from voicedm import upstream
-from voicedm.upstream import OLLAMA, UpstreamError, Upstreams, explain
+from voicedm.upstream import (
+    HEALTH,
+    LOADED_CONTEXT,
+    MEMORY,
+    OLLAMA,
+    UNLOAD,
+    WARM_UP,
+    ChatPiece,
+    LLMBackend,
+    OllamaBackend,
+    UpstreamError,
+    Upstreams,
+    Usage,
+    explain,
+)
 
 TAGS = {"models": [{"name": "first-model:latest"}, {"name": "second-model:7b"}]}
 VOICES = {"status": "ok", "voices": ["Alpha.wav", "Beta.wav"]}
@@ -277,8 +291,8 @@ async def test_stream_chat_yields_each_piece_and_sends_the_context_size_and_keep
                 "m", messages, "cpu.test:11434", context_size=8192, keep_alive=1800, think=None
             )
         ]
-    assert [p["message"]["content"] for p in pieces] == ["", "Hello.", ""]
-    assert pieces[-1]["done"]
+    assert [(p.text, p.reasoning) for p in pieces] == [("", "Hm."), ("Hello.", ""), ("", "")]
+    assert pieces[-1].done
     assert requests == [
         (
             "cpu.test",
@@ -448,6 +462,7 @@ async def test_describe_models_gives_the_details_and_the_loaded_mark():
                 "family": "somefamily",
                 "capabilities": ["completion", "tools", "thinking"],
                 "loaded": True,
+                **OLLAMA_REASONING,
             },
             {
                 "name": "registry.example/org/other-model:latest",
@@ -457,6 +472,7 @@ async def test_describe_models_gives_the_details_and_the_loaded_mark():
                 "family": None,
                 "capabilities": [],
                 "loaded": False,
+                **OLLAMA_REASONING,
             },
         ]
         # The names alone, for checking a model, need no /api/ps.
@@ -464,6 +480,10 @@ async def test_describe_models_gives_the_details_and_the_loaded_mark():
             "some-model:12b",
             "registry.example/org/other-model:latest",
         ]
+
+
+# What every Ollama model offers of the Reasoning setting.
+OLLAMA_REASONING = {"reasoning_choices": ["default", "on", "off"], "reasoning_default": None}
 
 
 async def test_describe_models_of_an_old_server_without_details():
@@ -478,6 +498,7 @@ async def test_describe_models_of_an_old_server_without_details():
                 "family": None,
                 "capabilities": [],
                 "loaded": False,
+                **OLLAMA_REASONING,
             }
             for name in ("first-model:latest", "second-model:7b")
         ]
@@ -585,3 +606,143 @@ async def test_health_per_server():
             "cpu.test:11434": True,
             "down.test:11434": False,
         }
+
+
+# -- the LLM backends: each call goes to the backend of the server it names --
+
+
+class FakeBackend(LLMBackend):
+    """An LLM server that is not Ollama and has none of the extra capabilities:
+    records what it is asked and answers from memory."""
+
+    def __init__(self, name: str, client: httpx.AsyncClient) -> None:
+        super().__init__(name, client)
+        self.asked: list[tuple] = []
+
+    def service(self, alone: bool) -> str:
+        return "the fake server"
+
+    async def list_models(self) -> list[str]:
+        self.asked.append(("list_models",))
+        return ["vendor/fake"]
+
+    async def describe_models(self) -> list[dict]:
+        self.asked.append(("describe_models",))
+        return [{"name": "vendor/fake", "price": 1}]
+
+    async def chat(
+        self, model, messages, limit, *, context_size, keep_alive, think, fast_provider=True
+    ) -> str:
+        self.asked.append(("chat", model, context_size, think))
+        return "from the fake"
+
+    async def stream_chat(
+        self, model, messages, *, context_size, keep_alive, think, fast_provider=True
+    ):
+        self.asked.append(("stream_chat", model, context_size, think))
+        yield ChatPiece(reasoning="Hm.")
+        yield ChatPiece(text="Hi.")
+        yield ChatPiece(done=True, usage=Usage(3, 2, "fake usage"))
+
+
+def with_fake(handler=three_servers) -> tuple[Upstreams, FakeBackend, httpx.AsyncClient]:
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    fake = FakeBackend("fake", client)
+    return Upstreams(THREE, "http://tts.test", client, backends=[fake]), fake, client
+
+
+async def test_each_call_goes_to_the_backend_of_its_server():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, request.url.path))
+        return three_servers(request)
+
+    ups, fake, client = with_fake(handler)
+    async with client:
+        assert list(ups.backends) == [*THREE, "fake"]  # after the Ollama servers
+        assert isinstance(ups.backend("cpu.test:11434"), OllamaBackend)
+        assert ups.backend(None) is ups.backend("gpu.test:11434")  # None: the first
+        assert ups.backend("fake") is fake
+        args = {"context_size": 4096, "keep_alive": 300, "think": None}
+        assert await ups.chat("vendor/fake", [], 5, "fake", **args) == "from the fake"
+        assert await ups.chat("small:1b", [], 5, "cpu.test:11434", **args) == "from cpu.test"
+        pieces = [p async for p in ups.stream_chat("vendor/fake", [], "fake", **args)]
+        assert await ups.list_models("fake") == ["vendor/fake"]
+        assert await ups.describe_models("fake") == [{"name": "vendor/fake", "price": 1}]
+        assert ups.service("fake") == "the fake server"
+        # Several servers: an Ollama one is named by its host and port.
+        assert ups.service("cpu.test:11434") == f"{OLLAMA} at cpu.test:11434"
+    assert [p.text for p in pieces] == ["", "Hi.", ""]
+    assert pieces[-1].usage == Usage(3, 2, "fake usage")
+    assert fake.asked == [
+        ("chat", "vendor/fake", 4096, None),
+        ("stream_chat", "vendor/fake", 4096, None),
+        ("list_models",),
+        ("describe_models",),
+    ]
+    assert seen == [("cpu.test", "/api/chat")]
+
+
+async def test_models_of_every_backend_are_listed_and_found():
+    ups, fake, client = with_fake()
+    async with client:
+        listings = await ups.list_all_models()
+        assert listings["fake"] == ["vendor/fake"]
+        assert listings["cpu.test:11434"] == ["shared:8b", "small:1b"]
+        # A stored server that is not configured is resolved as before: the first
+        # server that lists the model, whichever kind it is.
+        assert await ups.resolve_server("vendor/fake", "gone.test:11434") == "fake"
+        assert await ups.resolve_server("vendor/fake", None) == "fake"
+        assert await ups.resolve_server("small:1b", "gone.test:11434") == "cpu.test:11434"
+        assert await ups.check_model("vendor/fake", "fake") is None
+        assert await ups.check_model("vendor/fake", None) is None
+        assert await ups.check_model("small:1b", "fake") == (
+            "The model “small:1b” is not available on fake."
+        )
+
+
+async def test_an_unknown_server_is_not_guessed():
+    ups, _, client = with_fake()
+    async with client:
+        # As before, a name that is not configured is resolved by the caller first
+        # (see resolve_server); a call that names one fails.
+        with pytest.raises(KeyError):
+            ups.backend("gone.test:11434")
+        with pytest.raises(KeyError):
+            await ups.chat(
+                "m", [], 5, "gone.test:11434", context_size=4096, keep_alive=300, think=None
+            )
+
+
+async def test_two_servers_with_one_name_are_refused():
+    async with httpx.AsyncClient() as client:
+        twin = FakeBackend("ollama.test", client)
+        with pytest.raises(ValueError, match="two LLM servers"):
+            Upstreams(ONE, "http://tts.test", client, backends=[twin])
+
+
+async def test_what_a_backend_cannot_do_is_left_alone():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, request.url.path))
+        return three_servers(request)
+
+    ups, fake, client = with_fake(handler)
+    async with client:
+        for capability in (HEALTH, WARM_UP, UNLOAD, MEMORY, LOADED_CONTEXT):
+            assert ups.can("gpu.test:11434", capability)
+            assert not ups.can("fake", capability)
+        # Nothing to load, nothing to unload, no context size to tell.
+        args = {"context_size": 4096, "keep_alive": 300}
+        assert await ups.warm_up_model("vendor/fake", "fake", **args) is None
+        assert await ups.release("vendor/fake", "fake") is True
+        assert await ups.loaded_context("vendor/fake", "fake") is None
+        assert seen == []
+        # The health check, the memory in use and "unload all" ask only the servers
+        # that can answer them.
+        assert list(await ups.ollama_health()) == list(THREE)
+        assert list(await ups.memory_all()) == list(THREE)
+        assert list(await ups.unload_all()) == list(THREE)
+    assert fake.asked == []

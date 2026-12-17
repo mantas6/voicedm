@@ -21,10 +21,10 @@ def test_fresh_database_gets_the_schema(tmp_path):
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
     assert columns == {
-        "id", "created_at", "updated_at", "model", "ollama_server", "voice",
+        "id", "created_at", "updated_at", "model", "llm_server", "voice",
         "system_prompt", "summary", "summary_upto", "expressions", "context_size",
         "prompt_id", "keep_alive", "vad_stop_ms", "stt_engine", "silence_timeout",
-        "reasoning", "sound_tags", "sound_tag_prompt", "silence_message",
+        "reasoning", "sound_tags", "sound_tag_prompt", "silence_message", "fast_provider",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     assert columns == {
@@ -32,6 +32,13 @@ def test_fresh_database_gets_the_schema(tmp_path):
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
     assert columns == {"id", "name", "text", "created_at", "updated_at"}
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(saved_models)")}
+    assert columns == {
+        "id", "name", "context_length", "prompt_price", "completion_price", "reasoning",
+        "created", "offered", "saved_at",
+    }  # fmt: skip
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(app_state)")}
+    assert columns == {"key", "value"}
     conn.close()
     s.close()
 
@@ -348,18 +355,55 @@ async def test_version_6_database_gets_sessions_without_a_server(tmp_path, monke
     assert s.version == len(MIGRATIONS)
     session = await s.get_session(1)
     # Its server is found when it is used.
-    assert session["ollama_server"] is None
+    assert session["llm_server"] is None
     assert (session["model"], session["summary"], session["expressions"]) == ("m", "S", True)
     assert [m["content"] for m in await s.messages(1)] == ["hi"]
     s.close()
 
 
-async def test_a_session_stores_its_ollama_server(store):
-    session = await store.create_session("m", "v", "p", ollama_server="gpu.example.lan:11434")
-    assert session["ollama_server"] == "gpu.example.lan:11434"
-    assert (await store.create_session("m", "v", "p"))["ollama_server"] is None
-    moved = await store.update_session(session["id"], model="n", ollama_server="cpu.example.lan")
-    assert (moved["model"], moved["ollama_server"]) == ("n", "cpu.example.lan")
+async def test_a_session_stores_its_llm_server(store):
+    session = await store.create_session("m", "v", "p", llm_server="gpu.example.lan:11434")
+    assert session["llm_server"] == "gpu.example.lan:11434"
+    assert (await store.create_session("m", "v", "p"))["llm_server"] is None
+    moved = await store.update_session(session["id"], model="n", llm_server="cpu.example.lan")
+    assert (moved["model"], moved["llm_server"]) == ("n", "cpu.example.lan")
+
+
+async def test_version_18_database_keeps_each_session_s_server_under_its_new_name(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "test.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:18])
+    assert migrate(conn) == 18
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
+        " system_prompt, reasoning) VALUES ('c', 'u', 'm', 'gpu.example.lan:11434', 'v',"
+        " 'Be brief.', 'off')"
+    )
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, voice, system_prompt)"
+        " VALUES ('c', 'u', 'n', 'v', 'p')"
+    )
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, created_at) VALUES (1, 'user', 'hi', 't')"
+    )
+    conn.close()
+    monkeypatch.undo()
+
+    s = Storage(path)
+    assert s.version == len(MIGRATIONS)
+    first, second = await s.get_session(1), await s.get_session(2)
+    assert (first["model"], first["llm_server"], first["reasoning"]) == (
+        "m",
+        "gpu.example.lan:11434",
+        "off",
+    )
+    assert "ollama_server" not in first
+    assert (second["model"], second["llm_server"]) == ("n", None)  # found when used
+    assert first["updated_at"] == "u"  # a rename is not a use
+    assert [m["content"] for m in await s.messages(1)] == ["hi"]
+    s.close()
 
 
 async def test_version_7_database_gets_an_empty_prompt_library(tmp_path, monkeypatch):
@@ -381,7 +425,7 @@ async def test_version_7_database_gets_an_empty_prompt_library(tmp_path, monkeyp
     s = Storage(path)
     assert s.version == len(MIGRATIONS)
     session = await s.get_session(1)
-    assert (session["system_prompt"], session["ollama_server"], session["summary"]) == (
+    assert (session["system_prompt"], session["llm_server"], session["summary"]) == (
         "Be brief.",
         "gpu.example.lan:11434",
         "S",
@@ -560,3 +604,91 @@ async def test_saved_prompts_outlive_the_sessions(store):
     prompt = await store.create_prompt("Brief", "Be brief.")
     await store.delete_session(session["id"])
     assert await store.get_prompt(prompt["id"]) == prompt
+
+
+async def test_version_19_database_prefers_the_fastest_provider_and_has_no_saved_models(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "test.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:19])
+    assert migrate(conn) == 19
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, voice, system_prompt)"
+        " VALUES ('c', 'u', 'm', 'v', 'p')"
+    )
+    conn.close()
+    monkeypatch.undo()
+
+    s = Storage(path)
+    assert s.version == len(MIGRATIONS) == 21
+    session = await s.get_session(1)
+    assert session["fast_provider"] is True and session["updated_at"] == "u"
+    assert await s.saved_models() == []
+    s.close()
+
+
+async def test_a_session_stores_whether_it_prefers_the_fastest_provider(store):
+    session = await store.create_session("m", "v", "p")
+    assert session["fast_provider"] is True
+    slow = await store.create_session("m", "v", "p", fast_provider=False)
+    assert slow["fast_provider"] is False
+    updated = await store.update_session(session["id"], fast_provider=False)
+    assert updated["fast_provider"] is False
+
+
+ROW = {
+    "id": "vendor/model:free",
+    "name": "Vendor: Model",
+    "context_length": 131072,
+    "prompt_price": "0",
+    "completion_price": "0",
+    "reasoning": '{"mandatory": false}',
+    "created": 1797000000,
+}
+
+
+async def test_saved_models_keep_their_details_in_the_order_saved(store):
+    assert await store.save_model(ROW) is True
+    assert await store.save_model({"id": "other/one", "name": None}) is True
+    first, second = await store.saved_models()
+    assert {k: first[k] for k in ROW} == ROW and first["offered"] is None
+    assert (second["id"], second["name"], second["context_length"]) == (
+        "other/one",
+        "other/one",
+        None,
+    )
+    # Saving again brings the details up to date and keeps the place.
+    assert await store.save_model({**ROW, "context_length": 65536}) is False
+    first, _ = await store.saved_models()
+    assert first["context_length"] == 65536
+    assert await store.remove_model("other/one") is True
+    assert await store.remove_model("other/one") is False
+    assert [m["id"] for m in await store.saved_models()] == [ROW["id"]]
+
+
+async def test_a_catalogue_read_refreshes_the_saved_models(store):
+    await store.save_model({"id": ROW["id"]})
+    await store.save_model({"id": "gone/model"})
+    await store.refresh_saved_models({ROW["id"]: ROW, "unsaved/model": {**ROW, "id": "x"}})
+    listed, gone = await store.saved_models()
+    assert {k: listed[k] for k in ROW} == ROW and listed["offered"] is True
+    assert gone["offered"] is False and gone["name"] == "gone/model"
+    assert len(await store.saved_models()) == 2  # nothing is saved by a refresh
+
+
+async def test_the_configured_models_are_saved_on_the_first_start_only(tmp_path):
+    path = tmp_path / "test.db"
+    s = Storage(path)
+    assert await s.seed_models(("a/one", "b/two")) == ["a/one", "b/two"]
+    await s.remove_model("a/one")
+    s.close()
+    s = Storage(path)
+    assert await s.seed_models(("a/one", "b/two", "c/three")) == []
+    assert [m["id"] for m in await s.saved_models()] == ["b/two"]
+    s.close()
+    # An empty list counts as done too.
+    other = Storage(tmp_path / "other.db")
+    assert await other.seed_models(()) == []
+    assert await other.seed_models(("a/one",)) == []
+    other.close()

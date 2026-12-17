@@ -50,14 +50,40 @@ SILENCE_TIMEOUTS = (0, 15, 30, 60, 120, 300)
 DEFAULT_SILENCE_TIMEOUT = 0
 
 # Whether a session's model reasons before it answers (``reasoning``): as the model
-# does by default (Ollama's ``think`` option is not sent, as before the setting), or
-# asked to (on) or not to (off). Reasoning makes the spoken reply start later. Later
-# sessions copy theirs.
+# does by default (nothing is asked, as before the setting), asked to (on) or not to
+# (off), or, for an OpenRouter model that takes them, asked to with one of the effort
+# levels OpenRouter knows (highest first). Which of these a model offers depends on
+# the model (see ``openrouter.reasoning_choices``); an Ollama model offers the first
+# three. Reasoning makes the spoken reply start later. Later sessions copy theirs.
 REASONING_DEFAULT = "default"
 REASONING_ON = "on"
 REASONING_OFF = "off"
-REASONINGS = (REASONING_DEFAULT, REASONING_ON, REASONING_OFF)
+EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal")
+REASONINGS = (REASONING_DEFAULT, REASONING_ON, REASONING_OFF, *EFFORTS)
 DEFAULT_REASONING = REASONING_DEFAULT
+# How messages name each value, as the page does.
+REASONING_LABELS = {
+    REASONING_DEFAULT: "Model default",
+    REASONING_ON: "On",
+    REASONING_OFF: "Off",
+    "max": "Max",
+    "xhigh": "Extra high",
+    "high": "High",
+    "medium": "Medium",
+    "low": "Low",
+    "minimal": "Minimal",
+}
+# Whether OpenRouter is asked to pick the provider that answers first (``fast_provider``,
+# "Prefer the fastest provider"). Later sessions copy theirs.
+DEFAULT_FAST_PROVIDER = True
+
+# OpenRouter's API; ``VOICEDM_OPENROUTER_URL`` changes it for a stand-in in tests.
+OPENROUTER_URL = "https://openrouter.ai/api/v1"
+# The name the OpenRouter server is shown and stored under. No Ollama server may have
+# it.
+OPENROUTER_SERVER = "openrouter"
+# ``VOICEDM_OLLAMA_URL`` set to this configures no Ollama server (OpenRouter only).
+NO_OLLAMA = "off"
 
 # The builds of the Parakeet model the server can run (``VOICEDM_PARAKEET``), and the
 # default. On noisy test speech the full-precision build (2.5 GB, about 2.5 GB of
@@ -89,13 +115,35 @@ def parse_urls(value: str | Iterable[str]) -> tuple[str, ...]:
     return tuple(urls)
 
 
+def ollama_urls(value: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
+    """``VOICEDM_OLLAMA_URL``: the servers it lists, none for "off", the default when
+    it is not set. A list with nothing in it is refused as a mistake."""
+    if value is None:
+        return default
+    if value.lower() == NO_OLLAMA:
+        return ()
+    urls = parse_urls(value)
+    if not urls:
+        raise ValueError(
+            "VOICEDM_OLLAMA_URL must name at least one Ollama server, or be “off” for none"
+        )
+    return urls
+
+
 def server_name(url: str) -> str:
     """The short name a server is shown and stored under: the host and port of its
-    URL (``gpu.example.lan:11434``), without any user name or password in it."""
+    URL (``gpu.example.lan:11434``), without any user name or password in it. The
+    name of the OpenRouter server is taken."""
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError(f"VOICEDM_OLLAMA_URL: {url!r} is not an http:// or https:// URL")
-    return parts.netloc.rpartition("@")[2]
+    name = parts.netloc.rpartition("@")[2]
+    if name == OPENROUTER_SERVER:
+        raise ValueError(
+            f"VOICEDM_OLLAMA_URL: an Ollama server cannot be called {OPENROUTER_SERVER!r}, "
+            "which is the name of the OpenRouter server; use its address or another name"
+        )
+    return name
 
 
 def server_names(urls: Iterable[str]) -> dict[str, str]:
@@ -114,12 +162,66 @@ def server_names(urls: Iterable[str]) -> dict[str, str]:
     return servers
 
 
+class Secret:
+    """A value that must not be shown: its ``repr`` and ``str`` hide it, so it stays
+    out of the log, error messages and dumps of the configuration. ``reveal()``
+    gives it to the one place that sends it."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def reveal(self) -> str:
+        return self._value
+
+    def __repr__(self) -> str:
+        return "Secret('…')"
+
+    __str__ = __repr__
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Secret) and other._value == self._value
+
+    def __hash__(self) -> int:
+        return hash(self._value)
+
+    def __reduce__(self):
+        raise TypeError("a Secret is not to be pickled")
+
+
+def truth(name: str, value: str | None, default: bool) -> bool:
+    """A yes/no environment variable: true/false, yes/no, on/off or 1/0."""
+    if value is None:
+        return default
+    lowered = value.lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"VOICEDM_{name} must be true or false, not {value!r}")
+
+
+def parse_ids(value: str | Iterable[str]) -> tuple[str, ...]:
+    """OpenRouter model ids from a comma-separated list (or an iterable of them), in
+    the given order, without empty entries or repeats."""
+    items = value.split(",") if isinstance(value, str) else value
+    ids: list[str] = []
+    for item in items:
+        model = item.strip()
+        if model and model not in ids:
+            ids.append(model)
+    return tuple(ids)
+
+
 @dataclass(frozen=True)
 class Config:
     host: str = "0.0.0.0"
     port: int = 8780
     data_dir: Path = Path("./data")
-    # Ollama servers, in the configured order; a new session prefers the first.
+    # Ollama servers, in the configured order; a new session prefers the first. None
+    # at all (``VOICEDM_OLLAMA_URL=off``) leaves OpenRouter, once a key is added in
+    # the page.
     ollama_urls: tuple[str, ...] = ("http://localhost:11434",)
     chatterbox_url: str = "http://localhost:8004"
     whisper_model: str = "base.en"
@@ -138,13 +240,21 @@ class Config:
     # Loguru level for the service's log; DEBUG adds Pipecat's per-frame detail
     # (including conversation text).
     log_level: str = "INFO"
+    # OpenRouter's API; its key is not configured here but pasted into the page (see
+    # ``openrouter.KeyFile``).
+    openrouter_url: str = OPENROUTER_URL
+    # Whether providers that may keep or train on requests may be used; off sends
+    # ``provider.data_collection: "deny"`` with every request.
+    openrouter_allow_data_collection: bool = False
+    # Model ids saved for the model screen on the first start.
+    openrouter_models: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         urls = parse_urls(self.ollama_urls)
-        if not urls:
-            raise ValueError("VOICEDM_OLLAMA_URL must name at least one Ollama server")
         server_names(urls)  # names must be unique
         object.__setattr__(self, "ollama_urls", urls)
+        object.__setattr__(self, "openrouter_url", self.openrouter_url.rstrip("/"))
+        object.__setattr__(self, "openrouter_models", parse_ids(self.openrouter_models))
         if self.parakeet is not None and self.parakeet not in PARAKEET_VARIANTS:
             raise ValueError(
                 f"VOICEDM_PARAKEET must be one of {', '.join(PARAKEET_VARIANTS)} or off, "
@@ -173,6 +283,7 @@ class Config:
             return value or None
 
         defaults = cls()
+        ollama = get("OLLAMA_URL")
         max_age = int(get("SESSION_MAX_AGE_DAYS") or defaults.session_max_age_days)
         parakeet = (get("PARAKEET") or defaults.parakeet or "off").lower()
         if max_age < 0:
@@ -181,7 +292,7 @@ class Config:
             host=get("HOST") or defaults.host,
             port=int(get("PORT") or defaults.port),
             data_dir=Path(get("DATA_DIR") or defaults.data_dir),
-            ollama_urls=parse_urls(get("OLLAMA_URL") or defaults.ollama_urls),
+            ollama_urls=ollama_urls(ollama, defaults.ollama_urls),
             chatterbox_url=(get("CHATTERBOX_URL") or defaults.chatterbox_url).rstrip("/"),
             whisper_model=get("WHISPER_MODEL") or defaults.whisper_model,
             parakeet=None if parakeet == "off" else parakeet,
@@ -193,4 +304,11 @@ class Config:
             summary_timeout=float(get("SUMMARY_TIMEOUT") or defaults.summary_timeout),
             session_max_age_days=max_age,
             log_level=(get("LOG_LEVEL") or defaults.log_level).upper(),
+            openrouter_url=get("OPENROUTER_URL") or defaults.openrouter_url,
+            openrouter_allow_data_collection=truth(
+                "OPENROUTER_ALLOW_DATA_COLLECTION",
+                get("OPENROUTER_ALLOW_DATA_COLLECTION"),
+                defaults.openrouter_allow_data_collection,
+            ),
+            openrouter_models=parse_ids(get("OPENROUTER_MODELS") or ""),
         )

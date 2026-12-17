@@ -89,10 +89,11 @@ transport.input()
   The default model is `base.en`; `small.en` is configurable if the CPU keeps up. The
   model is loaded once at startup. A session can pick Parakeet instead (see Speech
   recognition).
-- **LLM:** a small Pipecat LLM service of our own (`ollama_llm.py`) that streams from
-  the native `/api/chat` endpoint of the session's Ollama server, over the app's shared
-  `httpx` client. Pipecat's `OLLamaLLMService` uses the OpenAI-compatible endpoint,
-  which ignores a context size. Ollama keeps one loaded copy of a model with one
+- **LLM:** a small Pipecat LLM service of our own (`ChatLLMService` in `llm.py`) that
+  streams from the session's LLM server through its backend (see LLM backends under
+  OpenRouter); for an Ollama server, from the native `/api/chat` endpoint, over the
+  app's shared `httpx` client. Pipecat's `OLLamaLLMService` uses the OpenAI-compatible
+  endpoint, which ignores a context size. Ollama keeps one loaded copy of a model with one
   context size and reloads it (seconds to minutes) for a request that asks for another
   or for none, so every request of a call (turns, warm-up, summaries) sends the
   session's context size as `options.num_ctx`. Each of them also sends the session's
@@ -465,7 +466,7 @@ A call must never fail because of the setting:
   `think: false` for every model, but other versions may refuse it. A request
   refused with a 4xx whose message names the option (the model's quoted name aside)
   is sent once more without it, and the value is then left out for that model on that
-  server (`ThinkOption` in `ollama_llm.py`), for replies and summaries alike, so no
+  server (`ThinkOption` in `llm.py`), for replies and summaries alike, so no
   reply needs two requests. What was learnt is kept until the server stops, for later
   calls too. The page gets a notice (key `think`) in each call where a value is left
   out, as for other fallbacks. The refusal only says that the server does not take
@@ -501,7 +502,7 @@ A call must never fail because of the setting:
 
 The page shows how much a reply reasoned, never the reasoning itself. The LLM
 service counts the words of each reply's reasoning, from `message.thinking` and from
-what `InlineThinking` drops (`ReasoningCount` in `ollama_llm.py`; a word is a run
+what `InlineThinking` drops (`ReasoningCount` in `llm.py`; a word is a run
 without white space that has a letter or digit, so bullets and dashes do not count,
 and a word cut between pieces counts once). It sends the count as a server message
 `{"type": "reasoning", "words": n}`, pushed down the pipeline so it comes in order with
@@ -540,14 +541,14 @@ startup.
 - `GET /api/models` lists the models grouped by server, in the configured order. A
   server that cannot be asked is listed with no models and the reason, so one server
   being down never hides the others' models. The servers are asked at the same time.
-- A session stores its model and the server it was picked from (`ollama_server`). A
-  session without one (from before this existed, or after a `PATCH` that sent a model
-  alone) or whose server is no longer configured is resolved when it is used: the first
-  server that lists its model, else the first server, whose "model not available"
-  error then explains.
+- A session stores its model and the server it was picked from (`llm_server`, named
+  `ollama_server` before migration 19). A session without one (from before this
+  existed, or after a `PATCH` that sent a model alone) or whose server is no longer
+  configured is resolved when it is used: the first server that lists its model, else
+  the first server, whose "model not available" error then explains.
 - A call's LLM requests, its warm-up and the summarising for memory all go to the
   session's server. Picking a model on another server mid-call moves the call there
-  from the next turn: an `OllamaServerFrame` queued ahead of the model change points
+  from the next turn: an `LLMServerFrame` queued ahead of the model change points
   the LLM service at the new server. Being a frame, it is applied in order with the
   turns, between two requests, like the model change itself.
 - Messages name the server ("the language model server (Ollama) at
@@ -629,6 +630,745 @@ Measured on about 70 replies of a model given the built-in instruction: about th
 of four replies have a tag, almost all of them known ones; under role-play prompts a
 few others (`[clears throat]`, `[shrug]`) and a tag cut off by the reply's length.
 
+## OpenRouter
+
+A session can use a model from an Ollama server, as before, or from
+[OpenRouter](https://openrouter.ai), a paid service that passes each request on to one
+of many providers of many models; and it can switch between them, also in the middle of
+a call. With an OpenRouter model the conversation leaves the network: it is sent to
+OpenRouter and to the provider OpenRouter picks. This is the one exception to "no
+cloud LLM" in the goals, and only once someone pastes a key into the page.
+
+The work is done in four phases, one after the other, on one branch
+(`feat/openrouter`) with one pull request. Each phase marks itself done here and
+brings the other sections of this plan (Architecture, Storage, HTTP API, Web UI,
+Configuration, Repository layout, Packaging and deployment, Testing) up to date with
+what it built.
+
+1. **Groundwork** (done): this design; the LLM backend layer in `upstream.py` with the
+   Ollama code behind it (see LLM backends); the rename of `ollama_server` to
+   `llm_server` (storage, API, page, tests, VM test, docs). No change in behaviour.
+2. **Server** (done): the OpenRouter backend (`openrouter.py`), the key pasted into the
+   page and kept in a file of its own, configuration, storage (migrations 20 and 21),
+   the endpoints, the reasoning levels per model, the usage of each answer, with tests
+   against a fake OpenRouter that speaks the format of real answers (no network). The
+   design changed on the way: the key is no longer given in the environment (see The
+   key); the server `openrouter` comes and goes with the key; the facts of real calls
+   replaced the guesses (see Facts checked).
+3. **Page** (done): the key's dialog, the model screen with the saved OpenRouter
+   models, the catalogue view, the Model tab, the cost of a call (see Page). On the
+   way the catalogue was narrowed to models that write text alone (see Facts
+   checked).
+4. **Nix and checks** (done): the NixOS module options, an OpenRouter imitation in
+   `nix/upstream_stub.py` and a VM test with it, the README, and an end-to-end check
+   by hand with a real key (recorded in the pull request).
+
+Where this section says "check", the phase that builds that part checks it (against
+OpenRouter's documentation, and by trying it with a key where that is needed) and
+corrects this section if the facts differ. "Facts checked" at the end lists what was
+checked already.
+
+### One more server
+
+The project already supports several Ollama servers: each has a name, each session
+stores which server its model is on, `/api/models` lists models by server and the model
+screen filters by server. OpenRouter becomes one more LLM server, named `openrouter`,
+offered only while a key is stored (it comes and goes with the key, without a
+restart), and listed after the Ollama servers (so a new session without
+`VOICEDM_DEFAULT_MODEL` still takes the first Ollama server's first model). Ollama servers are named by host and port, so an Ollama URL whose name would be
+`openrouter` (`http://openrouter/`) is refused at startup.
+
+- A session stores `llm_server = 'openrouter'` and the OpenRouter model id (such as
+  `vendor/model` or `vendor/model:free`) as its `model`. Picking an OpenRouter model
+  mid-call moves the call there from the next turn, exactly as picking a model on
+  another Ollama server does (`LLMServerFrame` ahead of the model change), and the
+  other way round. The summariser follows the call's server, as now.
+- A session whose stored server is `openrouter` while no key is stored keeps it (the
+  backend is always there, only not offered: `Upstreams.known` has every server,
+  `Upstreams.backends` the ones offered now). Moving a session there is refused
+  (422), a call on it gets the message below at its warm-up and on each reply, and
+  nothing crashes: "“vendor/model” is an OpenRouter model, and no OpenRouter key is
+  stored. Add one in Settings, or pick another model." The page shows "No OpenRouter
+  key is stored, so a call on this OpenRouter model cannot start. Add one in
+  Settings, or pick another model." instead of the Call button's usual reason.
+- Without a key the catalogue can still be browsed and models saved or removed (both
+  need no key); the saved models are listed in `/api/models` only while a key is
+  stored, and "Use now" needs one (the 422 above).
+- Messages about OpenRouter name it "OpenRouter" (a constant beside `OLLAMA` and
+  `CHATTERBOX` in `upstream.py`), whether or not other servers are configured.
+
+### LLM backends
+
+Built in phase 1. `upstream.py` has a small backend interface, `LLMBackend` (an
+abstract class), with one backend object per server name. `Upstreams` keeps them in
+`backends` (name -> backend, Ollama servers first, in the configured order) and
+passes each call to the backend of the server named in it: `Upstreams.backend(server)`
+(None is the first server; a name that is not configured is a `KeyError`, as before,
+since callers resolve a stored server first with `resolve_server`). The Ollama code
+is in `OllamaBackend`; phase 2 adds `OpenRouterBackend` beside it and hands it in with
+`Upstreams(ollama, chatterbox_url, client, tts_timeout, backends=[...])` (a name that
+is taken already is refused). The voice server (Chatterbox) is not an LLM backend and
+stays in `Upstreams` as before.
+
+- **Every backend has** `name` and `client` (the app's shared `httpx` client), and
+  implements `service(alone)` (how messages name it; `alone` when it is the only LLM
+  server), `list_models()` (names), `describe_models()` (what `/api/models` shows of
+  each), `chat(model, messages, limit, *, context_size, keep_alive, think)` (a one-off
+  request, for the summaries; the reply text without reasoning) and
+  `stream_chat(model, messages, *, context_size, keep_alive, think)` (the call's
+  replies, an async iterator of `ChatPiece`). A backend that has no use for
+  `context_size` or `keep_alive` ignores them.
+- **The reply stream** comes as `ChatPiece`s, the same from every backend: `text`
+  (answer text), `reasoning` (reasoning text, only ever counted), `done` (the last
+  piece) and `usage` (on the last piece, when the server reports it: `Usage` with
+  `prompt_tokens`, `reply_tokens` and `detail`, the backend's own text for the log).
+  So the call's LLM service (`ChatLLMService` in `llm.py`) and the summariser
+  (`llm_summariser` in `memory.py`) are shared by all backends. Leaving the iteration
+  early closes the connection. Errors are `UpstreamError`s, as before.
+- **Capabilities** a backend may lack, each a constant in `upstream.py`: `HEALTH`
+  (`ok()`: the health check the page polls may ask it), `WARM_UP` (`warm_up(model, *,
+  context_size, keep_alive)`), `UNLOAD` (`unload(model)` and `loaded_models()`),
+  `MEMORY` (`loaded_memory()`: the models it has loaded and the memory they hold, also
+  the "loaded" mark in its model list) and `LOADED_CONTEXT` (`loaded_context(model)`:
+  the context size a model really got). A backend lists the ones it has in its
+  `capabilities` (a frozenset); the base class's methods for them do nothing. Callers
+  ask `Upstreams.can(server, capability)` instead of checking a server's name, and
+  `Upstreams` itself does nothing for a backend that lacks one: `warm_up_model`
+  returns None (success) at once, `release` unloads nothing and returns True,
+  `loaded_context` gives None, and `ollama_health` (so `/api/health`), `memory_all`
+  (`/api/memory`) and `unload_all` ("Unload all") leave the server out.
+  `OllamaBackend` has all five; `OpenRouterBackend` none. The bot still sends the page
+  the warm-up messages under the key `ollama` for any LLM server, which then finish at
+  once; phase 2 decides whether to skip them (`Upstreams.can(server, WARM_UP)`).
+- **What a call learns about a model's reasoning option** (values a server refused,
+  models seen reasoning) stays in `ThinkOption` (`llm.py`), kept per server and model,
+  so it covers OpenRouter models without change. The value a backend gets is
+  `think`, of the type `Think` in `upstream.py`: None (nothing sent), a bool, or a
+  string (an effort level, or `openrouter.CHEAPEST`, the least reasoning a summary
+  asks for). Each backend makes it from the session's setting
+  (`LLMBackend.think_option(reasoning, side=...)`; `Upstreams.think_option(reasoning,
+  server, side=...)`, which `ThinkOption` is given as `option`). Whether an error is
+  a refusal of the option is decided by `think_refused()`: a 4xx other than
+  401/402/403/404/408/429 whose message, without quoted names, speaks of "think",
+  "reasoning" or "effort". That covers Ollama's wording and OpenRouter's one
+  refusal (see Reasoning levels). A refused level is told as "The server does not
+  take Reasoning “High” for the model “…”, so the setting is left out and the model
+  does what it does by default."; a refused `CHEAPEST` is left out without a word
+  (only summaries ask for it). A refusal is only retried when no text of the reply
+  has been written yet.
+- `explain()` says "model" for any service but the voice server, so it already
+  serves an OpenRouter service name.
+
+We keep our own client and do not use Pipecat's OpenRouter service: a call switches
+servers mid-call, and the summariser shares the client with the call.
+
+### The key
+
+The key is pasted into the page (Settings), not given in an environment variable:
+there is no variable and no NixOS option for it. It is sent as `Authorization: Bearer
+<key>`, and only to the requests that need it (chat and `/key`; the public model list
+gets none). No attribution headers (`HTTP-Referer`, `X-Title`) are sent.
+
+- **Where it is kept**: `openrouter-key` in `VOICEDM_DATA_DIR`, a file of its own,
+  mode 0600 (readable and writable only by the service user), written whole or not at
+  all (a new file, made 0600 whatever the umask, synced and renamed over the old one;
+  `openrouter.KeyFile`). Not in SQLite, so a copy of the database does not carry the
+  key. A key file others could read is made private when it is read at startup; one
+  that cannot be read or holds no key leaves OpenRouter off, with a warning that never
+  quotes it.
+- **Never shown**: in the program the key is a `config.Secret`, whose `repr` and
+  `str` hide it. Error text from OpenRouter is cleaned of it before it is logged or
+  shown, and of an error answer only `error.message` is kept (an answer may carry the
+  account's `user_id` beside it). The page only ever gets whether a key is stored and
+  its last four characters (none for a key shorter than 16). `GET /api/v1/key`
+  answers with a `label`, a masked form of the key; it is never passed on.
+  `tests/test_openrouter_api.py` checks every answer of the API, the log (loguru and
+  the standard `logging`, at DEBUG) and the database files through storing, checking,
+  using and removing a key, with OpenRouter repeating the key in an error; and the
+  file's mode.
+- **Checked when pasted**: one `GET {base}/key` with the new key (a person asked, so
+  the "nothing in the background" rule allows it). A key OpenRouter does not accept
+  (401) is not stored, and a key stored before stays. If OpenRouter cannot be asked
+  (no connection, a timeout, an error status other than 401, an answer that cannot be
+  read), the key is stored and the answer says it could not be checked.
+- **Coming and going**: storing a key makes the `openrouter` server offered at once
+  (`OpenRouterBackend.set_key`); removing it takes it away. A call already running on
+  an OpenRouter model gets the "no key" message on its next reply.
+- **No login**: voicedm has none, so anyone who can open the page can set, replace or
+  remove the key and spend its credit. The README says so where the key is described.
+- **OpenRouter alone**: `VOICEDM_OLLAMA_URL=off` configures no Ollama server. Until a
+  key is stored there is then no LLM server at all: the page loads, the log says
+  "No LLM server: no Ollama server is configured and no OpenRouter key is stored. Add
+  a key in Settings.", and a first session cannot be made (503 "No OpenRouter key is
+  stored. Add one in Settings."). Everything that needs an Ollama server asks
+  `Upstreams.can` already: `/api/health` has no Ollama servers (`upstreams.ollama` is
+  false, `llm_servers` has `openrouter` once a key is stored), the Memory tab and
+  "Unload all" list nothing. A new session takes the first saved OpenRouter model.
+
+The key endpoints (exact shapes for the page):
+
+- `GET /api/openrouter/key` → 200 `{"set": bool, "hint": "…wxyz" | null, "check":
+  null}`. No request to OpenRouter.
+- `GET /api/openrouter/key?check=true` → the same with, when a key is set, `"check"`
+  the result of one `GET /key` to OpenRouter: `{"checked": true, "valid": true,
+  "error": null, "limit": number | null, "limit_remaining": number | null,
+  "limit_reset": string | null, "usage": number | null, "is_free_tier": bool | null,
+  "expires_at": "ISO time" | null}` (amounts in US dollars of credit; `limit` null:
+  no spending limit; `limit_remaining` is the remaining credit to show; `expires_at`
+  to show when set); `{"checked": true, "valid": false, "error": "OpenRouter does not
+  accept the stored key. Add a working key in Settings."}` for a key OpenRouter
+  rejects; `{"checked": false, "valid": null, "error": "Cannot reach OpenRouter."}`
+  (or another message from the Errors table) when it cannot be asked.
+- `PUT /api/openrouter/key` with `{"key": "..."}` → 200 `{"set": true, "hint",
+  "check"}` as above (`check.checked` false with `"error": "The key is stored, but it
+  could not be checked: Cannot reach OpenRouter."` when OpenRouter cannot be asked).
+  422 with `{"detail": message}`: "Paste an OpenRouter key." (empty or only white
+  space), "That is too long to be an OpenRouter key." (over 500 characters), "An
+  OpenRouter key has no spaces in it; paste the key alone.", "That is not an
+  OpenRouter key: it has characters a key does not have." (outside printable ASCII),
+  "OpenRouter does not accept this key, so it was not stored. Check that it was
+  copied whole." White space around the key is dropped; no prefix is asked for. A
+  body that is not `{"key": string}` gets FastAPI's usual 422. 500 "The key could not
+  be stored: <reason>." when the file cannot be written.
+- `DELETE /api/openrouter/key` → 204, also when no key was stored. 500 "The key could
+  not be removed: <reason>." when the file cannot be deleted.
+- `GET /api/health` gains `llm_servers` (every LLM server offered now, by name: each
+  Ollama server's answer, and `true` for `openrouter` while a key is stored; it is
+  never asked) and `openrouter_key` (bool). The page's `sessionServerUp` reads
+  `llm_servers` first.
+
+### Requests
+
+OpenAI-style chat at `{base}/chat/completions`, where `base` is
+`https://openrouter.ai/api/v1` (`VOICEDM_OPENROUTER_URL` overrides it, for the VM
+test's imitation; it is not meant for anything else). The call's replies are streamed
+(`stream: true`, server-sent events); summaries are not. The body:
+
+- `model`, `messages` (system, user and assistant messages with text content, laid
+  out as for Ollama; see Memory) and `stream`.
+- `provider: {"data_collection": "deny"}`, unless
+  `VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION=true`; with the session's "Prefer the
+  fastest provider" on, also `"sort": "latency"` in the same object (with data
+  collection allowed and the setting off, no `provider` at all).
+- `reasoning` as the session's Reasoning setting says (see Reasoning levels).
+- No `max_tokens`: reasoning counts against it, and one too small leaves an empty
+  answer (`finish_reason: "length"`) that is billed all the same. No `usage` or
+  `stream_options` field: OpenRouter sends the usage unasked (seen).
+- A last message from the assistant (a cut-off reply to go on with) is sent without
+  the whitespace at its end, which some providers refuse.
+
+The stream (as seen in real calls): lines are `data: {json}`, and `data: [DONE]` ends
+it. Lines starting with `:` are comments (`: OPENROUTER PROCESSING`, documented for
+slow starts; none were seen in short replies) and are skipped. Each chunk is
+`{"id", "object": "chat.completion.chunk", "created", "model", "provider",
+"choices": [{"index": 0, "delta": {"content", "role"}, "finish_reason",
+"native_finish_reason"}]}`; `delta.content` may be `""`. A reasoning chunk has
+`"content": ""`, `"reasoning": "<text>"` and `"reasoning_details": [{"type":
+"reasoning.text", "text": "<the same text>", ...}]`; only `delta.reasoning` is counted,
+and `"reasoning": null` comes on the chunk that ends it. A reply ends with two chunks
+with `finish_reason: "stop"`: the first without usage, the second (with
+`"service_tier": null`) with `usage`: `{"prompt_tokens", "completion_tokens",
+"total_tokens", "cost" (US dollars, a number), "is_byok", "prompt_tokens_details":
+{"cached_tokens", "cache_write_tokens", ...}, "cost_details", "completion_tokens_details":
+{"reasoning_tokens", ...}}`. So the stream is read to `[DONE]`, and the usage taken
+wherever it comes; a stream that stops without `[DONE]` and without a
+`finish_reason` was cut off. Without `stream`, the answer is `{"choices": [{"message":
+{"role", "content", "refusal", "reasoning"}, "finish_reason"}], "usage", "provider"}`.
+Closing the connection (an interruption) stops the generation and the billing with
+providers that support it.
+
+`provider: {"data_collection": "deny", "sort": "latency"}` is accepted; on one try
+`sort: "latency"` brought the first data after 0.5 s against 1.65 s without.
+
+The reply's cost goes to the log line with the usage, and to the page as a server
+message after the reply: `{"type": "usage", "cost", "prompt_tokens", "reply_tokens",
+"reasoning_tokens"}` (sent only when OpenRouter gives a cost; the page may ignore it).
+
+### Reasoning levels
+
+The session's Reasoning setting (`reasoning`, a string as now) gains the effort levels
+OpenRouter knows, highest first: `max`, `xhigh`, `high`, `medium`, `low`, `minimal`.
+`default`, `on` and `off` stay. For Ollama models the choices stay Default, On and
+Off.
+
+Each OpenRouter model may carry a `reasoning` object in the model list:
+`supported_efforts` (the levels it takes, highest first, possibly with `none`),
+`default_effort`, `default_enabled` (whether it reasons when nothing is asked),
+`mandatory` (it always reasons; `effort: "none"` is refused), and two fields voicedm
+does not use, `supports_max_tokens` and `persistent` (`persistent` is not an effort
+level and is never sent). A model without the object does not reason, and the setting
+shows only "Model default". The choices are built from the current model:
+
+- "Model default (…)": `default_effort` when `default_enabled` is not false, "off"
+  when it is false, nothing in brackets when neither says.
+- Each level in `supported_efforts` except `none`, in the order given.
+- A model that reasons but lists no levels (no `supported_efforts`): On.
+- Off, unless `mandatory`.
+
+What is sent: Default sends no `reasoning` field; a level sends `reasoning: {"effort":
+level}`; On sends `reasoning: {"enabled": true}`; Off sends `reasoning: {"effort":
+"none"}` when `none` is listed and `reasoning: {"enabled": false}` otherwise (in the
+model list read, every model that is not `mandatory` and lists levels listed `none`).
+
+What OpenRouter does with it (seen, on a model listing `xhigh`, `high`, `low`, `none`):
+no field: it reasons; `{"effort": "low"}`: it reasons less; `{"effort": "none"}` and
+`{"enabled": false}`: no reasoning, `reasoning_tokens` 0; `{"effort": "medium"}`, a
+level the model does not list: taken (HTTP 200), and it reasons, so a level is mapped,
+never refused; `{"effort": "high"}` on a model without reasoning: taken and ignored.
+The one refusal: Off (either form) on a `mandatory` model, HTTP 400 `{"error":
+{"message": "Reasoning is mandatory for this endpoint and cannot be disabled.",
+"code": 400, "metadata": {"provider_name": null}}}`. The request then goes once more
+without `reasoning`, Off is left out for that model, and the page gets the notice it
+gets when Ollama refuses Off.
+When a session moves to a model that does not offer its saved value (a level on an
+Ollama model or on a model without it, Off on a `mandatory` one, On on a model with
+levels), the stored setting becomes `default` and the page gets a one-line notice
+(key `think`) saying so. The reasoning text is not excluded from the response
+(`reasoning.exclude` is not sent): voicedm counts its words for the page's reasoning
+indicator, as for Ollama, and never speaks, stores or shows the text. Some models do
+not return their reasoning (it is billed all the same); their replies show no count.
+
+Summaries use the cheapest reasoning the model allows: Off where it is not
+`mandatory`, else the lowest level it lists, else nothing (`openrouter.CHEAPEST`, made
+into a field from what is known of the model). They are not sent with `sort:
+"latency"` unless the session prefers the fastest provider, as for replies. A value
+OpenRouter refuses for a model is learnt and left out as for Ollama (`ThinkOption`).
+
+The hint under the setting says that higher effort starts the answer later and costs
+more, and that OpenRouter bills reasoning although it is never spoken.
+
+### What OpenRouter does not have
+
+Warm-up, unload, keep-alive, loaded memory and loaded context do nothing for
+OpenRouter (the backend lacks those capabilities), and the page hides those controls
+for its models (keep-alive, the "loaded" marks, its server in the Memory tab, and its
+part of "Unload all"). The context size setting stays, as the limit on how much of the
+conversation is sent (the memory budget works as for Ollama), capped at the model's
+`context_length`; the window the budget uses is the smaller of the two, and the page
+offers no size above the model's.
+
+A call still starts with the warm-up message the page knows (`warmup` with the key
+`ollama`, kept for the page's sake), and for an OpenRouter model it is done at once,
+without a request. A move to an OpenRouter model in the middle of a call sends no
+warm-up messages; the model is only checked against the saved models. Without a key
+that check ends with the warm-up's error message, "No OpenRouter key is stored. Add one
+in Settings.", and the call goes on with the model it had. The log says the model
+"takes at most" so many tokens where it says "was loaded with" for Ollama.
+
+### Nothing in the background
+
+voicedm sends OpenRouter nothing on its own while no call is running, the rule it
+already follows for the voice server. The health polling never reaches OpenRouter;
+`/api/health` only says whether a key is stored. The catalogue is fetched when the
+page asks for it and kept for about an hour (one fetch at a time; a failed fetch
+keeps the old copy, marked stale). The key is checked (`GET {base}/key`) when it is
+pasted in, and when the page asks with `?check=true` (when a person opens the place
+that shows the credit), never otherwise. Requests that a person's action causes (a
+`PATCH` checking a model against the catalogue, a call) are fine.
+
+### Errors
+
+Errors before a stream starts come with an HTTP status and a JSON body
+`{"error": {"message", "code" (the same status), "metadata"}}` (seen); the
+documentation adds `metadata.error_type`, a typed code. An answer may carry more beside
+`error` (an unknown model's carries the account's `user_id`), so only `error.message`
+is ever kept, logged or shown. Errors after the stream has started come inside it, by
+the documentation (none could be made to happen): a chunk with a top-level `error` of
+the same shape (the HTTP status stays 200) and `finish_reason: "error"`, after which
+the stream ends. Each becomes a plain message (`explain_openrouter` in
+`openrouter.py`, which `explain()` hands OpenRouter's errors to):
+
+| Case | Message |
+|---|---|
+| 401: a wrong key ("User not found.", seen) | OpenRouter does not accept the stored key. Add a working key in Settings. |
+| 402 (`payment_required`; documented) | The OpenRouter account is out of credits. |
+| 403 with `metadata.limit_source` (documented) | The OpenRouter key has reached its spending limit. |
+| 403 moderation or refusal (documented) | The provider refused the request: its message. |
+| 403, anything else | OpenRouter refused the request: its message. |
+| 429 (seen from a `:free` model: "Provider returned error", with `metadata.raw` saying the model is "temporarily rate-limited upstream" and `metadata.limit_source` "upstream_provider_shared_pool") | OpenRouter is limiting requests; try again in a moment. Free models allow only a few requests a minute and a day. |
+| 404 with `metadata.failed_routing_step` "Filter by Data Policy", or "data policy" in the message (seen: "No endpoints found matching your data policy (Free model training). Configure: …") | No provider of “model” takes requests without keeping them, so it cannot be used here. Pick another model in Settings. |
+| 404, any other (seen: "No allowed providers are available for the selected model. …") | OpenRouter has no provider for “model” now: its message |
+| 400 "… is not a valid model ID" (seen) | OpenRouter does not know the model “model”. Pick another in Settings. |
+| another 4xx | OpenRouter returned an error (HTTP n): its message |
+| 5xx, an error inside the stream | OpenRouter reported an error: its message |
+| no connection / no answer in time | Cannot reach OpenRouter. / OpenRouter did not answer in time. |
+| the stream stops early | OpenRouter stopped answering before the reply was complete. |
+| an answer that cannot be read | OpenRouter sent an answer that could not be used. |
+
+Two of three `:free` models tried were refused for the data policy, and the same
+model answered with `data_collection` left out. In phase 4's check two more `:free`
+models were refused the same way, two others answered under `"deny"`, and one gave
+the 429 above.
+
+### Continuing a cut-off reply
+
+When speech gives no words and it cut off a reply, voicedm sends the request again
+ending with the reply so far as an assistant message, and the model continues it (see
+Speech without words). Seen in real calls (the same request, no special flag):
+
+- A plain model continued exactly, starting with the space (`" and every morning …"`).
+- A reasoning model with reasoning off continued without the space (`"and every
+  morning …"` after `"… above a bakery,"`).
+- The same model reasoning by default reasoned briefly, then went on with a new
+  sentence.
+- A model whose reasoning is mandatory answered, but told the story over in other
+  words (`"Once to the left of the bakery, a small grey cat named Miso …"` after a
+  reply that began `"Once upon a time there was a small grey cat named Miso."`).
+- No request was refused for ending with an assistant message.
+
+So `replies.continued` joins the two parts with exactly one gap (`joined`: the
+whitespace either wrote, a line break before a space, or a space when neither wrote
+one and the continuation does not start with a mark such as a comma), and counts as
+starting over not only a continuation that repeats the first 40 letters but also one
+that starts with the reply's first word, capitalised, and within its first 30 words
+repeats five words in a row of the reply's first sentence, or two different runs of
+three words of it (`retold`); the new text then replaces the old. The second form was
+added after the end-to-end check, where a model that always reasons told a story over
+with another name ("In a quiet, ancient library, an owl named Orion …" after "In a
+quiet old library, there lived an owl named Hoot. …"), which the first did not catch,
+so the stored message held both tellings. The page applies the same rule while the
+text comes in (`startedOver` and `retold` in `app.js`), so the live transcript and the
+stored message agree. What is still not caught: in the same check that model, asked
+three more times to go on after a noise, told the story over each time, twice
+starting with another first word ("Finn the fox had found …" after "In a tall
+lighthouse …"); such a reply keeps both tellings. The rule does not ask that the heard part end mid-sentence: in a call
+it always ends at a sentence end, since the voice speaks whole sentences. Should a
+request ever be refused as put (HTTP 400 or 422) while going on, the reply stays as it
+was, logged only, without an error for the user.
+
+### Prompt cache
+
+No cache management for OpenRouter in this work (no `cache_control` breakpoints).
+Requests keep their stable beginning (system prompt, summary, history; see Memory),
+which providers that cache on their own benefit from.
+
+Seen in phase 4's check, over 10 and more turns on one model: every request began
+with exactly the messages of the one before (checked message by message). Whether
+the provider used its cache (`usage.prompt_tokens_details.cached_tokens`) depended
+on the provider OpenRouter picked, not on voicedm: one provider cached about 80% of
+the prompt on most requests, others cached nothing or now and then, and OpenRouter
+moved one model's requests between two or three providers, with or without
+"Prefer the fastest provider". `cache_write_tokens` was always 0.
+
+### Storage
+
+- Migration 19 (phase 1) renames `sessions.ollama_server` to `llm_server`
+  (`ALTER TABLE ... RENAME COLUMN`); the API field is renamed with it.
+- Migration 20 (phase 2) adds `sessions.fast_provider INTEGER NOT NULL DEFAULT 1`
+  ("Prefer the fastest provider", copied to new sessions like the other settings).
+  Migration 21 adds a table of the owner's saved OpenRouter models, with enough of each model that the model
+  screen works when the catalogue cannot be fetched:
+
+  ```sql
+  saved_models (
+    id             TEXT PRIMARY KEY, -- OpenRouter model id, such as 'vendor/model:free'
+    name           TEXT NOT NULL,    -- its display name ('Vendor: Model'); the id until known
+    context_length INTEGER,          -- tokens; NULL: not known yet
+    prompt_price   TEXT,             -- USD per token, as OpenRouter writes it ('0.0000015')
+    completion_price TEXT,
+    reasoning      TEXT,             -- the model's reasoning object as JSON; NULL: none
+    created        INTEGER,          -- when OpenRouter added it (Unix seconds)
+    offered        INTEGER,          -- 1/0: the catalogue last read lists it; NULL: not read since
+    saved_at       TEXT NOT NULL
+  )
+
+  app_state (                        -- small facts about the server's own state
+    key   TEXT PRIMARY KEY,          -- such as 'openrouter_models_seeded'
+    value TEXT NOT NULL
+  )
+  ```
+
+  Each fetch of the catalogue refreshes the saved rows from it. A saved model the
+  catalogue no longer lists stays, marked as not offered any more.
+- `reasoning` keeps storing a string and takes the level names.
+- `VOICEDM_OPENROUTER_MODELS` (ids, separated by commas) fills the saved list on the
+  first start of a database, key or not (only their ids: their details come with the
+  first catalogue read); that it was done is recorded in `app_state`, so removing
+  every saved model does not bring them back.
+
+### Models: two views
+
+1. **The model screen** ("choose a model") stays the quick picker: the Ollama models
+   plus the saved OpenRouter models under the `openrouter` server, which show their
+   context length and their price per million tokens (input and output) where Ollama
+   models show their size, and a reasoning mark. A button opens the catalogue view.
+2. **The OpenRouter catalogue view**: every model that writes text alone and can be used
+   for a chat (see the model list below), with a search by name or provider; filters
+   for free only, a maximum price (per million tokens of output), a minimum context
+   length, "can reason" and "can turn reasoning off"; sorting by price, context,
+   newest or name. Each row: name, provider, context, input and output price, a
+   reasoning badge, and two actions: "Use now" (sets the session's model, on the
+   `openrouter` server) and save / unsave (adds the model to the quick picker or
+   takes it off).
+
+### Endpoints
+
+Exact shapes, for the page (phase 3). Prices are numbers in US dollars per million
+tokens (null when OpenRouter gives none, or a negative one, as for its routers);
+`context_length` is tokens (null: not known yet); `created` is Unix seconds.
+
+**A model, as the catalogue describes it** (`ModelInfo.describe`):
+
+```json
+{"id": "vendor/model:free", "name": "Vendor: Model", "provider": "vendor",
+ "context_length": 131072, "prompt_price": 0.0, "completion_price": 0.0,
+ "free": true, "created": 1797000000,
+ "reasoning": {"efforts": ["high", "low"], "default_effort": "high",
+               "default_enabled": null, "mandatory": false},
+ "reasoning_choices": ["default", "high", "low", "off"],
+ "reasoning_default": "high"}
+```
+
+`provider` is the part of the id before the `/` (without a leading `~`); `reasoning`
+is null for a model that does not reason, else its levels without `none`
+(`efforts`: empty when it reasons without levels), `default_effort`,
+`default_enabled` and `mandatory`. `reasoning_choices` are the values the Reasoning
+setting offers for it, in order (see Reasoning levels; for a saved model whose
+details are not known yet, all nine). `reasoning_default` is what "Model default"
+means for it: a level, `"on"`, `"off"`, or null when the model does not say.
+
+- `GET /api/openrouter/catalogue[?refresh=true]` → 200 `{"models": [model + "saved":
+  bool, ...], "fetched_at": "2026-12-17T10:00:00+00:00", "stale": bool, "error":
+  string | null}`, in OpenRouter's order, only models that can chat and write text
+  alone (see Facts checked).
+  Needs no key. Read from OpenRouter when there is no copy or the copy is an hour
+  old, or with `refresh=true` (a button); after a failed read, not again for a
+  minute unless refreshed. A failed read with a copy in hand gives the copy with
+  `stale: true` and the reason in `error` (such as "Cannot reach OpenRouter."); with
+  none, 502 `{"detail": reason}`.
+- `GET /api/openrouter/saved` → 200, the saved models (as in `/api/models` below),
+  key or not; nothing is asked of OpenRouter.
+- `PUT /api/openrouter/saved/{id}` (the id as it is, slash and all: FastAPI's
+  `{model:path}`; ids may hold `:` and `~`, which the page should percent-encode
+  with `encodeURIComponent` except for the `/`) → 200 model + `{"saved": true,
+  "added": bool}` (`added` false when it was saved already; its details are then
+  brought up to date). Needs no key. 404 `"OpenRouter does not list the model
+  “id” as one that can chat."`; 502 with the reason when the catalogue cannot be read.
+- `DELETE /api/openrouter/saved/{id}` → 204; 404 `"“id” is not saved."`. Sessions
+  on it keep it.
+- `GET`, `PUT` and `DELETE /api/openrouter/key`: see The key.
+- `GET /api/models` → each server entry gains `kind` (`"ollama"` or `"openrouter"`)
+  and `can` (its capabilities, sorted: `health`, `loaded_context`, `memory`,
+  `unload`, `warm_up` for Ollama, `[]` for OpenRouter), so the page hides controls
+  without checking names. The `openrouter` entry is there only while a key is
+  stored, after the Ollama servers. Each Ollama model gains `"reasoning_choices":
+  ["default", "on", "off"]` and `"reasoning_default": null`. Each OpenRouter model is
+  the model above plus the fields an Ollama model has, so the page can treat both
+  alike: `"name"` is the id (what a session stores as `model`), `"title"` the display
+  name, `size`, `parameter_size`, `quantization_level` and `family` null,
+  `"capabilities": ["thinking"]` for one that reasons (else `[]`), `"loaded": false`,
+  `"reasoned"` as for Ollama, `"offered"` (false when the catalogue last read no
+  longer lists it, null before it was read since it was saved) and `"known"` (false
+  for a saved id whose details were not read yet). It is read from the database
+  alone: listing models never asks OpenRouter anything.
+- `PATCH /api/sessions/{id}` takes `fast_provider` (a boolean; every session has it,
+  `true` by default, copied to new sessions) and the level names in `reasoning`. A
+  model sent with `"llm_server": "openrouter"` is checked against the saved models,
+  then the catalogue. Without a key that is 422 "“id” is an OpenRouter model, and no
+  OpenRouter key is stored. Add one in Settings, or pick another model." `reasoning`
+  is checked against the session's model (the new one when both are sent): 422 "The
+  model “id” does not take Reasoning “High”." (for an Ollama model any level; Off
+  for one that always reasons). When only the model changes and the new one does not
+  offer the session's setting, the setting becomes `default`, and the answer's
+  `notice` is `{"key": "think", "message": "The model “id” does not take Reasoning
+  “Max”, so Reasoning is back to Model default."}`; otherwise `notice` is null. A
+  running call gets the new setting with the model. The answer of every `PATCH` has
+  `notice`.
+
+The names the page shows for the values: Model default, On, Off, Max, Extra high,
+High, Medium, Low, Minimal (`config.REASONING_LABELS`).
+
+### Page
+
+Built in phase 3. What the page shows for a server is decided by the `kind` and `can`
+of its entry in `/api/models`; the name `openrouter` is used only for a session whose
+model is on OpenRouter while no key is stored, when `/api/models` does not list that
+server. Nothing on the page asks OpenRouter anything by itself: page load, the health
+polling and the model screen read only voicedm's own state (`/api/models`,
+`/api/openrouter/saved`, `GET /api/openrouter/key` without `check`); the catalogue is
+asked for when its view opens, and the key is checked when its dialog opens or Check
+again is pressed.
+
+- **The key** has a small dialog of its own, "OpenRouter key", over whatever opened it
+  (a centred dialog; a sheet from the bottom on a phone). It is a setting of the whole
+  app, not of a session, so it is not on a Settings tab (the row of six has no room
+  for a seventh on a desktop-width dialog either); instead it opens from every place
+  that needs a key: the model screen's foot ("OpenRouter key", or "Add a key" while
+  saved models wait for one), the catalogue's top line ("Key and credit" / "Add a
+  key"), "Use now" in the catalogue while no key is stored, the Model tab's line under
+  an OpenRouter model ("OpenRouter key" / "Add an OpenRouter key"), and the notice of
+  a session on an OpenRouter model without a key, which has an "Add a key" button. It
+  says what OpenRouter is, with a link to openrouter.ai/settings/keys; whether a key
+  is stored ("A key ending in …7e2d is stored." or "No key is stored."); on opening,
+  "Checking it with OpenRouter…" and then the check: "It works. Credit left: $17.50 of
+  $20.00, renewed monthly. Spent with it so far: $2.50. It expires on <date and
+  time>." (the expiry, sent in UTC, as a date and time in the reader's own zone; "The key has no
+  spending limit." when it has none), or the server's message in red. Check again and
+  Remove key (after a confirmation: "Remove the OpenRouter key? Sessions on OpenRouter
+  models cannot answer until a key is added again.") are there while a key is stored.
+  The field is a password field, "Paste a key" or "Replace it with another key", with
+  Store / Replace; it never shows a stored key (the server never sends one) and is
+  cleared when the key is stored or the dialog closes. The server's messages show
+  under it as they come. Under everything, once: "The key is kept on the voicedm
+  server, not in this browser, and is never shown again. Anyone who can open this page
+  can use it, replace it or remove it." Opened from "Use now", it first says "To use
+  “Model”, add an OpenRouter key first. The model is used as soon as the key is
+  stored.", and storing a key then uses that model and closes back to Settings.
+- **The model screen** lists the saved OpenRouter models under the server filter's
+  own entry, "OpenRouter", after the Ollama servers, while a key is stored. Such a row
+  shows the model's display name ("Vendor: Model"), its context and its price per
+  million tokens ("1M context · $0.034 in, $0.46 out per 1M tokens"; "Free"), and
+  "reasoning" or "always reasons" where an Ollama row shows size and "loaded"; "no
+  longer offered" when the catalogue last read does not list it, and "details not
+  read yet" for one saved by id only. The session's own OpenRouter model is listed
+  even when it is not saved, marked "not saved". With the key stored but nothing
+  saved, the OpenRouter entry says "No OpenRouter models are saved yet. Browse
+  OpenRouter models and save the ones you want here." Without a key the saved models
+  are not listed and the foot says "4 saved OpenRouter models are not listed, as no
+  OpenRouter key is stored. Add a key to use them." The foot has "Browse OpenRouter
+  models" always (the one way in for an Ollama-only setup, which sees nothing else of
+  OpenRouter), the key's button once there is a key or a saved model, and "Edit saved"
+  while models are saved: it turns the list into the saved models, each with a Remove
+  button ("Remove Vendor: Model from the saved models" for screen readers; no
+  confirmation, as a model is saved again with one press), with "Done editing" to go
+  back. The list box of models cannot hold buttons, hence the separate mode.
+- **The catalogue view**, "OpenRouter models", is a larger dialog of its own over the
+  model screen (the full sheet on a phone). From the top: the key's line; a search
+  field ("Search by name or provider"; every word typed must be in the name, the id
+  or the provider; applied 120 ms after typing pauses); "Filters and order", a
+  disclosure open on a wider screen and closed on a phone, saying how many filters are
+  on: Free only, Can reason, Can turn reasoning off, Saved only, "Output price at
+  most" ($0.50 to $30 per million tokens), "Context at least" (16k to 1M tokens) and
+  Order (price, lowest first, by output then input price, unknown prices last;
+  context, largest first; newest first; name); a line with the count ("12 of 364
+  models · list read 8 min ago"), the outcome of the last action, or for a stale copy
+  "… This list is old, as OpenRouter could not be asked again: Cannot reach
+  OpenRouter.", with Refresh (`?refresh=true`). Each row: the display name, the id,
+  provider · context · input and output price, a reasoning badge ("Reasoning Low to
+  Max", "Reasoning High", "Reasoning on / off", "Reasoning always on", "…, always on"
+  for a model that must reason at its levels), "current" for the session's model, a
+  star (a toggle button, `aria-pressed`, "Save Vendor: Model" for screen readers) and
+  "Use now". The rows are made once per reading of the catalogue and only picked and
+  ordered by the filters, so typing stays smooth with a few hundred. Loading says
+  "Loading the models from OpenRouter…"; a failed first read says "Cannot load the
+  models: …" with Try again; no match says "No model matches the search and filters."
+  with "Clear search and filters". Use now saves the session's model at once (as
+  picking it in the model screen does, with a note if Reasoning was reset) and closes
+  the catalogue and the model screen, back to the Model tab. Free models that the
+  no-data-collection rule refuses cannot be told apart in advance; the call says so.
+- **The Model tab**, for an OpenRouter model: under the model's row, "While this model
+  is chosen, the conversation is sent to OpenRouter and to the provider it picks."
+  with the key's button; "No OpenRouter key is stored, so this model cannot answer."
+  in the warning colour without a key. Context sizes above the model's are not
+  offered (the session's own stays, marked "(more than the model takes)"), and the
+  hint says "How much of the conversation is sent with each reply; this model takes
+  at most 1M tokens. More costs more per reply." where a server that loads models
+  (`loaded_context`) keeps the old one. Keep-alive is shown only where the server can
+  `unload`. The Reasoning choices are the model's `reasoning_choices`, the first as
+  "Model default (high)" from `reasoning_default` (lower case, nothing in brackets when
+  null), the rest by their names; a value the session has that the model does not
+  offer stays listed, "(not offered by this model)". The hint: "Higher effort starts
+  the answer later and costs more. OpenRouter bills the reasoning although it is never
+  spoken." ("Reasoning starts …" for a model without levels; "This model does not
+  reason." for one that does not; "This model always reasons, so Off is not offered."
+  added for one that must). "Prefer the fastest provider" (a checkbox, "Replies start
+  sooner, but may cost more.") is shown for OpenRouter models only. A model change
+  that resets Reasoning adds the `notice` of the PATCH answer to the note under the
+  tabs: "Saved. The model “…” does not take Reasoning “Max”, so Reasoning is back to
+  Model default." The settings summary names the server "OpenRouter".
+- **During a call**, each `usage` message adds its cost to a running total shown
+  quietly after the state ("Listening · $0.000038"; on a phone on a small line under
+  the state), only once an OpenRouter reply has reported one, so never for Ollama.
+  Amounts have two decimals from a dollar up, four from a cent, and two significant
+  digits below ($0.0000052), so a call's cost is never "$0.00". Its tooltip and the
+  text screen readers get say "What this call has cost on OpenRouter so far (2
+  replies)"; after the call "What the last call cost on OpenRouter". A new call or
+  another session clears it. The reasoning indicator works for OpenRouter replies as
+  for Ollama, and the call's messages (no key, a refused model, other errors) come as
+  the page's usual notices.
+
+### Configuration and Nix
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VOICEDM_OPENROUTER_MODELS` | unset | Model ids to save on the first start, separated by commas |
+| `VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION` | `false` | `true` drops `data_collection: "deny"` |
+| `VOICEDM_OPENROUTER_URL` | `https://openrouter.ai/api/v1` | For the VM test's imitation only |
+
+There is no variable for the key: it is pasted into the page (see The key).
+
+NixOS module (phase 4): `openrouter.models` (the starting list; default `[ ]`) and
+`openrouter.allowDataCollection` (default false); `ollamaUrls = [ ]` for no Ollama
+server (`VOICEDM_OLLAMA_URL=off`). No option for the key, which is kept in the state
+directory as above (the module's `StateDirectory` stays private to the service user,
+0700, and the file is 0600; the VM test checks both, and that the key survives a
+restart). No option for the address either: the VM test sets
+`VOICEDM_OPENROUTER_URL` through `environment`. The VM test's OpenRouter imitation
+and what it covers are described under Packaging and deployment.
+
+### Facts checked
+
+Checked in phase 1 (December 2026) against OpenRouter's public model list
+(`GET https://openrouter.ai/api/v1/models`, no key) and its documentation:
+
+- The list is `{"data": [...]}` (472 models when read). Each model has `id`, `name`
+  ("Vendor: Model"), `created` (Unix seconds), `context_length`, `architecture`
+  (`input_modalities`, `output_modalities`, `modality`), `pricing` (strings, USD per
+  token: `prompt`, `completion`, and others such as `request`, `internal_reasoning`,
+  `input_cache_read`, and `overrides` for prices that change above a prompt size),
+  `top_provider` (`context_length`, `max_completion_tokens`), `supported_parameters`,
+  `endpoints` and `expiration_date`; some have `reasoning` and `alias_target`.
+- Not every model can chat: 89 are batch-only (`endpoints` is
+  `["/api/v1/batches"]`, ids ending `:batch`). The catalogue keeps a model only when
+  `endpoints` includes `/api/v1/chat/completions` and `output_modalities` is exactly
+  `["text"]` (364 when read). A first version kept every model whose outputs
+  included text (383), and a real run showed 19 that are not for talking: music
+  models (`["text", "audio"]`, one of them free, so it sorted first by price), audio
+  and picture models (`["image", "text"]`, `["text", "video"]`) and OpenRouter's
+  routers (`openrouter/auto` and two more, `["text", "image"]`, which may pick a
+  picture model). Saving one of them is refused (404) as for a batch-only model. Ids starting with `~` are aliases that follow the newest
+  model of a line (`alias_target` names it); they are kept. 17 such models cost
+  nothing (`prompt` and `completion` both `"0"`), 13 of them with ids ending `:free`.
+- The `reasoning` object: `mandatory` (always there), `supported_efforts`,
+  `default_effort`, `default_enabled`, `supports_max_tokens`, `persistent`. The
+  levels seen were `max`, `xhigh`, `high`, `medium`, `low`, `minimal` and `none`, in
+  that order. Corrections to the earlier reading: `supported_efforts` is left out,
+  not null, for models that reason without levels (108 when read); the
+  documentation says null would mean "every level". `default_enabled` exists and is
+  false for some models that reason only when asked. Off can be sent as
+  `effort: "none"` or as `enabled: false`, and `mandatory` models refuse it.
+  `supported_parameters` also names `reasoning` and `reasoning_effort`, but does not
+  agree with the `reasoning` object for a few models; the object is what counts.
+- Checked in phase 2 with real calls made by the owner with their key (voicedm's
+  developers make none): the stream and its two closing chunks, the usage and its
+  cost, what each `reasoning` value does and the one refusal, the error answers (401,
+  the data policy's 404, other routing 404s, an unknown model's 400), the answer of
+  `GET /api/v1/key` and going on with a cut-off reply. These are written into the
+  sections above, and the fake OpenRouter in the tests speaks exactly this.
+- Checked in phase 4 (December 2026) with voicedm itself, driven through the page
+  with a real key and cheap models (a model without reasoning, one with levels that
+  can be turned off, one that always reasons, and a few `:free` ones):
+  - the stream as written above, on every provider met: a comment line now and then,
+    the text in `delta.content`, the reasoning in `delta.reasoning`, then two closing
+    chunks with the usage (and its `cost`) in the second. Every stream that ran to
+    its end carried the usage; the only ones without it were stopped by voicedm when
+    the user spoke;
+  - `effort` levels, `effort: "none"` and leaving `reasoning` out do what is written
+    in Reasoning levels; a model that always reasons answers with `reasoning` left
+    out; `reasoning_tokens` grows with the reasoning words the page counts;
+  - the cheapest reasoning for a summary (`effort: "low"` on a model whose lowest
+    level is low) gives a summary for well under a tenth of a cent;
+  - going on with a cut-off reply (an assistant message at the end) works on every
+    provider met, with or without a space at the start of the rest;
+  - `GET /api/v1/key` answers with more fields than voicedm reads (`budgets`,
+    `effective_budget`, `is_provisioning_key`, `include_byok_in_limit`); the ones it
+    reads are unchanged;
+  - 401, the data policy's 404 and a `:free` model's 429 (see Errors).
+- Still not seen, built from the documentation: 402, 403, an error inside a stream,
+  a `GET /api/v1/key` answer other than 200 or 401, a stream stopped by `max_tokens`
+  or cut by the provider, and a provider that refuses an assistant message at the end.
+  None of them turned up on their own, and the check did not try to force them.
+
 ## Storage
 
 SQLite in the service's state directory (`voicedm.db` in `VOICEDM_DATA_DIR`), WAL mode.
@@ -640,7 +1380,7 @@ sessions (
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
   model         TEXT NOT NULL,
-  ollama_server TEXT,            -- name of the Ollama server of the model; NULL: find it
+  llm_server    TEXT,            -- name of the LLM server of the model; NULL: find it
   voice         TEXT NOT NULL,
   system_prompt TEXT NOT NULL,
   summary       TEXT NOT NULL DEFAULT '',
@@ -651,12 +1391,13 @@ sessions (
   vad_stop_ms   INTEGER NOT NULL DEFAULT 200,  -- silence that ends a piece of speech (VAD)
   stt_engine    TEXT NOT NULL DEFAULT 'whisper', -- speech recogniser: whisper or parakeet
   silence_timeout INTEGER NOT NULL DEFAULT 0, -- seconds of silence the model is told of; 0: off
-  reasoning     TEXT NOT NULL DEFAULT 'default', -- Ollama's think: default (not sent), on, off
+  reasoning     TEXT NOT NULL DEFAULT 'default', -- Ollama: default, on, off; OpenRouter: a level
   sound_tags    INTEGER NOT NULL DEFAULT 0, -- ask the model for sound tags, clean them
   sound_tag_prompt TEXT,         -- the session's instruction for them; NULL: built-in
   silence_message TEXT,          -- what a silence sends the model; NULL: built-in
-  prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL
+  prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL,
                                  -- saved prompt the text was picked from or saved as
+  fast_provider INTEGER NOT NULL DEFAULT 1 -- OpenRouter: ask for the fastest provider
 )
 
 messages (
@@ -678,6 +1419,11 @@ prompts (                        -- saved system prompts, never pruned
   updated_at TEXT NOT NULL
 )
 ```
+
+The saved OpenRouter models (`saved_models`) and `app_state` are described under
+OpenRouter, Storage. The OpenRouter key is not in the database: it is kept in
+`openrouter-key` in the data directory, a file only voicedm's user can read (mode
+0600, written to a temporary file and renamed), see OpenRouter, The key.
 
 - Messages are saved when the context aggregators finish a turn (the user aggregator's
   `on_user_turn_message_added`, the assistant aggregator's `on_assistant_turn_stopped`).
@@ -843,21 +1589,33 @@ The summary prompt is a config value; the budget follows each session's context 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/` | Page (static files; the browser re-checks them on every load, so an update shows up at once) |
-| `GET` | `/api/models` | Installed models of each Ollama server: `[{"server": name, "models": [{"name", "size", "parameter_size", "quantization_level", "family", "capabilities", "loaded", "reasoned"}], "error": null or reason}]` (`size` in bytes, null when unknown, as are the three texts; `capabilities` a list, empty when unknown; see "Settings and mid-call changes") |
+| `GET` | `/api/models` | Models of each LLM server: `[{"server": name, "kind", "can", "models": [{"name", "size", "parameter_size", "quantization_level", "family", "capabilities", "loaded", "reasoned", "reasoning_choices", "reasoning_default"}], "error": null or reason}]` (`size` in bytes, null when unknown, as are the three texts; `capabilities` a list, empty when unknown; see "Settings and mid-call changes"; OpenRouter's saved models while a key is stored, with more fields: see OpenRouter, Endpoints) |
 | `GET` | `/api/voices` | Chatterbox voices |
 | `GET` | `/api/sessions` | List sessions |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default` |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `llm_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, `fast_provider`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default` |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
 | `DELETE` | `/api/prompts/{id}` | Delete a saved prompt (204) |
 | `POST` | `/api/sessions/{id}/messages` | A message typed during a call: `{"text": ...}` goes to the call running on the session as the user's turn (see Typed messages); 204, 409 if no call runs on it, 422 for text that is empty after trimming or over 2000 characters |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
-| `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, and the speech recognisers offered (`stt_engines`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null) |
+| `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, and the speech recognisers offered (`stt_engines`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null); `llm_servers` (each LLM server's answer by name, `openrouter` only while a key is stored) and `openrouter_key` (whether one is stored) |
+| `GET` | `/api/openrouter/key` | Whether a key is stored and its hint; with `?check=true` also whether it works and its credit |
+| `PUT` | `/api/openrouter/key` | Store a key pasted into the page, after one check with OpenRouter |
+| `DELETE` | `/api/openrouter/key` | Remove the stored key |
+| `GET` | `/api/openrouter/catalogue` | OpenRouter's catalogue of chat models that write text alone (no key needed; `?refresh=true` reads it again) |
+| `GET` | `/api/openrouter/saved` | The saved OpenRouter models, key or not |
+| `PUT` | `/api/openrouter/saved/{id}` | Save an OpenRouter model for the model screen |
+| `DELETE` | `/api/openrouter/saved/{id}` | Remove a saved model |
+
+The OpenRouter routes, the fields they add to `/api/models` (`kind`, `can`,
+`reasoning_choices`, `reasoning_default`) and to `PATCH` (`fast_provider`, the level
+names in `reasoning`, `notice` in the answer), with their exact shapes, are in
+OpenRouter, The key and Endpoints.
 
 Only one call runs at a time. A second offer while a call is active gets HTTP 409 with
 `{"detail": {"message": ..., "session_id": ...}}`; the slot is claimed atomically and
@@ -871,8 +1629,9 @@ fields (422 for unknown fields, nulls, an empty model or voice, a `context_size`
 is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is not
 one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 400,
 600, 800 and 1000, a `silence_timeout` that is not one of 0, 15, 30, 60, 120 and 300,
-a `reasoning` that is not one of `default`, `on` and `off`,
-an `stt_engine` that the server does not offer, an `ollama_server` that is
+a `reasoning` that is not one of `default`, `on`, `off` and the effort levels, or
+that the session's model does not take (see OpenRouter, Endpoints),
+an `stt_engine` that the server does not offer, an `llm_server` that is
 not configured, and a model or voice that the server or Chatterbox does not list; a
 model sent without a server is looked for on all of them, and one sent alone moves the
 current model to that server; a service that cannot be asked right now does not block
@@ -907,7 +1666,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   loads and can be used during a call. Its controls are in six tabs under the
   heading: Prompt (the system prompt and the saved prompts), Model (the model, context
   size, keep-alive, reasoning), Speech (voice, speech recognition, the pause that ends
-  what you said), Sounds ("voice actions as sounds", "ask the model for sound tags"
+  what you said; for OpenRouter models "Prefer the fastest provider", see OpenRouter,
+  Page), Sounds ("voice actions as sounds", "ask the model for sound tags"
   with its instruction in a text field under it), Silence ("When you say nothing",
   and under it "Said to the model for you", the message a silence sends) and Memory
   (the unload button and the memory in use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
@@ -964,7 +1724,9 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   order. Enter, Space, a click or a tap choose the model: it is saved at once with the
   same `PATCH` as any setting (so the model left is unloaded, and the note under the
   tabs says "Saved." or why not), and the screen closes with the focus back on Change.
-  Rows are at least 44 pixels tall, 52 on a phone.
+  Rows are at least 44 pixels tall, 52 on a phone. The saved OpenRouter models, the
+  screen's foot (the catalogue, the key, "Edit saved") and the catalogue view are
+  described in OpenRouter, Page.
 - The context size is a select (4k to 128k) under the model, with a hint that larger sizes need
   more memory and are slower and that a change reloads the model; on a wider screen
   the hint sits beside the select. Under it, "Keep the model loaded" (5 minutes, 30
@@ -1068,7 +1830,9 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   (the check does not ask the voice server: see the voice server under Architecture);
   it warns when the session's model or voice is not installed, when a call
   runs elsewhere (another tab or device), explains a missing or denied microphone, and
-  says when the model got less context than the session asks for.
+  says when the model got less context than the session asks for. A model's error
+  in a call (a refused model, a server that is down) stays until the model answers
+  again or the next call starts.
 - Screen kept on: while the page is visible it holds a screen wake lock
   (`navigator.wakeLock.request("screen")`), call or not, as it is used hands-free.
   The browser drops the lock when the page is hidden, so it is taken again on
@@ -1107,7 +1871,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_HOST` | `0.0.0.0` | Listen address |
 | `VOICEDM_PORT` | `8780` | Listen port |
 | `VOICEDM_DATA_DIR` | `./data` | SQLite database and model cache |
-| `VOICEDM_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL, or several separated by commas |
+| `VOICEDM_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL, or several separated by commas; `off` for none (OpenRouter only, once a key is pasted into the page) |
 | `VOICEDM_CHATTERBOX_URL` | `http://localhost:8004` | Chatterbox TTS server base URL |
 | `VOICEDM_WHISPER_MODEL` | `base.en` | faster-whisper model name, or a directory holding a converted model |
 | `VOICEDM_PARAKEET` | `fp32` | Parakeet build to offer (`fp32` or `int8`), or `off` |
@@ -1119,6 +1883,9 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_SUMMARY_TIMEOUT` | `300` | Seconds for one summarisation request |
 | `VOICEDM_SESSION_MAX_AGE_DAYS` | `14` | Sessions not used for this many days are deleted; `0` keeps them all |
 | `VOICEDM_LOG_LEVEL` | `INFO` | Log level; `DEBUG` adds Pipecat's per-frame detail, including conversation text |
+| `VOICEDM_OPENROUTER_MODELS` | unset | Model ids to save on the first start, separated by commas (the key itself is pasted into the page) |
+| `VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION` | `false` | `true` drops `data_collection: "deny"` (yes/no, on/off and 1/0 work too) |
+| `VOICEDM_OPENROUTER_URL` | `https://openrouter.ai/api/v1` | For a stand-in in tests and the VM test only |
 
 The summary settings have no dedicated NixOS module options; set them through the
 module's `environment` option. The context size is a setting of each session, not of
@@ -1131,7 +1898,7 @@ flake.nix                  package, NixOS module, checks, dev shell
 nix/package.nix            uv2nix build
 nix/module.nix             services.voicedm
 nix/vm-test.nix            NixOS VM test
-nix/upstream_stub.py       fake Ollama and Chatterbox for the VM test
+nix/upstream_stub.py       fake Ollama, OpenRouter and Chatterbox for the VM test
 pyproject.toml, uv.lock
 src/voicedm/
   __main__.py              entry point (uvicorn)
@@ -1139,14 +1906,16 @@ src/voicedm/
   app.py                   FastAPI routes, static files
   bot.py                   Pipecat pipeline per call
   stt.py                   speech to text: shared Whisper, Parakeet loaded on first use
-  ollama_llm.py            the call's LLM service on Ollama's native streaming chat
+  llm.py                   the call's LLM service, streaming from the session's LLM server
   tts_chatterbox.py
   expressions.py           actions such as *laughs* to Chatterbox sound tags
   sound_tags.py            the instruction asking for sound tags, and their cleaning
   silence.py               the silence timer and the message it sends
   storage.py               SQLite access and migrations
   memory.py                prompt layout, summary folding
-  upstream.py              Ollama and Chatterbox listing, health, warm-up
+  upstream.py              LLM backends (Ollama, and what all have) and Chatterbox: listing, health, warm-up
+  openrouter.py            OpenRouter: the backend, its requests and errors, the catalogue, the key file
+  replies.py               the reply as the model wrote it, and going on with a cut-off one
   host_memory.py           RAM of the machine and of voicedm, from /proc
   static/                  index.html, app.js, style.css
 scripts/call_client.py     headless test call against a running server
@@ -1174,7 +1943,18 @@ docs/
 - **NixOS module** `services.voicedm` (`nix/module.nix`):
   - `enable`, `package`, `host`, `port`, `openFirewall`
   - `ollamaUrls` (a list; the old single `ollamaUrl` still works through
-    `mkChangedOptionModule`, with a warning), `chatterboxUrl`, `whisperModel`, `stunUrl`
+    `mkChangedOptionModule`, with a warning; an empty list is `VOICEDM_OLLAMA_URL=off`,
+    no Ollama server, for OpenRouter alone), `chatterboxUrl`, `whisperModel`, `stunUrl`
+  - `openrouter.models` (default `[ ]`, as `VOICEDM_OPENROUTER_MODELS`; set only when
+    not empty) and `openrouter.allowDataCollection` (default false, as
+    `VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION`). No option for the key: it is pasted
+    into the page and kept in `/var/lib/voicedm/openrouter-key` (the state directory,
+    0700, of the `DynamicUser`; the file 0600). On disk systemd keeps that state
+    directory and all in it owned by `nobody` and maps it to the service's own user
+    inside the service, so the key file has the database's owner, and what keeps
+    other users out is `/var/lib/private`, which only root may enter. The VM test checks the mode, the owner and that the
+    key is still there after a restart. `VOICEDM_OPENROUTER_URL` has no option; the
+    VM test sets it through `environment`.
   - `whisperModelPath`: a local CTranslate2 Whisper model directory used instead of
     `whisperModel`, with `HF_HUB_OFFLINE=1`, for hosts without Hugging Face access
     (and the VM test). `VOICEDM_WHISPER_MODEL` takes a model name or such a directory.
@@ -1183,7 +1963,7 @@ docs/
     the state directory, so the sandbox needs nothing more (the unit can already
     reach the network, and onnxruntime already runs there for Silero).
   - `environment` for extra variables (the summary settings, default model and voice,
-    TTS timeout, log level)
+    TTS timeout, log level, and the OpenRouter address for a stand-in in tests)
   - systemd service with `DynamicUser`, `StateDirectory=voicedm` (database plus the
     Whisper model under `models/`), `CacheDirectory=voicedm` for any other library
     cache (`HF_HOME`, `XDG_CACHE_HOME`), `Restart=on-failure`, and hardening
@@ -1223,9 +2003,37 @@ docs/
   8 hours left, the third server as unreachable, and the machine's total RAM and the
   service's own memory as `/proc` shows them from outside the sandbox, and "unload
   all" must then report the second server's model unloaded, its `/api/ps` empty, and
-  the third server as unreachable. Other checks:
-  the package, `pytest` and `ruff` from the locked environment, and
-  `module-ollama-url`, which evaluates a configuration that sets the old `ollamaUrl`.
+  the third server as unreachable.
+
+  OpenRouter, against a fake one in the same stub (`openrouter`, under `/api/v1`)
+  that speaks the real wire format (the model list with a model that does not reason,
+  one with levels that can be turned off, one that must reason, a free one that no
+  provider serves under the data policy and a batch-only one; `/key`; streamed chat
+  with a comment line, reasoning in `delta.reasoning`, the two closing chunks with the
+  usage and its cost in the second, and `[DONE]`; the 401s, the data policy's 404, the
+  mandatory reasoning's 400, an unknown model's 400), and which logs each request with
+  whether it had the key, never the key. The module starts with
+  `openrouter.models` set, so the configured model is saved (by id) on the first
+  start; nothing reaches OpenRouter while no one asks (start, health, model list).
+  A key OpenRouter refuses (422) and one with a space (422) are not stored; the good
+  one is (with the credit and expiry of the check), in a file 0600 with the
+  database's owner, under `/var/lib/private` (0700, root). The catalogue leaves out the batch-only
+  model; a model is saved (and the batch-only one refused), and `/api/models` lists
+  the `openrouter` server. A second call, of typed messages, starts on the model
+  with levels, moves mid-call to the first Ollama server's model and then to the
+  model that does not reason: each reply is stored with its model, the client gets
+  the reasoning count (never the text) and a `usage` message with the cost for each
+  OpenRouter reply only, and each request to OpenRouter carries the key,
+  `provider: {"data_collection": "deny", "sort": "latency"}` and no `reasoning`
+  (Model default). Removing the key takes the `openrouter` server away and refuses a
+  move to its models (422); a key stored again is still stored after a restart, the
+  file still 0600, and the key is in no unit's journal and in no other file of the
+  state directory (the database included).
+
+  Other checks: the package, `pytest` and `ruff` from the locked environment,
+  `module-ollama-url`, which evaluates a configuration that sets the old `ollamaUrl`,
+  `module-parakeet`, and `module-openrouter`, which checks the environment the
+  OpenRouter options and an empty `ollamaUrls` make.
 - **Wiring:** the NixOS configuration that hosts the app adds this flake as an input,
   imports `nixosModules.default`, enables the service and sets the upstream URLs.
   The repository is public, so the input is `github:mantas6/voicedm`.
@@ -1257,6 +2065,18 @@ service to a faster host; only the URLs change.
 - **Unit:** storage and migrations, memory folding (budget edges, interrupted messages),
   the Chatterbox service (WAV parsing, errors, timeouts) against a fake HTTP server, the
   API routes with fake upstreams.
+- **OpenRouter:** `tests/fakes.py` has a fake OpenRouter (an httpx transport, so
+  nothing leaves the process) that speaks the format of real answers: the stream with its two closing
+  chunks and the usage, reasoning chunks, the errors as OpenRouter writes them (401,
+  the data policy's 404, an unknown model's 400, the refusal to turn reasoning off for
+  a model that must reason), the catalogue from `tests/openrouter_models.json`, and
+  `GET /key`. Tests store the key through `PUT /api/openrouter/key`, as the page does
+  (the test of the background writes the key file before voicedm starts).
+  `test_openrouter.py` covers the backend, the key file, the errors and the reasoning
+  levels; `test_openrouter_api.py` the endpoints (with a test that the key never shows
+  in an answer or a log, and one for the file's mode); `test_openrouter_call.py` calls
+  on OpenRouter models through the pipeline; `test_openrouter_background.py` that
+  nothing reaches OpenRouter while no call runs and no person asks.
 - **Pipeline:** a Pipecat pipeline test with fake STT/LLM/TTS services to check turn
   persistence and interruption handling, by speech and by typed messages, and speech
   without words (asks nothing, lets a cut-off reply go on, waits for late words).

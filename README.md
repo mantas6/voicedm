@@ -41,10 +41,29 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   (`VOICEDM_OLLAMA_URL=http://gpu.example.lan:11434,http://localhost:11434`). The model
   screen then shows the models of one server or of all of them (servers are named by
   host and port), and each session uses its model on the server it was picked from.
+- A session can also use a model from [OpenRouter](https://openrouter.ai), a paid
+  service; the conversation is then sent to OpenRouter and to the provider it picks.
+  It is off until an OpenRouter API key is pasted into the page: Settings, Model tab,
+  **Change**, then **OpenRouter key** (or **Use now** on a model in the catalogue,
+  which asks for a key first). The key's dialog shows whether the key works, the
+  credit left and when the key expires. voicedm checks the key with OpenRouter, keeps it in a file of its own, `openrouter-key` in
+  `VOICEDM_DATA_DIR` (readable only by the user voicedm runs as; not in the
+  database), and never shows it again, only its last four characters. Removing it
+  there turns OpenRouter off. **voicedm has no login: anyone who can open the page
+  can set, replace or remove the key and spend its credit.** Keep the page on a
+  network you trust, or put a login in front of it (the HTTPS proxy can).
 - The model is chosen on its own screen: Settings, Model tab, **Change**. It lists the
   models of the server picked at the top (with several servers), each with its
   parameter size, quantisation and size on disk, and marked when the server has it
-  loaded now or when it reasons. Choosing one applies it at once.
+  loaded now or when it reasons. Choosing one applies it at once. With a key stored,
+  the OpenRouter models you saved are listed too, under "OpenRouter", with their
+  context length and price per million tokens. **Browse OpenRouter models** opens
+  OpenRouter's catalogue of chat models (models that write text alone), with a
+  search, filters (free only, a highest price, a smallest context, can reason, can
+  turn reasoning off, saved only) and an order (price, context, newest, name); each
+  model can be used at once or saved (the star) for the model screen. **Edit saved**
+  takes saved models off it. During a call on an OpenRouter model, the page shows
+  what the call has cost so far next to the call's state.
 - Each session picks the context size Ollama loads its model with (4k to 128k
   tokens) in Settings; older parts of a conversation are summarised to stay within
   it. Larger sizes need more memory on the Ollama host and are slower.
@@ -55,7 +74,11 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   Ollama server, also models other programs loaded.
 - Each session picks whether its model reasons before it answers (Settings, Model
   tab, "Reasoning"): Model default (the default; the model does as Ollama does for it),
-  On or Off. Reasoning is never spoken, but it makes the answer start later, often by
+  On or Off. For an OpenRouter model the choices come from the model: "Model default
+  (high)", its effort levels (such as Max, High, Low) and Off where the model allows
+  it; higher effort starts the answer later and costs more, and OpenRouter bills the
+  reasoning although it is never spoken. "Prefer the fastest provider" (on by default)
+  asks OpenRouter for the provider that answers first, which may cost more. Reasoning is never spoken, but it makes the answer start later, often by
   many seconds; Off gives the fastest spoken reply. Some models reason whatever is
   asked. Summaries are asked not to reason only when it is Off. When the server does
   not take the setting for a model, the request goes again without it and the model
@@ -200,6 +223,7 @@ Add the flake as an input of your system flake and import the module:
             ollamaUrls = [ "http://ollama.example.lan:11434" ]; # one or more
             chatterboxUrl = "http://tts.example.lan:8004";
             openFirewall = true;
+            # openrouter.models = [ "vendor/model" ]; # saved on the first start
             # whisperModel = "small.en";
             # sessionMaxAgeDays = 30;
             # environment.VOICEDM_SUMMARY_TIMEOUT = 600;
@@ -222,6 +246,14 @@ Parakeet calls fall back to Whisper unless its model is already there. All optio
 are in
 [nix/module.nix](nix/module.nix).
 
+- **OpenRouter:** there is no option for the key. It is pasted into the page and kept
+  in `/var/lib/voicedm/openrouter-key`, readable only by the service's own user, and
+  it stays there across restarts and upgrades. `openrouter.models` saves OpenRouter
+  models for the model screen on the first start (later changes are made in the
+  page). Requests ask for providers that do not keep the conversation; many free
+  models have none, so they cannot be used unless `openrouter.allowDataCollection`
+  is set. With `ollamaUrls = [ ]` there is no Ollama server at all, and models come
+  from OpenRouter alone once a key is stored.
 - **Microphone and HTTPS:** browsers only allow the microphone on a secure origin, so
   for use from a phone or another computer put an HTTPS reverse proxy in front of the
   HTTP port (see "HTTPS and the microphone" in the [plan](docs/plan.md)). v1 has no

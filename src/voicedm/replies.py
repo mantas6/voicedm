@@ -21,7 +21,10 @@ was cut off began, followed by the whitespace the model wrote after it (``resume
 and Ollama continues that last message. What the voice then speaks joins the same
 message (``continued``), so the reply stays one message, again as the model wrote it.
 A model can start the reply over instead of continuing it (some do when they reason
-first); then the new text replaces the old.
+first, or always reason); then the new text replaces the old. It may start over word
+for word or in other words; both are caught (``restarted``). A model may also go on
+without the space between the two parts, or with one more: ``continued`` joins them
+with one.
 
 Once the client has hung up or gone away, the output transport has nowhere to play
 the reply, so it lets the rest of it through at once, as if played. None of that was
@@ -31,6 +34,7 @@ left (``connected``).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 
 from pipecat.frames.frames import LLMFullResponseEndFrame, TextFrame
@@ -47,22 +51,85 @@ from voicedm.unheard import UnheardUserAggregator
 # How much of the start of a cut-off reply a continuation has to repeat to count as
 # starting the reply over, in characters other than whitespace.
 RESTART_CHARS = 40
+# A continuation that starts with the reply's first word and, within its first
+# RETOLD_WITHIN words, repeats RETOLD_RUN words in a row of the reply's first sentence,
+# or RETOLD_SHORT_RUNS different runs of RETOLD_SHORT_RUN words of it, tells the reply
+# over in other words.
+RETOLD_RUN = 5
+RETOLD_SHORT_RUN = 3
+RETOLD_SHORT_RUNS = 2
+RETOLD_WITHIN = 30
+# Marks that go right after the word before them, with no space.
+ATTACHED = ",.;:!?)]}…”’%'"
+
+_WORD = re.compile(r"[^\W_]+")
+_SENTENCE_END = re.compile(r"[.!?…]+(?=[\s\"”’')\]*]|$)")
 
 
 def without_space(text: str) -> str:
     return "".join(text.split())
 
 
+def _words(text: str) -> list[str]:
+    return _WORD.findall(text)
+
+
+def retold(before: str, continuation: str) -> bool:
+    """Whether ``continuation`` tells ``before`` over in other words: it starts with
+    the same word, written with a capital as at the start of a reply, and soon
+    repeats a run of words of the reply's first sentence ("Once upon a time there was
+    a small grey cat named Miso." told over as "Once to the left of the bakery, a
+    small grey cat named Miso ..."), or two shorter runs of it ("In a quiet old
+    library, there lived an owl named Hoot." told over as "In a quiet, ancient
+    library, an owl named Orion ..."). A reply that goes on mentions such things
+    again too, but rarely five words in a row of its own opening after its first
+    word, or two runs of three of them after starting with the same word."""
+    first, again = _words(before), _words(continuation)
+    if not first or not again or again[0] != first[0] or not again[0][0].isupper():
+        return False
+    end = _SENTENCE_END.search(before)
+    opening = [w.lower() for w in _words(before[: end.end()] if end else before)]
+    told = [w.lower() for w in again[:RETOLD_WITHIN]]
+
+    def runs(words: list[str], size: int, start: int = 0) -> set[tuple[str, ...]]:
+        return {tuple(words[i : i + size]) for i in range(start, len(words) - size + 1)}
+
+    if runs(opening, RETOLD_RUN, 1) & runs(told, RETOLD_RUN, 1):
+        return True
+    return len(runs(opening, RETOLD_SHORT_RUN) & runs(told, RETOLD_SHORT_RUN)) >= RETOLD_SHORT_RUNS
+
+
 def restarted(before: str, continuation: str) -> bool:
-    """Whether ``continuation`` starts ``before`` over instead of going on from it."""
+    """Whether ``continuation`` starts ``before`` over instead of going on from it:
+    word for word, or in other words (``retold``)."""
     start = without_space(before)[:RESTART_CHARS]
-    return bool(start) and without_space(continuation).startswith(start)
+    if not start:
+        return False
+    return without_space(continuation).startswith(start) or retold(before, continuation)
+
+
+def joined(before: str, continuation: str) -> str:
+    """``before`` and ``continuation`` with the whitespace between them as one of the
+    two wrote it, or a space if neither did and the continuation does not start with
+    a mark that goes right after a word (a comma, a full stop)."""
+    if not before or not continuation:
+        return before + continuation
+    head, tail = before.rstrip(), continuation.lstrip()
+    gap, other = before[len(head) :], continuation[: len(continuation) - len(tail)]
+    if not gap and not other and tail[0] not in ATTACHED:
+        gap = " "
+    # Two gaps: one, the one with a line break if only one has.
+    elif not gap or ("\n" in other and "\n" not in gap):
+        gap = other
+    return head + gap + tail
 
 
 def continued(before: str, continuation: str) -> str:
     """A cut-off reply with what came after it: joined, or the continuation alone if
     it started the reply over."""
-    return continuation if restarted(before, continuation) else before + continuation
+    if restarted(before, continuation):
+        return continuation
+    return joined(before, continuation)
 
 
 def resume_point(text: str) -> str:

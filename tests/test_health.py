@@ -39,6 +39,8 @@ def test_both_upstreams_up():
         "status": "ok",
         "upstreams": {"ollama": True, "chatterbox": True},
         "ollama_servers": {"ollama.test": True},
+        "llm_servers": {"ollama.test": True},
+        "openrouter_key": False,
         "call": None,
         "stt_engines": ["whisper", "parakeet"],
     }
@@ -67,6 +69,8 @@ def test_unreachable_upstreams_reported_down():
         "status": "ok",
         "upstreams": {"ollama": False, "chatterbox": False},
         "ollama_servers": {"ollama.test": False},
+        "llm_servers": {"ollama.test": False},
+        "openrouter_key": False,
         "call": None,
         "stt_engines": ["whisper", "parakeet"],
     }
