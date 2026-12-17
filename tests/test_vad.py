@@ -176,7 +176,7 @@ async def prepare_call(store: Storage, session: dict):
 
 
 async def test_a_call_starts_with_the_session_s_pause(store):
-    session = await store.create_session("m", "v", "p", ollama_server="ollama.test")
+    session = await store.create_session("m", "v", "p", llm_server="ollama.test")
     assert session["vad_stop_ms"] == 200
     session = await store.update_session(session["id"], vad_stop_ms=800)
     _, _, analyzer, close = await prepare_call(store, session)
@@ -190,7 +190,7 @@ async def test_a_pause_changed_mid_call_reaches_the_running_analyzer(store):
     """The change goes the way a PATCH sends it (``ActiveCall.update_settings``),
     through the whole pipeline the bot builds: RTVI, the WebRTC input, speech to text
     and on to the user aggregator, whose voice detection takes the new settings."""
-    session = await store.create_session("m", "v", "p", ollama_server="ollama.test")
+    session = await store.create_session("m", "v", "p", llm_server="ollama.test")
     worker, call, analyzer, close = await prepare_call(store, session)
     started = asyncio.Event()
 

@@ -363,9 +363,9 @@ class SessionPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model: str = Field(default=None, min_length=1, max_length=200)
-    # The Ollama server (its name) the model is on; sent with the model. A model
+    # The LLM server (its name) the model is on; sent with the model. A model
     # without one is looked for on every server when it is used.
-    ollama_server: str = Field(default=None, min_length=1, max_length=200)
+    llm_server: str = Field(default=None, min_length=1, max_length=200)
     voice: str = Field(default=None, min_length=1, max_length=200)
     system_prompt: str = Field(default=None, max_length=PROMPT_LENGTH)
     # Voice actions such as *laughs* as sounds instead of reading them out.
@@ -572,7 +572,7 @@ def create_app(
         reasoning, sound_tags, sound_tag_text = DEFAULT_REASONING, False, None
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
-            server, expressions = source["ollama_server"], source["expressions"]
+            server, expressions = source["llm_server"], source["expressions"]
             context_size, prompt_id = source["context_size"], source["prompt_id"]
             keep_alive, vad_stop_ms = source["keep_alive"], source["vad_stop_ms"]
             silence_timeout, reasoning = source["silence_timeout"], source["reasoning"]
@@ -597,7 +597,7 @@ def create_app(
             voice,
             prompt,
             expressions=expressions,
-            ollama_server=server,
+            llm_server=server,
             context_size=context_size,
             keep_alive=keep_alive,
             vad_stop_ms=vad_stop_ms,
@@ -633,7 +633,7 @@ def create_app(
         current = await existing_session(request, session_id)
         changes = body.model_dump(exclude_unset=True)
         upstreams = upstreams_of(request)
-        server = changes.get("ollama_server")
+        server = changes.get("llm_server")
         if server is not None and server not in upstreams.backends:
             raise HTTPException(status_code=422, detail=f"No Ollama server is called “{server}”.")
         engine = changes.get("stt_engine")
@@ -642,7 +642,7 @@ def create_app(
                 status_code=422, detail=f"This server cannot run {engine.capitalize()}."
             )
         if "model" in changes and server is None:
-            changes["ollama_server"] = None
+            changes["llm_server"] = None
         if "sound_tag_prompt" in changes:
             changes["sound_tag_prompt"] = stored_sound_tag_prompt(changes["sound_tag_prompt"])
         if "silence_message" in changes:
@@ -654,11 +654,11 @@ def create_app(
             problem = await upstreams.check_voice(changes["voice"])
         if problem:
             raise HTTPException(status_code=422, detail=problem)
-        switching = "model" in changes or "ollama_server" in changes
+        switching = "model" in changes or "llm_server" in changes
         if switching:
             before = (
                 current["model"],
-                await upstreams.resolve_server(current["model"], current["ollama_server"]),
+                await upstreams.resolve_server(current["model"], current["llm_server"]),
             )
         store = store_of(request)
         # A saved prompt deleted meanwhile (from another page, say) is no longer the
@@ -680,8 +680,8 @@ def create_app(
         if switching:
             # A new model goes with the server it is on (found now if none was sent),
             # as a running call may have to move to it.
-            server = await upstreams.resolve_server(session["model"], session["ollama_server"])
-            changes.update(model=session["model"], ollama_server=server)
+            server = await upstreams.resolve_server(session["model"], session["llm_server"])
+            changes.update(model=session["model"], llm_server=server)
             if (session["model"], server) != before:
                 await release(request, session_id, *before)
         if call and changes:
@@ -697,7 +697,7 @@ def create_app(
         if running and running.session_id != session_id:
             other = await store_of(request).get_session(running.session_id)
             if other and other["model"] == model:
-                where = await upstreams.resolve_server(other["model"], other["ollama_server"])
+                where = await upstreams.resolve_server(other["model"], other["llm_server"])
                 if where == server:
                     logger.info(f"Keeping {model} on {server} loaded: another call uses it")
                     return

@@ -436,9 +436,9 @@ function hasModel(listing, name) {
 // while it is configured, else the first server listing the model, else the first.
 function sessionServer(session) {
   const names = servers();
-  if (names.includes(session.ollama_server)) return session.ollama_server;
+  if (names.includes(session.llm_server)) return session.llm_server;
   const listing = state.models.find((entry) => hasModel(entry, session.model));
-  return listing?.server ?? names[0] ?? session.ollama_server ?? null;
+  return listing?.server ?? names[0] ?? session.llm_server ?? null;
 }
 
 // A server name ("host:port", "[::1]:11434" or a bare host) split into host and port.
@@ -737,7 +737,7 @@ async function pickModel(option) {
   const pick = { sessionId: s.id, server, model };
   state.modelPick = pick;
   renderModels(s);
-  await patchSession({ model, ollama_server: server });
+  await patchSession({ model, llm_server: server });
   if (state.modelPick === pick) state.modelPick = null;
   if (state.session) renderModels(state.session);
 }

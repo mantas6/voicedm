@@ -161,10 +161,10 @@ def test_a_new_model_unloads_the_old_one_on_its_server():
     client, _, ollamas = client_for()
     with client:
         sid = new_session(client)  # big:70b on the first server
-        client.patch(f"/api/sessions/{sid}", json={"model": "small:1b", "ollama_server": CPU})
+        client.patch(f"/api/sessions/{sid}", json={"model": "small:1b", "llm_server": CPU})
         # The same model on another server leaves the first one.
-        client.patch(f"/api/sessions/{sid}", json={"model": "shared:8b", "ollama_server": CPU})
-        client.patch(f"/api/sessions/{sid}", json={"ollama_server": GPU})
+        client.patch(f"/api/sessions/{sid}", json={"model": "shared:8b", "llm_server": CPU})
+        client.patch(f"/api/sessions/{sid}", json={"llm_server": GPU})
     assert [(host, model) for host, model, _ in ollamas.unloads] == [
         ("gpu.test", "big:70b"),
         ("cpu.test", "small:1b"),
@@ -181,8 +181,8 @@ def test_settings_that_keep_the_model_where_it_is_unload_nothing():
             {"keep_alive": 300},
             {"voice": "Beta.wav"},
             {"system_prompt": "Be brief."},
-            {"model": "big:70b", "ollama_server": GPU},  # the same again
-            {"ollama_server": GPU},
+            {"model": "big:70b", "llm_server": GPU},  # the same again
+            {"llm_server": GPU},
         ):
             assert client.patch(f"/api/sessions/{sid}", json=change).status_code == 200
     assert ollamas.unloads == []
@@ -193,10 +193,10 @@ def test_mid_call_the_old_model_is_unloaded_before_the_call_loads_the_new_one(of
     with client:
         sid = new_session(client)
         assert client.post("/api/offer", json={**offer, "session_id": sid}).status_code == 200
-        client.patch(f"/api/sessions/{sid}", json={"model": "small:1b", "ollama_server": CPU})
+        client.patch(f"/api/sessions/{sid}", json={"model": "small:1b", "llm_server": CPU})
     # No settings change had reached the call (which warms the new model up) yet.
     assert ollamas.unloads == [("gpu.test", "big:70b", 0)]
-    assert bot.settings_changes == [{"model": "small:1b", "ollama_server": CPU}]
+    assert bot.settings_changes == [{"model": "small:1b", "llm_server": CPU}]
 
 
 def test_a_model_another_call_uses_on_that_server_stays_loaded(offer):
@@ -205,16 +205,16 @@ def test_a_model_another_call_uses_on_that_server_stays_loaded(offer):
         calling = new_session(client)  # big:70b on the first server
         other = new_session(client)  # a copy: the same model there
         assert client.post("/api/offer", json={**offer, "session_id": calling}).status_code == 200
-        client.patch(f"/api/sessions/{other}", json={"model": "shared:8b", "ollama_server": GPU})
+        client.patch(f"/api/sessions/{other}", json={"model": "shared:8b", "llm_server": GPU})
         assert ollamas.unloads == []
         # A model the call does not use is unloaded as usual, also the same model on
         # another server.
-        client.patch(f"/api/sessions/{other}", json={"model": "small:1b", "ollama_server": CPU})
+        client.patch(f"/api/sessions/{other}", json={"model": "small:1b", "llm_server": CPU})
         assert [(h, m) for h, m, _ in ollamas.unloads] == [("gpu.test", "shared:8b")]
-        client.patch(f"/api/sessions/{calling}", json={"model": "shared:8b", "ollama_server": CPU})
-        client.patch(f"/api/sessions/{other}", json={"model": "shared:8b", "ollama_server": GPU})
-        client.patch(f"/api/sessions/{other}", json={"ollama_server": CPU})
-        client.patch(f"/api/sessions/{other}", json={"model": "big:70b", "ollama_server": GPU})
+        client.patch(f"/api/sessions/{calling}", json={"model": "shared:8b", "llm_server": CPU})
+        client.patch(f"/api/sessions/{other}", json={"model": "shared:8b", "llm_server": GPU})
+        client.patch(f"/api/sessions/{other}", json={"llm_server": CPU})
+        client.patch(f"/api/sessions/{other}", json={"model": "big:70b", "llm_server": GPU})
     assert [(h, m) for h, m, _ in ollamas.unloads] == [
         ("gpu.test", "shared:8b"),
         ("gpu.test", "big:70b"),  # the call left it
@@ -231,19 +231,17 @@ def test_a_failed_unload_does_not_stop_the_switch(offer):
         sid = new_session(client)
         assert client.post("/api/offer", json={**offer, "session_id": sid}).status_code == 200
         response = client.patch(
-            f"/api/sessions/{sid}", json={"model": "small:1b", "ollama_server": CPU}
+            f"/api/sessions/{sid}", json={"model": "small:1b", "llm_server": CPU}
         )
         assert response.status_code == 200
-        assert (response.json()["model"], response.json()["ollama_server"]) == ("small:1b", CPU)
+        assert (response.json()["model"], response.json()["llm_server"]) == ("small:1b", CPU)
         # A server that cannot be reached either.
         client.patch(
-            f"/api/sessions/{sid}", json={"model": "x:1b", "ollama_server": "down.test:11434"}
+            f"/api/sessions/{sid}", json={"model": "x:1b", "llm_server": "down.test:11434"}
         )
-        moved = client.patch(
-            f"/api/sessions/{sid}", json={"model": "shared:8b", "ollama_server": CPU}
-        )
+        moved = client.patch(f"/api/sessions/{sid}", json={"model": "shared:8b", "llm_server": CPU})
         assert moved.status_code == 200
-    assert bot.settings_changes[0] == {"model": "small:1b", "ollama_server": CPU}
+    assert bot.settings_changes[0] == {"model": "small:1b", "llm_server": CPU}
     assert len(bot.settings_changes) == 3
 
 

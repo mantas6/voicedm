@@ -422,7 +422,7 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     """Update-settings frames for changed session settings, to queue into a running call.
 
     The LLM and TTS services apply them when the frames reach them, between turns.
-    ``ollama_server`` (the Ollama server a newly picked model is on) goes ahead of the
+    ``llm_server`` (the LLM server a newly picked model is on) goes ahead of the
     model, so no request pairs the new model with the old server. A new speech pause
     goes to the user aggregator's voice detection, which applies it as the frame
     passes, so from the next piece of speech on. The system instruction is put
@@ -432,8 +432,8 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     frames: list[Frame] = []
     if "vad_stop_ms" in changes:
         frames.append(VADParamsUpdateFrame(params=vad_params(changes["vad_stop_ms"])))
-    if changes.get("ollama_server"):
-        frames.append(LLMServerFrame(server=changes["ollama_server"]))
+    if changes.get("llm_server"):
+        frames.append(LLMServerFrame(server=changes["llm_server"]))
     llm: dict[str, Any] = {}
     if "model" in changes:
         llm["model"] = changes["model"]
@@ -586,7 +586,7 @@ class Bot:
         model, voice = session["model"], session["voice"]
         # The Ollama server the call's requests go to; a model picked mid-call on
         # another server moves it.
-        server = await upstreams.resolve_server(model, session["ollama_server"])
+        server = await upstreams.resolve_server(model, session["llm_server"])
         # What every request to Ollama asks the model to be loaded with: a request
         # with another size would make Ollama reload it.
         context_size = session["context_size"]
@@ -831,7 +831,7 @@ class Bot:
         async def update_settings(changes: dict[str, Any]) -> None:
             nonlocal server, model, context_size, keep_alive, reasoning
             logger.info(f"Call {pc_id}: settings changed: {sorted(changes)}")
-            moved = changes.get("ollama_server") or server
+            moved = changes.get("llm_server") or server
             if moved != server:
                 server = moved
                 logger.info(f"Call {pc_id}: the model is now on {server}")

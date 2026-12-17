@@ -541,11 +541,11 @@ startup.
 - `GET /api/models` lists the models grouped by server, in the configured order. A
   server that cannot be asked is listed with no models and the reason, so one server
   being down never hides the others' models. The servers are asked at the same time.
-- A session stores its model and the server it was picked from (`ollama_server`). A
-  session without one (from before this existed, or after a `PATCH` that sent a model
-  alone) or whose server is no longer configured is resolved when it is used: the first
-  server that lists its model, else the first server, whose "model not available"
-  error then explains.
+- A session stores its model and the server it was picked from (`llm_server`, named
+  `ollama_server` before migration 19). A session without one (from before this
+  existed, or after a `PATCH` that sent a model alone) or whose server is no longer
+  configured is resolved when it is used: the first server that lists its model, else
+  the first server, whose "model not available" error then explains.
 - A call's LLM requests, its warm-up and the summarising for memory all go to the
   session's server. Picking a model on another server mid-call moves the call there
   from the next turn: an `LLMServerFrame` queued ahead of the model change points
@@ -645,7 +645,7 @@ brings the other sections of this plan (Architecture, Storage, HTTP API, Web UI,
 Configuration, Repository layout, Packaging and deployment, Testing) up to date with
 what it built.
 
-1. **Groundwork** (in progress): this design; the LLM backend layer in `upstream.py` with the
+1. **Groundwork** (done): this design; the LLM backend layer in `upstream.py` with the
    Ollama code behind it (see LLM backends); the rename of `ollama_server` to
    `llm_server` (storage, API, page, tests, VM test, docs). No change in behaviour.
 2. **Server** (to do): the OpenRouter backend, configuration, storage, endpoints and
@@ -874,7 +874,7 @@ which providers that cache on their own benefit from.
 
 ### Storage
 
-- Migration 20 (phase 1) renames `sessions.ollama_server` to `llm_server`
+- Migration 19 (phase 1) renames `sessions.ollama_server` to `llm_server`
   (`ALTER TABLE ... RENAME COLUMN`); the API field is renamed with it.
 - Phase 2 adds `sessions.fast_provider INTEGER NOT NULL DEFAULT 1` ("Prefer the
   fastest provider", copied to new sessions like the other settings) and a table of
@@ -1010,7 +1010,7 @@ sessions (
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
   model         TEXT NOT NULL,
-  ollama_server TEXT,            -- name of the Ollama server of the model; NULL: find it
+  llm_server    TEXT,            -- name of the LLM server of the model; NULL: find it
   voice         TEXT NOT NULL,
   system_prompt TEXT NOT NULL,
   summary       TEXT NOT NULL DEFAULT '',
@@ -1220,7 +1220,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default` |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `llm_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default` |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -1242,7 +1242,7 @@ is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is
 one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 400,
 600, 800 and 1000, a `silence_timeout` that is not one of 0, 15, 30, 60, 120 and 300,
 a `reasoning` that is not one of `default`, `on` and `off`,
-an `stt_engine` that the server does not offer, an `ollama_server` that is
+an `stt_engine` that the server does not offer, an `llm_server` that is
 not configured, and a model or voice that the server or Chatterbox does not list; a
 model sent without a server is looked for on all of them, and one sent alone moves the
 current model to that server; a service that cannot be asked right now does not block

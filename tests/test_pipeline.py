@@ -724,7 +724,7 @@ async def test_a_model_on_another_server_takes_the_call_there_from_the_next_turn
 
         await eventually(answering)
         # Picked while a reply is being written: that reply stays on the old server.
-        changes = {"model": "model-b", "ollama_server": "cpu.example.lan:11434"}
+        changes = {"model": "model-b", "llm_server": "cpu.example.lan:11434"}
         await call.worker.queue_frames(settings_frames(changes))
         await asyncio.sleep(0.1)
         hold.set()
@@ -985,7 +985,7 @@ def test_settings_frames_only_for_changed_services():
     assert len(settings_frames({"model": "m", "system_prompt": "p"})) == 1
     assert len(settings_frames({"model": "m", "voice": "v"})) == 2
     # A new server goes ahead of the model, so no request pairs one with the other's.
-    frames = settings_frames({"model": "m", "ollama_server": "cpu.example.lan:11434"})
+    frames = settings_frames({"model": "m", "llm_server": "cpu.example.lan:11434"})
     assert [type(f).__name__ for f in frames] == ["LLMServerFrame", "LLMUpdateSettingsFrame"]
     assert frames[0].server == "cpu.example.lan:11434"
     # The context size goes to the LLM service with its other settings.

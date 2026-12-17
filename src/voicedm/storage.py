@@ -164,11 +164,16 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions ADD COLUMN silence_message TEXT;
     """,
+    # The server the session's model is on may now be any LLM server, not only an
+    # Ollama one, so its column is named for that. The names stored stay as they are.
+    """
+    ALTER TABLE sessions RENAME COLUMN ollama_server TO llm_server;
+    """,
 ]
 
 SESSION_FIELDS = (
     "model",
-    "ollama_server",
+    "llm_server",
     "voice",
     "system_prompt",
     "expressions",
@@ -299,7 +304,7 @@ class Storage:
         voice: str,
         system_prompt: str,
         expressions: bool,
-        ollama_server: str | None,
+        llm_server: str | None,
         context_size: int,
         keep_alive: int,
         vad_stop_ms: int,
@@ -313,7 +318,7 @@ class Storage:
     ) -> dict:
         stamp = now()
         cursor = self._conn.execute(
-            "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
+            "INSERT INTO sessions (created_at, updated_at, model, llm_server, voice,"
             " system_prompt, expressions, context_size, keep_alive, vad_stop_ms,"
             " stt_engine, silence_timeout, silence_message, reasoning, sound_tags,"
             " sound_tag_prompt, prompt_id)"
@@ -322,7 +327,7 @@ class Storage:
                 stamp,
                 stamp,
                 model,
-                ollama_server,
+                llm_server,
                 voice,
                 system_prompt,
                 int(expressions),
@@ -389,7 +394,7 @@ class Storage:
         system_prompt: str,
         *,
         expressions: bool = False,
-        ollama_server: str | None = None,
+        llm_server: str | None = None,
         context_size: int = DEFAULT_CONTEXT_SIZE,
         keep_alive: int = DEFAULT_KEEP_ALIVE,
         vad_stop_ms: int = DEFAULT_VAD_STOP_MS,
@@ -407,7 +412,7 @@ class Storage:
             voice,
             system_prompt,
             expressions,
-            ollama_server,
+            llm_server,
             context_size,
             keep_alive,
             vad_stop_ms,
@@ -421,7 +426,7 @@ class Storage:
         )
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
-        """Change some of model, Ollama server, voice, system prompt, expressions,
+        """Change some of model, LLM server, voice, system prompt, expressions,
         context size, keep-alive time, speech pause, speech recogniser, silence timer
         (how long, and the text the model gets), reasoning, sound tags (whether, and
         the instruction) and saved prompt id. None if no such session; IntegrityError

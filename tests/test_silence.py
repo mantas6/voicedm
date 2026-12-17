@@ -782,7 +782,7 @@ async def test_the_call_sends_the_sessions_message_and_follows_changes(store, mo
 
     monkeypatch.setattr(bot_module, "SilenceTimer", Recorded)
     session = await store.create_session(
-        "m", "v", "Be brief.", ollama_server="ollama.test", silence_timeout=30, silence_message=OWN
+        "m", "v", "Be brief.", llm_server="ollama.test", silence_timeout=30, silence_message=OWN
     )
     bot = Bot(Config(data_dir=store.path.parent))
     bot.whisper = FakeWhisper()

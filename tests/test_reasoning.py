@@ -464,7 +464,7 @@ async def test_the_call_s_model_gets_the_session_s_reasoning_and_its_changes(sto
     """The change goes the way a PATCH sends it (``ActiveCall.update_settings``),
     through the whole pipeline the bot builds to the LLM service. What Ollama
     refuses of it is told to the page as a notice."""
-    session = await store.create_session("m", "v", "p", ollama_server="ollama.test")
+    session = await store.create_session("m", "v", "p", llm_server="ollama.test")
     session = await store.update_session(session["id"], reasoning="off")
     bot = Bot(Config(data_dir=store.path.parent))
     bot.whisper = FakeWhisper()

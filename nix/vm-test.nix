@@ -128,7 +128,7 @@ pkgs.testers.runNixOSTest {
     with subtest("sessions are stored in the state directory"):
         created = send("POST", "/api/sessions", {})
         assert created["model"] == "stub-model:latest", created
-        assert created["ollama_server"] == "127.0.0.1:11434", created
+        assert created["llm_server"] == "127.0.0.1:11434", created
         assert created["voice"] == "stub-voice.wav", created
         assert created["context_size"] == 4096, created
         assert created["keep_alive"] == 7200, created
@@ -141,9 +141,9 @@ pkgs.testers.runNixOSTest {
         moved = send(
             "PATCH",
             f"/api/sessions/{created['id']}",
-            {"model": "second-model:latest", "ollama_server": "127.0.0.1:11435"},
+            {"model": "second-model:latest", "llm_server": "127.0.0.1:11435"},
         )
-        assert (moved["model"], moved["ollama_server"]) == (
+        assert (moved["model"], moved["llm_server"]) == (
             "second-model:latest", "127.0.0.1:11435"
         ), moved
         # The model the session left is unloaded from its server at once.

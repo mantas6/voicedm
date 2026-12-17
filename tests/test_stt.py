@@ -389,7 +389,7 @@ async def eventually(check) -> None:
     ("engine", "kind"), [("whisper", SharedWhisperSTTService), ("parakeet", ParakeetSTTService)]
 )
 async def test_a_call_starts_with_the_session_s_recogniser(store, monkeypatch, engine, kind):
-    session = await store.create_session("m", "v", "p", ollama_server="ollama.test")
+    session = await store.create_session("m", "v", "p", llm_server="ollama.test")
     session = await store.update_session(session["id"], stt_engine=engine)
     loader = loader_of(FakeParakeet())
     service, _, _, close = await prepare_call(store, session, CONFIG, loader, monkeypatch)
@@ -401,7 +401,7 @@ async def test_a_call_starts_with_the_session_s_recogniser(store, monkeypatch, e
 
 
 async def test_a_call_loads_parakeet_as_part_of_its_warm_up(store, monkeypatch, tmp_path):
-    session = await store.create_session("m", "v", "p", ollama_server="ollama.test")
+    session = await store.create_session("m", "v", "p", llm_server="ollama.test")
     session = await store.update_session(session["id"], stt_engine="parakeet")
     model = FakeParakeet()
     loader = loader_of(model)
@@ -423,7 +423,7 @@ async def test_a_call_loads_parakeet_as_part_of_its_warm_up(store, monkeypatch, 
 
 
 async def test_a_call_falls_back_to_whisper_with_a_notice(store, monkeypatch, tmp_path):
-    session = await store.create_session("m", "v", "p", ollama_server="ollama.test")
+    session = await store.create_session("m", "v", "p", llm_server="ollama.test")
     session = await store.update_session(session["id"], stt_engine="parakeet")
     loader = loader_of(error=RuntimeError("bad model file"))
     config = Config(**URLS, data_dir=tmp_path)
@@ -442,7 +442,7 @@ async def test_a_call_falls_back_to_whisper_with_a_notice(store, monkeypatch, tm
 
 
 async def test_a_parakeet_session_on_a_server_without_it_uses_whisper(store, monkeypatch):
-    session = await store.create_session("m", "v", "p", ollama_server="ollama.test")
+    session = await store.create_session("m", "v", "p", llm_server="ollama.test")
     session = await store.update_session(session["id"], stt_engine="parakeet")
     loader = loader_of(FakeParakeet())
     service, sent, connect, close = await prepare_call(
