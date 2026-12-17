@@ -496,15 +496,18 @@ def create_app(
         return session
 
     @app.get("/api/health")
-    async def health(request: Request) -> dict:
-        """Liveness, whether Ollama and Chatterbox answer, the running call, and the
-        speech recognisers this server runs.
+    async def health(request: Request, chatterbox: bool = False) -> dict:
+        """Liveness, whether Ollama answers, the running call, and the speech
+        recognisers this server runs.
 
         ``upstreams.ollama`` is true while at least one Ollama server answers;
-        ``ollama_servers`` has each server's answer, by name.
+        ``ollama_servers`` has each server's answer, by name. Whether Chatterbox
+        answers (``upstreams.chatterbox``) is only asked with ``?chatterbox=true``,
+        else it is null: the page polls this, and must not keep a voice server that
+        is stopped when left alone running.
         """
         call = {"session_id": slot.call.session_id} if slot.call else None
-        upstreams, servers = await upstreams_of(request).health()
+        upstreams, servers = await upstreams_of(request).health(chatterbox)
         return {
             "status": "ok",
             "upstreams": upstreams,

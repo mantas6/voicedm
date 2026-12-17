@@ -32,7 +32,7 @@ from pipecat.services.tts_service import TTSService
 
 from voicedm.expressions import with_sound_tags
 from voicedm.sound_tags import clean_tags
-from voicedm.upstream import CHATTERBOX, UpstreamError, error_detail, explain
+from voicedm.upstream import CHATTERBOX, NO_KEEP_ALIVE, UpstreamError, error_detail, explain
 
 SPEECH_PATH = "/v1/audio/speech"
 CHUNK_SECONDS = 0.2  # audio per yielded frame
@@ -143,9 +143,13 @@ class ChatterboxTTSService(TTSService):
             "response_format": "wav",
         }
         # httpx timeouts apply per phase; asyncio.timeout bounds the whole request.
+        # Each sentence has a connection of its own, closed once it is answered, so
+        # none is left open to the voice server once the call is over.
         try:
             async with asyncio.timeout(self._timeout):
-                response = await self._client.post(self._url, json=body, timeout=self._timeout)
+                response = await self._client.post(
+                    self._url, json=body, timeout=self._timeout, headers=NO_KEEP_ALIVE
+                )
         except TimeoutError as e:
             raise UpstreamError(f"timed out after {self._timeout:g}s", "timeout") from e
         except httpx.TimeoutException as e:

@@ -28,6 +28,12 @@ OLLAMA_UNLOAD_TIMEOUT = 10.0
 NO_LIMIT_AFTER = timedelta(days=3650)
 # A quoted name in an error message, such as a model's.
 QUOTED = re.compile(r'"[^"]*"')
+# Sent with every request to the voice server: it closes the connection once it has
+# answered, so voicedm keeps no connection to it open between requests. A voice
+# server that is started on demand and stopped after a while without connections (by
+# a socket proxy, say) can then stop once no call needs it; an idle connection kept
+# for the next request would count as one.
+NO_KEEP_ALIVE = {"Connection": "close"}
 
 
 def ollama_body(
@@ -217,11 +223,11 @@ class Upstreams:
                 raise UpstreamError(f"{method} {url}: invalid JSON: {e}") from e
         return None
 
-    async def _reachable(self, url: str) -> bool:
+    async def _reachable(self, url: str, **kwargs: Any) -> bool:
         timeout = HEALTH_TIMEOUT
         try:
             async with asyncio.timeout(timeout):
-                response = await self.client.get(url, timeout=timeout)
+                response = await self.client.get(url, timeout=timeout, **kwargs)
         except (httpx.HTTPError, TimeoutError):
             return False
         return response.is_success
@@ -230,19 +236,31 @@ class Upstreams:
         return await self._reachable(f"{self.ollama_url(server)}/api/tags")
 
     async def chatterbox_ok(self) -> bool:
-        return await self._reachable(f"{self.chatterbox_url}/v1/audio/voices")
+        url = f"{self.chatterbox_url}/v1/audio/voices"
+        return await self._reachable(url, headers=NO_KEEP_ALIVE)
 
     async def ollama_health(self) -> dict[str, bool]:
         """Whether each Ollama server answers, by name."""
         answers = await asyncio.gather(*(self.ollama_ok(name) for name in self.ollama))
         return dict(zip(self.ollama, answers, strict=True))
 
-    async def health(self) -> tuple[dict[str, bool], dict[str, bool]]:
+    async def health(
+        self, chatterbox: bool = False
+    ) -> tuple[dict[str, bool | None], dict[str, bool]]:
         """Which upstreams answer, and which Ollama servers, by name. ``ollama`` is
         true while at least one Ollama server answers: a session can then be moved to
-        a model there, while a call on a server that is down still fails."""
-        servers, chatterbox = await asyncio.gather(self.ollama_health(), self.chatterbox_ok())
-        return {"ollama": any(servers.values()), "chatterbox": chatterbox}, servers
+        a model there, while a call on a server that is down still fails.
+
+        Chatterbox is asked only with ``chatterbox``, else reported as None: the page
+        checks the health every half minute while it is open, and a voice server that
+        is stopped after a while without requests must not be kept running (or
+        started) by that.
+        """
+        if not chatterbox:
+            servers = await self.ollama_health()
+            return {"ollama": any(servers.values()), "chatterbox": None}, servers
+        servers, voice = await asyncio.gather(self.ollama_health(), self.chatterbox_ok())
+        return {"ollama": any(servers.values()), "chatterbox": voice}, servers
 
     async def installed_models(self, server: str | None = None) -> list[dict[str, Any]]:
         """The models installed on one Ollama server (``/api/tags``), in the order it
@@ -313,7 +331,7 @@ class Upstreams:
     async def list_voices(self) -> list[str]:
         """Voices offered by the Chatterbox server."""
         url = f"{self.chatterbox_url}/v1/audio/voices"
-        body = await self._request("GET", url, LIST_TIMEOUT)
+        body = await self._request("GET", url, LIST_TIMEOUT, headers=NO_KEEP_ALIVE)
         try:
             voices = body["voices"]
             return [v if isinstance(v, str) else v["name"] for v in voices]
@@ -440,7 +458,7 @@ class Upstreams:
         """Synthesize one word so a stopped TTS server starts and loads its model."""
         url = f"{self.chatterbox_url}/v1/audio/speech"
         body = {"model": "chatterbox", "input": WARMUP_TEXT, "voice": voice}
-        await self._request("POST", url, self.tts_timeout, json=body)
+        await self._request("POST", url, self.tts_timeout, json=body, headers=NO_KEEP_ALIVE)
 
     async def warm_up_model(
         self, model: str, server: str | None, *, context_size: int, keep_alive: int

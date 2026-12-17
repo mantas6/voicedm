@@ -106,7 +106,10 @@ const state = {
   modelFilter: "",
   // A model picked in the model screen and being saved: { sessionId, server, model }.
   modelPick: null,
-  voices: [],
+  // The voices Chatterbox offers; null until Settings is first opened. They are not
+  // asked for before: a voice server stopped while it is not needed would be started
+  // again just by opening the page.
+  voices: null,
   pc: null,
   mic: null,
   muted: false,
@@ -289,9 +292,7 @@ function setNotice(key, kind, text) {
 // Notices that say less than another one shown at the same time.
 const COVERED_BY = {
   models: ["ollama"],
-  voices: ["chatterbox"],
   busy: ["call"],
-  chatterbox: ["call-tts", "warmup", "call"],
 };
 
 function renderNotices() {
@@ -731,7 +732,8 @@ async function pickModel(option) {
 function renderSettings() {
   const s = state.session;
   renderModels(s);
-  fillSelect(els.voice, state.voices, s.voice, shortVoice);
+  // Before the voices are listed, the session's own stands alone, not marked as gone.
+  fillSelect(els.voice, state.voices ?? [s.voice], s.voice, shortVoice);
   els.contextSize.value = String(s.context_size);
   els.keepAlive.value = String(s.keep_alive);
   els.vadStop.value = String(s.vad_stop_ms);
@@ -913,7 +915,7 @@ function renderSettingsNotice() {
     const where = manyServers() ? `on ${listing.server}` : "in Ollama";
     missing.push(`model “${shortModel(s.model)}” is not installed ${where}`);
   }
-  if (state.voices.length && !state.voices.includes(s.voice)) {
+  if (state.voices?.length && !state.voices.includes(s.voice)) {
     missing.push(`voice “${shortVoice(s.voice)}” is not offered by Chatterbox`);
   }
   const text = missing.length
@@ -1188,6 +1190,8 @@ async function deleteChosenPrompt() {
 function openSettings() {
   closeDrawer();
   loadPrompts(); // they may have been changed on another device
+  // The only time the page asks Chatterbox anything by itself (see state.voices).
+  loadVoices();
   // An outcome from the last time the panel was open is old news, unless the
   // prompt typed then is still not stored.
   const unsaved = [state.promptDraft, soundTagText.draft, silenceText.draft].some(
@@ -2153,7 +2157,6 @@ async function refreshHealth() {
       ([name, up]) => up && !before.ollama_servers?.[name],
     );
     if (back) loadModels();
-    if (h.upstreams.chatterbox && !before.upstreams?.chatterbox) loadVoices();
   }
   renderAvailability();
   if (state.session) renderSttEngine(state.session);
@@ -2186,13 +2189,6 @@ function renderAvailability() {
     els.call.title = reason ?? mic ?? "";
   }
   setNotice("ollama", "error", inCall() ? null : reason);
-  setNotice(
-    "chatterbox",
-    "warn",
-    h?.status === "ok" && !h.upstreams.chatterbox
-      ? "The voice server (Chatterbox) is not answering. It may still be starting; calls can fail until it does."
-      : null,
-  );
   const elsewhere = h?.call && !inCall() ? h.call.session_id : null;
   setNotice(
     "busy",
@@ -2243,7 +2239,7 @@ async function loadVoices() {
     state.voices = await api("GET", "/api/voices");
     setNotice("voices", "error", state.voices.length ? null : "Chatterbox lists no voices.");
   } catch (err) {
-    state.voices = [];
+    state.voices = null; // not known, so none is marked as gone
     setNotice("voices", "warn", `Cannot list the voices: ${err.message}`);
   }
   if (state.session) renderSettings();
@@ -2419,7 +2415,7 @@ window.addEventListener("hashchange", () => {
 
 async function init() {
   renderAvailability();
-  await Promise.all([loadModels(), loadVoices(), loadPrompts(), refreshHealth()]);
+  await Promise.all([loadModels(), loadPrompts(), refreshHealth()]);
   try {
     await openSession(Number(location.hash.slice(1)));
     renderAvailability();

@@ -31,7 +31,12 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   [Installing on NixOS](#installing-on-nixos).
 - All settings are `VOICEDM_*` environment variables, listed in the Configuration
   section of the [plan](docs/plan.md). Check the upstreams with
-  `curl http://localhost:8780/api/health`.
+  `curl 'http://localhost:8780/api/health?chatterbox=true'` (without
+  `?chatterbox=true` the voice server is not asked: see below).
+- voicedm leaves the voice server alone outside calls: it keeps no connection open to
+  it and asks it nothing by itself (the page asks for its voices only when Settings is
+  opened). A voice server that is started on demand and stopped after a while without
+  connections can then stop once nobody is in a call, even with the page left open.
 - Several Ollama servers can be listed, separated by commas
   (`VOICEDM_OLLAMA_URL=http://gpu.example.lan:11434,http://localhost:11434`). The model
   screen then shows the models of one server or of all of them (servers are named by
@@ -122,7 +127,7 @@ Configuration section of the plan):
 VOICEDM_OLLAMA_URL=http://localhost:11434 \
 VOICEDM_CHATTERBOX_URL=http://localhost:8004 \
 uv run voicedm            # or: uv run python -m voicedm
-curl http://localhost:8780/api/health
+curl 'http://localhost:8780/api/health?chatterbox=true'
 ```
 
 Open the page, press **Call** and talk. During a call, **Type** sends a typed message

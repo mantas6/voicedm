@@ -49,6 +49,18 @@ External services, all reached over HTTP and configured by URL:
 | Ollama | `/api/chat` (streamed replies, and summaries), `/api/generate` (warm-up, unload), `/api/ps` (context size loaded, models to unload, which models are loaded), `/api/tags` (the models and their details) | Native API only: the OpenAI-compatible one ignores the context size. One or more servers (see Several Ollama servers). May run on CPU only; prompt prefix caching matters a lot (see Memory). |
 | Chatterbox TTS Server | `/v1/audio/speech`, `/v1/audio/voices` | OpenAI-style endpoint, but returns `wav`/`mp3`/`opus`, not raw PCM. May stop when idle, so the first request can take tens of seconds. |
 
+The voice server may be started on demand and stopped after a while without
+connections (by a socket proxy in front of it), to free its memory. So voicedm leaves
+it alone outside calls: every request to it asks it to close the connection once it
+has answered (`Connection: close`), so no kept-alive connection stays open between
+requests or after a call; and nothing asks it anything by itself. The health check
+the page polls does not ask it (only `/api/health?chatterbox=true` does), and the page
+asks for its voices only when Settings is opened. What still reaches it outside a
+call comes from a person: opening Settings, picking a voice (which is checked), and
+the first session when no default voice is configured. Ollama unloads models on its
+own timer whatever the connections, so its requests keep the usual kept-alive
+connections.
+
 Speech-to-text runs inside the voicedm process.
 
 ### Pipeline (Pipecat)
@@ -203,7 +215,8 @@ change them at any time:
   The speech recogniser is the exception: it applies from the next call.
 
 The model list comes from each Ollama server's `/api/tags` and the voice list from
-Chatterbox `/v1/audio/voices`. Both are proxied by the server so the browser only talks
+Chatterbox `/v1/audio/voices` (asked for when Settings is opened, see the voice server
+above). Both are proxied by the server so the browser only talks
 to voicedm. For each model the list has what `/api/tags` says that helps to choose
 one: its size on disk, its parameter size and quantisation (`details.parameter_size`,
 `details.quantization_level`), its family and its capabilities (a recent Ollama lists
@@ -725,7 +738,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `DELETE` | `/api/prompts/{id}` | Delete a saved prompt (204) |
 | `POST` | `/api/sessions/{id}/messages` | A message typed during a call: `{"text": ...}` goes to the call running on the session as the user's turn (see Typed messages); 204, 409 if no call runs on it, 422 for text that is empty after trimming or over 2000 characters |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
-| `GET` | `/api/health` | Liveness, plus reachability of Ollama and Chatterbox, and of each Ollama server, and the speech recognisers offered (`stt_engines`) |
+| `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, and the speech recognisers offered (`stt_engines`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null) |
 
 Only one call runs at a time. A second offer while a call is active gets HTTP 409 with
 `{"detail": {"message": ..., "session_id": ...}}`; the slot is claimed atomically and
@@ -909,8 +922,10 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   Scrolling lists and fields and selecting text still work.
 - Notices above the call controls for upstream problems and call errors: the page
   checks `/api/health` on load, every 30 s (10 s while the session's Ollama server is
-  down) and when it regains focus, and disables Call while that server is unreachable; it warns when Chatterbox
-  is not answering, when the session's model or voice is not installed, when a call
+  down) and when it regains focus, and disables Call while that server is unreachable
+  (the check does not ask the voice server: see the voice server under Architecture);
+  it warns when the voices cannot be listed (on opening Settings), when the session's
+  model or voice is not installed, when a call
   runs elsewhere (another tab or device), explains a missing or denied microphone, and
   says when the model got less context than the session asks for.
 - Screen kept on: while the page is visible it holds a screen wake lock

@@ -75,7 +75,7 @@ pkgs.testers.runNixOSTest {
     import json
 
     def get(path):
-        return json.loads(client.succeed(f"curl -sf http://server:8780{path}"))
+        return json.loads(client.succeed(f"curl -sf 'http://server:8780{path}'"))
 
     def send(method, path, body):
         return json.loads(client.succeed(
@@ -89,7 +89,9 @@ pkgs.testers.runNixOSTest {
     client.wait_for_unit("multi-user.target")
 
     with subtest("health reports the upstreams and each Ollama server"):
-        health = get("/api/health")
+        # The voice server is only asked when asked for: the page polls the health.
+        assert get("/api/health")["upstreams"] == {"ollama": True, "chatterbox": None}
+        health = get("/api/health?chatterbox=true")
         assert health == {
             "status": "ok",
             "upstreams": {"ollama": True, "chatterbox": True},

@@ -16,8 +16,9 @@ def client_for(handler) -> TestClient:
 
 
 def get_health(handler) -> dict:
+    """The health with the voice server checked too (the page never asks for that)."""
     with client_for(handler) as client:
-        response = client.get("/api/health")
+        response = client.get("/api/health", params={"chatterbox": "true"})
     assert response.status_code == 200
     return response.json()
 
@@ -42,6 +43,19 @@ def test_both_upstreams_up():
         "stt_engines": ["whisper", "parakeet"],
     }
     assert sorted(seen) == ["http://ollama.test/api/tags", "http://tts.test/v1/audio/voices"]
+
+
+def test_the_voice_server_is_only_checked_when_asked():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.host)
+        return httpx.Response(200, json={"models": []})
+
+    with client_for(handler) as client:
+        body = client.get("/api/health").json()
+    assert body["upstreams"] == {"ollama": True, "chatterbox": None}
+    assert seen == ["ollama.test"]
 
 
 def test_unreachable_upstreams_reported_down():
@@ -79,7 +93,7 @@ def test_slow_upstream_times_out(monkeypatch):
     async def check() -> dict[str, bool]:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             ups = upstream.Upstreams(CONFIG.ollama_servers, CONFIG.chatterbox_url, client)
-            upstreams, _ = await asyncio.wait_for(ups.health(), timeout=2)
+            upstreams, _ = await asyncio.wait_for(ups.health(chatterbox=True), timeout=2)
             return upstreams
 
     assert asyncio.run(check()) == {"ollama": True, "chatterbox": False}
@@ -99,7 +113,7 @@ def test_ollama_is_up_while_any_server_answers():
     app = create_app(config, transport=httpx.MockTransport(handler), bot=FakeBot())
     with TestClient(app) as client:
         body = client.get("/api/health").json()
-    assert body["upstreams"] == {"ollama": True, "chatterbox": True}
+    assert body["upstreams"] == {"ollama": True, "chatterbox": None}
     assert body["ollama_servers"] == {"gpu.test:11434": False, "cpu.test:11434": True}
 
 
