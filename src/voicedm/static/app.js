@@ -37,6 +37,7 @@ const els = {
   memory: $("memory"),
   refreshMemory: $("refresh-memory"),
   voice: $("voice"),
+  voiceNote: $("voice-note"),
   expressions: $("expressions"),
   soundTags: $("sound-tags"),
   soundTagField: $("sound-tag-field"),
@@ -111,6 +112,7 @@ const state = {
   // asked for before: a voice server stopped while it is not needed would be started
   // again just by opening the page.
   voices: null,
+  voicesError: null, // why the voices could not be listed, shown under the voice
   pc: null,
   mic: null,
   muted: false,
@@ -745,6 +747,7 @@ function renderSettings() {
   renderModels(s);
   // Before the voices are listed, the session's own stands alone, not marked as gone.
   fillSelect(els.voice, state.voices ?? [s.voice], s.voice, shortVoice);
+  els.voiceNote.textContent = state.voicesError ?? "";
   els.contextSize.value = String(s.context_size);
   els.keepAlive.value = String(s.keep_alive);
   els.vadStop.value = String(s.vad_stop_ms);
@@ -2380,13 +2383,15 @@ async function loadModels() {
   if (state.session) renderSettings();
 }
 
+// Shown in Settings, not among the page's notices: nothing asks again once Settings
+// is closed, so a notice would stay after the voice server is back.
 async function loadVoices() {
   try {
     state.voices = await api("GET", "/api/voices");
-    setNotice("voices", "error", state.voices.length ? null : "Chatterbox lists no voices.");
+    state.voicesError = state.voices.length ? null : "Chatterbox lists no voices.";
   } catch (err) {
     state.voices = null; // not known, so none is marked as gone
-    setNotice("voices", "warn", `Cannot list the voices: ${err.message}`);
+    state.voicesError = `Cannot list the voices: ${err.message}`;
   }
   if (state.session) renderSettings();
 }

@@ -383,6 +383,10 @@ body {
   color: var(--muted);
 }
 
+.size-row .voice-note {
+  color: var(--danger);
+}
+
 .settings-body .check {
   flex-direction: row;
   align-items: flex-start;

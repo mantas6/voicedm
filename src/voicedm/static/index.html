@@ -176,9 +176,13 @@
         </div>
         <div id="panel-speech" class="settings-body" role="tabpanel"
              aria-labelledby="tab-speech" hidden>
-          <label>Voice
-            <select id="voice"></select>
-          </label>
+          <div class="wide size-field">
+            <label for="voice">Voice</label>
+            <div class="size-row">
+              <select id="voice" aria-describedby="voice-note"></select>
+              <small id="voice-note" class="voice-note" role="status"></small>
+            </div>
+          </div>
           <div class="wide size-field">
             <label for="stt-engine">Speech recognition</label>
             <div class="size-row">

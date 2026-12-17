@@ -217,7 +217,9 @@ change them at any time:
 
 The model list comes from each Ollama server's `/api/tags` and the voice list from
 Chatterbox `/v1/audio/voices` (asked for when Settings is opened, see the voice server
-above). Both are proxied by the server so the browser only talks
+above; when it cannot be had, the reason is shown under the voice in Settings, not
+among the page's notices, which nothing would clear once Settings is closed). Both are
+proxied by the server so the browser only talks
 to voicedm. For each model the list has what `/api/tags` says that helps to choose
 one: its size on disk, its parameter size and quantisation (`details.parameter_size`,
 `details.quantization_level`), its family and its capabilities (a recent Ollama lists
@@ -1055,8 +1057,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   checks `/api/health` on load, every 30 s (10 s while the session's Ollama server is
   down) and when it regains focus, and disables Call while that server is unreachable
   (the check does not ask the voice server: see the voice server under Architecture);
-  it warns when the voices cannot be listed (on opening Settings), when the session's
-  model or voice is not installed, when a call
+  it warns when the session's model or voice is not installed, when a call
   runs elsewhere (another tab or device), explains a missing or denied microphone, and
   says when the model got less context than the session asks for.
 - Screen kept on: while the page is visible it holds a screen wake lock
