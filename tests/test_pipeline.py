@@ -15,6 +15,7 @@ import wave
 
 import httpx
 import pytest
+from fakes import OPENROUTER_KEY, OPENROUTER_MODELS, FakeOpenRouter
 from pipecat.frames.frames import (
     LLMTextFrame,
     OutputAudioRawFrame,
@@ -43,8 +44,10 @@ from voicedm.bot import (
     UserTextInput,
     settings_frames,
 )
+from voicedm.config import Secret
 from voicedm.llm import ThinkOption
 from voicedm.memory import SUMMARY_HEADER, CallMemory, MemoryLLMService, build_context
+from voicedm.openrouter import MemorySaved, OpenRouterBackend, parse_catalogue
 from voicedm.replies import context_aggregators
 from voicedm.sound_tags import DEFAULT_SOUND_TAG_PROMPT, spoken_system_prompt
 from voicedm.storage import Storage
@@ -53,6 +56,8 @@ from voicedm.unheard import SegmentTranscribedFrame, SpeechStopStrategy
 from voicedm.upstream import Upstreams
 
 TIMEOUT = 5.0
+OPENROUTER_TEST_URL = "http://openrouter.test/api/v1"
+OPENROUTER_CATALOGUE = parse_catalogue(OPENROUTER_MODELS)
 SERVERS = {
     "ollama.test": "http://ollama.test",
     "cpu.example.lan:11434": "http://cpu.example.lan:11434",
@@ -223,19 +228,33 @@ class Call:
         budget: int | None = None,
         tts_status: int = 200,
         tts_timeout: float = 2,
+        openrouter: FakeOpenRouter | None = None,
+        server: str = "ollama.test",
     ) -> None:
         self.tts_status = tts_status
         self.store = store
         self.session_id = session["id"]
         self.tts_requests: list[dict] = []
         self.ollama = FakeOllama(replies)
+        # OpenRouter, with the key stored, when the call is to have it.
+        self.openrouter = openrouter
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(self._route))
-        upstreams = Upstreams(SERVERS, "http://tts.test", self.http)
+        backends = []
+        if openrouter is not None:
+            self.openrouter_backend = OpenRouterBackend(
+                self.http,
+                Secret(OPENROUTER_KEY),
+                OPENROUTER_TEST_URL,
+                saved=MemorySaved(OPENROUTER_CATALOGUE.values()),
+            )
+            backends.append(self.openrouter_backend)
+        upstreams = Upstreams(SERVERS, "http://tts.test", self.http, backends=backends)
+        self.upstreams = upstreams
         self.notices: list[str] = []  # what the call told the page of the reasoning
         self.llm = MemoryLLMService(
             summary=session["summary"],
             upstreams=upstreams,
-            server="ollama.test",
+            server=server,
             settings=MemoryLLMService.Settings(
                 model=session["model"],
                 system_instruction=spoken_system_prompt(
@@ -244,6 +263,7 @@ class Call:
                 context_size=session["context_size"],
                 keep_alive=session["keep_alive"],
                 reasoning=session["reasoning"],
+                fast_provider=session["fast_provider"],
             ),
             think=ThinkOption(notify=self.notices.append),
         )
@@ -317,7 +337,11 @@ class Call:
         self.reports: list[tuple[str, str]] = []
         self.gave_up: list[str] = []
         errors = ErrorReporter(
-            self.llm, self.tts, lambda s, m: self.reports.append((s, m)), self.gave_up.append
+            self.llm,
+            self.tts,
+            lambda s, m: self.reports.append((s, m)),
+            self.gave_up.append,
+            llm_service=lambda: upstreams.service(self.llm.server),  # as the bot does
         )
 
         @self.worker.event_handler("on_pipeline_error")
@@ -334,7 +358,10 @@ class Call:
     async def _no_summary(previous: str, messages: list[dict]) -> str:
         raise AssertionError("no fold expected")
 
-    def _route(self, request: httpx.Request) -> httpx.Response:
+    async def _route(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "openrouter.test":
+            assert self.openrouter is not None
+            return await self.openrouter(request)
         if request.url.path == "/api/chat":
             return self.ollama(request)
         return self._tts(request)
@@ -792,12 +819,13 @@ async def test_thinking_is_neither_spoken_nor_stored(store, reasoning):
     [
         (
             httpx.Response(404, json={"error": "model 'model-a' not found"}),
-            "The model “model-a” is not available on the language model server (Ollama). "
-            "Pick another in Settings.",
+            # Named by its server, as the bot names it with several configured.
+            "The model “model-a” is not available on the language model server (Ollama) "
+            "at ollama.test. Pick another in Settings.",
         ),
         (
             ["Half a", RuntimeError("out of memory")],
-            "The language model server (Ollama) reported an error: out of memory",
+            "The language model server (Ollama) at ollama.test reported an error: out of memory",
         ),
     ],
 )

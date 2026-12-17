@@ -74,7 +74,7 @@ from voicedm.stt import (
 )
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.unheard import SpeechStopStrategy
-from voicedm.upstream import OLLAMA, UpstreamError, Upstreams, explain
+from voicedm.upstream import OLLAMA, WARM_UP, UpstreamError, Upstreams, explain
 
 if TYPE_CHECKING:
     from faster_whisper import WhisperModel
@@ -447,6 +447,8 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
         llm["keep_alive"] = changes["keep_alive"]
     if "reasoning" in changes:
         llm["reasoning"] = changes["reasoning"]
+    if "fast_provider" in changes:
+        llm["fast_provider"] = changes["fast_provider"]
     if llm:
         frames.append(LLMUpdateSettingsFrame(delta=ChatLLMService.Settings(**llm)))
     if "voice" in changes:
@@ -601,6 +603,9 @@ class Bot:
         # Whether the model is asked to reason (Ollama's ``think``); a change applies
         # from the next reply, and never reloads the model.
         reasoning = session["reasoning"]
+        # Whether a server that picks among providers (OpenRouter) is asked for the
+        # one that answers first; for replies and summaries alike.
+        fast_provider = session["fast_provider"]
         # What the system prompt of the replies is made of: the session's prompt and,
         # when the model is asked for sound tags, the instruction for them. Kept whole,
         # so a change to one of them puts it together again.
@@ -685,6 +690,7 @@ class Bot:
                 context_size=context_size,
                 keep_alive=keep_alive,
                 reasoning=reasoning,
+                fast_provider=fast_provider,
             ),
             think=think,
         )
@@ -726,6 +732,7 @@ class Bot:
             lambda: keep_alive,
             lambda: reasoning,
             think,
+            lambda: fast_provider,
         )
 
         def memory_news(message: dict) -> None:
@@ -832,7 +839,7 @@ class Bot:
             await worker.cancel(reason=reason)
 
         async def update_settings(changes: dict[str, Any]) -> None:
-            nonlocal server, model, context_size, keep_alive, reasoning
+            nonlocal server, model, context_size, keep_alive, reasoning, fast_provider
             logger.info(f"Call {pc_id}: settings changed: {sorted(changes)}")
             moved = changes.get("llm_server") or server
             if moved != server:
@@ -842,6 +849,7 @@ class Bot:
             context_size = changes.get("context_size", context_size)
             keep_alive = changes.get("keep_alive", keep_alive)
             reasoning = changes.get("reasoning", reasoning)
+            fast_provider = changes.get("fast_provider", fast_provider)
             if changes.keys() & prompt.keys():
                 prompt.update((name, changes[name]) for name in PROMPT_FIELDS if name in changes)
                 changes = {**changes, **prompt}
@@ -861,9 +869,15 @@ class Bot:
                 # model; a new model is a fresh start.
                 await llm.set_usable(True)
             if "model" in changes or "context_size" in changes:
-                # Load the model (again, with the new size) now rather than on the
-                # next turn.
-                background(warm_up({"ollama": model}))
+                if upstreams.can(server, WARM_UP):
+                    # Load the model (again, with the new size) now rather than on
+                    # the next turn.
+                    background(warm_up({"ollama": model}))
+                else:
+                    # Nothing to load (OpenRouter), so nothing for the page to wait
+                    # for: only what the model takes is checked, and a missing key
+                    # is said at once.
+                    background(check_unloaded(model))
 
         async def warm_up(targets: dict[str, str]) -> None:
             """Warm the upstreams in ``targets`` (name -> model or voice), telling the
@@ -894,6 +908,18 @@ class Bot:
             logger.info(f"Warm-up finished in {time.monotonic() - started:.1f}s: {result}")
             send({"type": "warmup", "state": "done", **result, "errors": errors})
 
+        async def check_unloaded(name: str) -> None:
+            error = await warm_up_model(name)
+            if error:
+                send(
+                    {
+                        "type": "warmup",
+                        "state": "done",
+                        "ollama": False,
+                        "errors": {"ollama": error},
+                    }
+                )
+
         async def warm_up_model(name: str) -> str | None:
             """Load the model with the call's context size, then see what size it got."""
             where, size = server, context_size
@@ -905,16 +931,19 @@ class Bot:
             return error
 
         async def check_loaded_context(name: str, where: str, size: int) -> None:
-            """Ollama gives a model no more context than it was made for. The memory
-            budget then follows the size the model really got, and the page says so."""
-            loaded = await upstreams.loaded_context(name, where)
+            """Ollama gives a model no more context than it was made for, and an
+            OpenRouter model takes no more than its ``context_length``. The memory
+            budget then follows the smaller size, and the page says so."""
+            loaded = await upstreams.context_limit(name, where)
             if loaded is None:
                 return
+            loaded = min(loaded, size)  # OpenRouter's is the most it takes
             llm.note_loaded_context(name, size, loaded)
             message = None
             if loaded < size:
+                done = "was loaded with" if upstreams.can(where, WARM_UP) else "takes at most"
                 logger.warning(
-                    f"Call {pc_id}: {name} was loaded with {loaded} tokens of context, "
+                    f"Call {pc_id}: {name} {done} {loaded} tokens of context, "
                     f"not the {size} asked for; the memory budget follows {loaded}"
                 )
                 message = (
