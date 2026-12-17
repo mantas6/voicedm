@@ -1022,7 +1022,11 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   reduced motion). When the answer's first text comes, or the request ends, it
   settles to "Reasoned 212 words" ("1 word" for one) in small muted type above the
   reply's text, and stays there for the rest of the call. A reply without reasoning,
-  or with none that has a word, shows nothing. An interrupted reply settles to the
+  or with none that has a word, shows nothing. A reply that goes on after speech
+  without words counts on from the count it had: "Reasoning… 52 words" again while the
+  rest is reasoned for, then the sum for the whole reply. A request cut off before it
+  wrote anything adds nothing, and if the model starts the reply over, only its new
+  count stays. An interrupted reply settles to the
   count it had, or goes with its bubble if nothing of it was spoken; a count for a
   reply already finished is dropped, and a new request starts from none. The
   transcript is a polite live region, so the changing count is hidden from screen

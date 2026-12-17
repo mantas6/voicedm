@@ -1581,13 +1581,17 @@ function botReply() {
     const pending = el("span", "pending");
     node.querySelector(".body").after(pending);
     // `reasoned`: the words the model has reasoned for this reply (null: none so
-    // far); `settled`: the answer has started or the reply has ended.
+    // far), `reasonedBefore` those of its parts before it went on (see
+    // `resumeBotReply`); `answered`: the request under way has written text;
+    // `settled`: the answer has started or the reply has ended.
     live.bot = {
       node,
       generated: "",
       spoken: "",
       llmActive: false,
       reasoned: null,
+      reasonedBefore: 0,
+      answered: false,
       settled: false,
     };
     live.user = null;
@@ -1613,7 +1617,14 @@ function resumeBotReply() {
   reply.before = reply.spoken;
   reply.generated = `${reply.spoken} `;
   reply.llmActive = false;
+  // What the model reasons for the rest adds to the count of the reply so far. A
+  // request cut off before it wrote anything left nothing in the reply, so its
+  // reasoning does not count.
+  if (reply.answered) reply.reasonedBefore = reply.reasoned ?? 0;
+  else if (reply.reasoned !== null) reply.reasoned = reply.reasonedBefore || null;
+  reply.answered = false;
   live.bot = reply;
+  renderReasoning(reply);
   renderBotReply(reply);
 }
 
@@ -1783,13 +1794,18 @@ function onServerMessage(call, event) {
     case "bot-llm-text": {
       const reply = botReply();
       reply.generated += data.text ?? "";
+      if ((data.text ?? "").trim()) reply.answered = true;
       if (reply.before !== undefined && reply.before !== null) {
         const over = startedOver(reply);
         if (over !== null) {
-          // Started over: the new text takes the place of the old.
+          // Started over: the new text takes the place of the old, and only what
+          // the model reasoned for it counts.
           if (over) {
             reply.generated = reply.generated.slice(reply.before.length);
             reply.spoken = "";
+            if (reply.reasoned !== null) reply.reasoned -= reply.reasonedBefore;
+            reply.reasonedBefore = 0;
+            renderReasoning(reply);
           }
           reply.before = null;
         }
@@ -1928,10 +1944,12 @@ function onAppMessage(call, data) {
       break;
     case "reasoning": {
       // How many words the reply being written has reasoned so far. One for a reply
-      // already finished (an interrupted one) is dropped.
+      // already finished (an interrupted one) is dropped. The rest of a reply that
+      // went on counts up again until its text starts, from the count so far.
       const reply = state.live.bot;
       if (!reply) break;
-      reply.reasoned = data.words ?? 0;
+      reply.reasoned = reply.reasonedBefore + (data.words ?? 0);
+      if (!reply.answered) reply.settled = false;
       renderReasoning(reply);
       break;
     }
