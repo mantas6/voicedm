@@ -76,6 +76,55 @@ const els = {
   messageNote: $("message-note"),
   sendMessage: $("send-message"),
   closeMessage: $("close-message"),
+  callCost: $("call-cost"),
+  modelCloud: $("model-cloud"),
+  modelKey: $("model-key"),
+  keepAliveField: $("keep-alive-field"),
+  contextHint: $("context-hint"),
+  reasoningHint: $("reasoning-hint"),
+  fastProviderField: $("fast-provider-field"),
+  fastProvider: $("fast-provider"),
+  modelBody: document.querySelector("#model-dialog .model-body"),
+  modelOrNote: $("model-or-note"),
+  editSaved: $("edit-saved"),
+  savedEdit: $("saved-edit"),
+  savedEditList: $("saved-edit-list"),
+  openKeyFromModels: $("open-key-from-models"),
+  openCatalogue: $("open-catalogue"),
+  catalogueDialog: $("catalogue-dialog"),
+  closeCatalogue: $("close-catalogue"),
+  catalogueKeyText: $("catalogue-key-text"),
+  openKeyFromCatalogue: $("open-key-from-catalogue"),
+  catalogueSearch: $("catalogue-search"),
+  catalogueFilters: $("catalogue-filters"),
+  catalogueFiltersSummary: $("catalogue-filters-summary"),
+  filterFree: $("filter-free"),
+  filterReasons: $("filter-reasons"),
+  filterOff: $("filter-off"),
+  filterSaved: $("filter-saved"),
+  filterPrice: $("filter-price"),
+  filterContext: $("filter-context"),
+  catalogueSort: $("catalogue-sort"),
+  catalogueCount: $("catalogue-count"),
+  refreshCatalogue: $("refresh-catalogue"),
+  catalogueBody: $("catalogue-body"),
+  catalogueProblem: $("catalogue-problem"),
+  catalogueProblemText: $("catalogue-problem-text"),
+  catalogueProblemAction: $("catalogue-problem-action"),
+  catalogueList: $("catalogue-list"),
+  keyDialog: $("key-dialog"),
+  closeKey: $("close-key"),
+  keyPurpose: $("key-purpose"),
+  keyStateTitle: $("key-state-title"),
+  keyCheck: $("key-check"),
+  keyStoredActions: $("key-stored-actions"),
+  checkKey: $("check-key"),
+  removeKey: $("remove-key"),
+  keyForm: $("key-form"),
+  keyLabel: $("key-label"),
+  keyInput: $("key-input"),
+  storeKey: $("store-key"),
+  keyNote: $("key-note"),
 };
 
 // Pause after "bot stopped speaking" before showing "Listening": the server reports
@@ -166,6 +215,31 @@ const state = {
   // the prompt field for one of its buttons saves the prompt, and shows "Saved.".
   pressing: false,
   sending: false, // a typed message is on its way to the server
+  // -- OpenRouter --
+  // The saved OpenRouter models, key or not (/api/openrouter/saved; the database
+  // alone, nothing is asked of OpenRouter): as /api/models lists them once a key is
+  // stored.
+  saved: [],
+  savedEditing: false, // the model screen lists the saved models with Remove buttons
+  // What the server says of the key: { set, hint, check } (check only after a person
+  // opened the key's dialog or pressed Check again); null until first asked.
+  key: null,
+  keyChecking: false,
+  keyBusy: false, // storing or removing it
+  // A model "Use now" was pressed for while no key was stored: it is used once one is.
+  keyPurpose: null,
+  // OpenRouter's catalogue as /api/openrouter/catalogue gave it: { models,
+  // fetched_at, stale, error }; null until the catalogue view first loads it.
+  catalogue: null,
+  catalogueLoading: false,
+  catalogueError: null, // why it could not be had at all
+  catalogueRequest: 0,
+  catalogueRows: new Map(), // model id -> its row, made once per catalogue read
+  catalogueBusy: new Set(), // ids whose save or unsave is on its way
+  catalogueNote: null, // { text, error } after an action in the catalogue
+  // What the current call has cost on OpenRouter: { cost, replies }; null while no
+  // reply of it reported a cost (Ollama replies never do).
+  callCost: null,
 };
 
 // -- helpers --
@@ -203,6 +277,88 @@ function shortModel(name) {
 
 function shortVoice(name) {
   return name.replace(/\.(wav|mp3|flac|ogg)$/i, "");
+}
+
+// -- OpenRouter: amounts, sizes and reasoning as the page writes them --
+
+// The LLM server OpenRouter is, by the fixed name the API gives it. What is shown
+// for a server is decided by its `kind` and `can` (see `serverKind`); the name is
+// needed only for a session whose model is on OpenRouter while no key is stored,
+// when /api/models does not list it.
+const OPENROUTER = "openrouter";
+
+// The names of the Reasoning setting's values (config.REASONING_LABELS).
+const REASONING_LABELS = {
+  default: "Model default",
+  on: "On",
+  off: "Off",
+  max: "Max",
+  xhigh: "Extra high",
+  high: "High",
+  medium: "Medium",
+  low: "Low",
+  minimal: "Minimal",
+};
+
+// US dollars, with enough digits that a small amount is not "$0.00": two decimals
+// from a dollar up, four from a cent, else two significant digits ($0.0000052).
+function money(amount) {
+  if (amount === 0) return "$0";
+  const size = Math.abs(amount);
+  let text;
+  if (size >= 1) text = amount.toFixed(2);
+  else if (size >= 0.01) text = amount.toFixed(4).replace(/(\.\d\d\d*?)0+$/, "$1");
+  else {
+    const decimals = Math.min(12, Math.ceil(-Math.log10(size)) + 1);
+    text = amount.toFixed(decimals).replace(/0+$/, "");
+  }
+  return `$${text}`;
+}
+
+// A price per million tokens: "free", or an amount.
+function pricePerMillion(price) {
+  if (price === null || price === undefined) return null;
+  return price === 0 ? "free" : money(price);
+}
+
+// "$0.30 in, $1.20 out per 1M tokens"; "Free"; null when not known.
+function priceLabel(model) {
+  const input = pricePerMillion(model.prompt_price);
+  const output = pricePerMillion(model.completion_price);
+  if (input === null || output === null) return null;
+  if (model.prompt_price === 0 && model.completion_price === 0) return "Free";
+  return `${input} in, ${output} out per 1M tokens`;
+}
+
+// Tokens of context as "128k" or "1M": a power of two is counted in 1024s (131072
+// is 128k, 1048576 is 1M), any other size in 1000s (128000 is 128k too).
+function tokensLabel(tokens) {
+  if (!tokens) return null;
+  const binary = (tokens & (tokens - 1)) === 0;
+  const k = tokens / (binary ? 1024 : 1000);
+  if (k < 1000) return `${Number(k.toFixed(1))}k`;
+  return `${Number((tokens / (binary ? 1024 ** 2 : 1e6)).toFixed(2))}M`;
+}
+
+// A model's reasoning in a few words, from the `reasoning` the server describes it
+// with (null: it does not reason): its levels, lowest to highest, "on / off", or
+// "always on".
+function reasoningBadge(reasoning) {
+  if (!reasoning) return null;
+  const levels = reasoning.efforts.map((e) => REASONING_LABELS[e] ?? e);
+  let text;
+  if (levels.length > 1) text = `Reasoning ${levels.at(-1)} to ${levels[0]}`;
+  else if (levels.length === 1) text = `Reasoning ${levels[0]}`;
+  else text = reasoning.mandatory ? "Reasoning always on" : "Reasoning on / off";
+  if (levels.length && reasoning.mandatory) text += ", always on";
+  return text;
+}
+
+// A date and time from the server (ISO, UTC) in the reader's own time.
+function localTime(iso) {
+  const when = new Date(iso);
+  if (Number.isNaN(when.getTime())) return iso;
+  return when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
 function relativeTime(iso) {
@@ -293,8 +449,9 @@ function setWarming(pending) {
 
 // -- notices: upstream problems and call errors, shown above the call controls --
 
-function setNotice(key, kind, text) {
-  if (text) state.notices.set(key, { kind, text });
+// `action`, if given, is a button in the notice: { label, run }.
+function setNotice(key, kind, text, action = null) {
+  if (text) state.notices.set(key, { kind, text, action });
   else state.notices.delete(key);
   renderNotices();
 }
@@ -308,7 +465,7 @@ const COVERED_BY = {
 function renderNotices() {
   els.notices.replaceChildren();
   const shown = new Set();
-  for (const [key, { kind, text }] of state.notices) {
+  for (const [key, { kind, text, action }] of state.notices) {
     const covered = (COVERED_BY[key] ?? []).some((other) => state.notices.has(other));
     if (covered || shown.has(text)) continue;
     shown.add(text);
@@ -317,7 +474,14 @@ function renderNotices() {
     close.type = "button";
     close.setAttribute("aria-label", "Dismiss");
     close.addEventListener("click", () => setNotice(key));
-    item.append(el("p", null, text), close);
+    const words = el("p", null, text);
+    if (action) {
+      const button = el("button", "link-button", action.label);
+      button.type = "button";
+      button.addEventListener("click", action.run);
+      words.append(" ", button);
+    }
+    item.append(words, close);
     els.notices.append(item);
   }
 }
@@ -364,6 +528,10 @@ async function loadSessions() {
 
 async function selectSession(id) {
   const session = await api("GET", `/api/sessions/${id}`);
+  if (state.session?.id !== id && !inCall()) {
+    state.callCost = null;
+    renderCallCost();
+  }
   state.session = session;
   state.promptChoice = { sessionId: session.id, id: session.prompt_id };
   history.replaceState(null, "", `#${session.id}`);
@@ -414,7 +582,8 @@ async function newSession() {
 
 // -- settings --
 
-// The Ollama servers as /api/models listed them.
+// The LLM servers as /api/models listed them (Ollama servers, then OpenRouter while
+// a key is stored).
 function servers() {
   return state.models.map((entry) => entry.server);
 }
@@ -427,6 +596,42 @@ function modelsOf(server) {
   return state.models.find((entry) => entry.server === server) ?? null;
 }
 
+// What kind of LLM server `name` is ("ollama" or "openrouter") and what it can do
+// (`can`: "warm_up", "unload", "memory", "loaded_context", "health"), as
+// /api/models says. A session's server that is not listed now is OpenRouter without
+// a key (see OPENROUTER), or an Ollama server that is gone.
+function serverKind(name) {
+  return modelsOf(name)?.kind ?? (name === OPENROUTER ? "openrouter" : "ollama");
+}
+
+function serverCan(name, capability) {
+  const listing = modelsOf(name);
+  if (listing) return listing.can.includes(capability);
+  return serverKind(name) === "ollama";
+}
+
+function isOpenRouter(name) {
+  return serverKind(name) === "openrouter";
+}
+
+// Whether an OpenRouter key is stored, as last heard (the key's own answer, else
+// the health check).
+function keyStored() {
+  return state.key?.set ?? state.health?.openrouter_key ?? false;
+}
+
+// What is known of a model: its server's listing, else (for OpenRouter) the saved
+// models, else the catalogue read in the catalogue view; null if nothing is.
+function modelInfo(server, name) {
+  const listed = modelsOf(server)?.models.find((m) => m.name === name);
+  if (listed) return listed;
+  if (!isOpenRouter(server)) return null;
+  const saved = state.saved.find((m) => m.name === name);
+  if (saved) return saved;
+  const entry = state.catalogue?.models.find((m) => m.id === name);
+  return entry ? { ...entry, name: entry.id, title: entry.name, unsaved: true } : null;
+}
+
 // Whether a server's listing has the model called `name`.
 function hasModel(listing, name) {
   return listing.models.some((m) => m.name === name);
@@ -437,6 +642,8 @@ function hasModel(listing, name) {
 function sessionServer(session) {
   const names = servers();
   if (names.includes(session.llm_server)) return session.llm_server;
+  // OpenRouter while no key is stored: the session keeps it, the call cannot start.
+  if (session.llm_server === OPENROUTER) return OPENROUTER;
   const listing = state.models.find((entry) => hasModel(entry, session.model));
   return listing?.server ?? names[0] ?? session.llm_server ?? null;
 }
@@ -454,6 +661,7 @@ function splitServer(name) {
 // apart, so there is no label.
 function serverLabel(name) {
   if (!manyServers() || !name) return null;
+  if (isOpenRouter(name)) return "OpenRouter";
   const host = splitServer(name).host;
   const same = (other) => splitServer(other).host.toLowerCase() === host.toLowerCase();
   return servers().filter(same).length > 1 ? name : host;
@@ -491,12 +699,29 @@ function modelNameNodes(name) {
   return source ? [el("span", "model-source", source), short] : [short];
 }
 
-// What helps to choose a model, in short parts ("12B", "Q4_K_M", "7.3 GB"); what the
-// server did not say is left out.
-function modelFacts(model) {
+// A server as the Model tab names it: its label, or "OpenRouter" alone.
+function serverName(name) {
+  return serverLabel(name) ?? (isOpenRouter(name) ? "OpenRouter" : name);
+}
+
+// What helps to choose a model, in short parts: for an Ollama model "12B", "Q4_K_M",
+// "7.3 GB"; for an OpenRouter one its context and price. What the server did not
+// say is left out.
+function modelFacts(model, server) {
   if (!model) return [];
+  if (isOpenRouter(server)) {
+    if (model.known === false) return ["details not read yet"];
+    const context = tokensLabel(model.context_length);
+    return [context ? `${context} context` : null, priceLabel(model)].filter(Boolean);
+  }
   const size = model.size ? gigabytes(model.size) : null;
   return [model.parameter_size, model.quantization_level, size].filter(Boolean);
+}
+
+// The name a model is listed under: an OpenRouter model's display name ("Vendor:
+// Model"), else its name without the registry part.
+function listedName(model) {
+  return model.title ?? shortModel(model.name);
 }
 
 // The model and server the Model tab shows: a model picked in the model screen while
@@ -511,17 +736,23 @@ function shownModel(s) {
 function renderModels(s) {
   const { server, name } = shownModel(s);
   const listing = modelsOf(server);
-  const model = listing?.models.find((m) => m.name === name) ?? null;
+  const openrouter = isOpenRouter(server);
+  const model = openrouter ? modelInfo(server, name) : (listing?.models.find((m) => m.name === name) ?? null);
   els.modelName.replaceChildren(...modelNameNodes(name));
-  const parts = [server ? (serverLabel(server) ?? server) : null, ...modelFacts(model)];
+  const parts = [server ? serverName(server) : null, ...modelFacts(model, server)];
   if (model?.loaded) parts.push("loaded");
   els.modelWhere.replaceChildren(parts.filter(Boolean).join(" · "));
   let problem = null;
-  if (listing?.error) problem = "Its server cannot be reached right now.";
+  if (openrouter) {
+    if (!keyStored()) problem = "No OpenRouter key is stored, so this model cannot answer.";
+    else if (model?.offered === false) problem = "OpenRouter no longer lists this model. Pick another.";
+  } else if (listing?.error) problem = "Its server cannot be reached right now.";
   else if (listing && !model) {
     problem = `Not available ${manyServers() ? `on ${server}` : "in Ollama"}. Pick another.`;
   }
   if (problem) els.modelWhere.append(el("span", "model-missing", problem));
+  els.modelCloud.hidden = !openrouter;
+  els.modelKey.textContent = keyStored() ? "OpenRouter key" : "Add an OpenRouter key";
   if (els.modelDialog.open) renderModelScreen();
 }
 
@@ -532,6 +763,7 @@ function renderModels(s) {
 function openModels() {
   if (!state.session) return;
   state.modelFilter = manyServers() ? (sessionServer(state.session) ?? "") : "";
+  state.savedEditing = false;
   renderModelScreen({ reveal: true });
   els.modelDialog.showModal();
   const option = activeOption();
@@ -542,6 +774,7 @@ function openModels() {
   // Models come and go and are loaded and unloaded: ask again, showing the last
   // list until the answer comes.
   loadModels();
+  loadKey();
 }
 
 function modelOptions() {
@@ -572,8 +805,7 @@ function revealOption(option, block) {
 }
 
 function modelsByName(models) {
-  const order = (a, b) =>
-    shortModel(a.name).localeCompare(shortModel(b.name), undefined, { numeric: true });
+  const order = (a, b) => listedName(a).localeCompare(listedName(b), undefined, { numeric: true });
   return [...models].sort(order);
 }
 
@@ -588,19 +820,24 @@ function modelOption(server, model, current, withServer) {
   option.setAttribute("aria-selected", String(current));
   option.tabIndex = -1;
   option.dataset.key = modelKey(server, model.name);
+  option.dataset.label = listedName(model).toLowerCase();
   const check = el("span", "model-check");
   check.setAttribute("aria-hidden", "true");
   check.innerHTML = CHECK_ICON;
-  const facts = [withServer ? serverLabel(server) : null, ...modelFacts(model)].filter(Boolean);
+  const facts = [withServer ? serverLabel(server) : null, ...modelFacts(model, server)].filter(Boolean);
   const marks = [];
   if (current) marks.push(["current", "current"]);
   if (model.loaded) marks.push(["loaded", "loaded"]);
   // Its server lists it as able to reason, or a call saw it reason all the same.
-  if (model.capabilities.includes("thinking") || model.reasoned) {
+  if (model.reasoning?.mandatory) marks.push(["reasoning", "always reasons"]);
+  else if (model.capabilities?.includes("thinking") || model.reasoning || model.reasoned) {
     marks.push(["reasoning", "reasoning"]);
   }
+  if (model.offered === false) marks.push(["gone", "no longer offered"]);
+  if (model.unsaved) marks.push(["unsaved", "not saved"]);
   const name = el("span", "model-name");
-  name.append(...modelNameNodes(model.name));
+  if (model.title) name.append(model.title);
+  else name.append(...modelNameNodes(model.name));
   const text = el("span", "model-text");
   text.append(name);
   if (facts.length || marks.length) {
@@ -611,7 +848,8 @@ function modelOption(server, model, current, withServer) {
   }
   option.append(check, text);
   // Read as one line, with pauses between the parts.
-  option.setAttribute("aria-label", [model.name, ...facts, ...marks.map((m) => m[1])].join(", "));
+  const spoken = model.title ?? model.name;
+  option.setAttribute("aria-label", [spoken, ...facts, ...marks.map((m) => m[1])].join(", "));
   return option;
 }
 
@@ -625,9 +863,13 @@ function modelProblems(shown, many) {
       : "Checking the servers…";
     problems.push(el("p", `model-problem${state.modelsError ? " error" : ""}`, text));
   }
-  for (const { server, models, error } of shown) {
+  for (const { server, models, error, kind } of shown) {
     if (error) {
       problems.push(el("p", "model-problem error", error));
+    } else if (!models.length && kind === "openrouter") {
+      problems.push(
+        el("p", "model-problem", "No OpenRouter models are saved yet. Browse OpenRouter models and save the ones you want here."),
+      );
     } else if (!models.length) {
       const text = many ? `${serverLabel(server)} has no models installed.` : "Ollama has no models installed.";
       problems.push(el("p", "model-problem", text));
@@ -644,7 +886,7 @@ function renderModelScreen({ reveal = false } = {}) {
   if (!s) return;
   const many = manyServers();
   if (!many || !modelsOf(state.modelFilter)) state.modelFilter = "";
-  els.modelFilter.hidden = !many;
+  els.modelFilter.hidden = !many || state.savedEditing;
   els.modelServer.replaceChildren(
     new Option("All servers", ""),
     ...state.models.map(({ server, error }) => {
@@ -653,8 +895,18 @@ function renderModelScreen({ reveal = false } = {}) {
     }),
   );
   els.modelServer.value = state.modelFilter;
-  const shown = state.modelFilter ? [modelsOf(state.modelFilter)] : state.models;
-  els.modelProblems.replaceChildren(...modelProblems(shown, many));
+  const listed = state.modelFilter ? [modelsOf(state.modelFilter)] : state.models;
+  let shown = listed;
+  // The session's OpenRouter model is listed with the saved ones even when it is
+  // not saved ("Use now" in the catalogue does not save it).
+  const own = shownModel(s);
+  const ownListing = modelsOf(own.server);
+  if (ownListing && ownListing.kind === "openrouter" && !hasModel(ownListing, own.name)) {
+    const info = modelInfo(own.server, own.name) ?? { name: own.name, capabilities: [] };
+    const extra = { ...ownListing, models: [...ownListing.models, { ...info, unsaved: true }] };
+    shown = shown.map((entry) => (entry === ownListing ? extra : entry));
+  }
+  els.modelProblems.replaceChildren(...modelProblems(listed, many));
 
   const scroller = els.modelList.parentElement;
   const top = scroller.scrollTop;
@@ -671,7 +923,10 @@ function renderModelScreen({ reveal = false } = {}) {
     }),
   );
   els.modelList.replaceChildren(...options);
-  els.modelList.hidden = !options.length;
+  els.modelList.hidden = !options.length || state.savedEditing;
+  els.modelProblems.hidden = state.savedEditing;
+  renderSavedEdit();
+  renderModelFoot();
   const byKey = (key) => options.find((option) => option.dataset.key === key);
   const next = (reveal ? null : byKey(before)) ?? byKey(current) ?? options[0];
   if (next) next.tabIndex = 0;
@@ -716,7 +971,7 @@ function modelListKey(event) {
     // A first letter looks from the next model on, so pressing it again goes on.
     const from = typeahead.text.length === 1 ? at + 1 : at;
     const match = [...options.slice(from), ...options.slice(0, from)].find((o) =>
-      shortModel(JSON.parse(o.dataset.key)[1]).toLowerCase().startsWith(typeahead.text),
+      o.dataset.label.startsWith(typeahead.text),
     );
     if (match) {
       event.preventDefault();
@@ -748,12 +1003,11 @@ function renderSettings() {
   // Before the voices are listed, the session's own stands alone, not marked as gone.
   fillSelect(els.voice, state.voices ?? [s.voice], s.voice, shortVoice);
   els.voiceNote.textContent = state.voicesError ?? "";
-  els.contextSize.value = String(s.context_size);
+  renderModelSettings(s);
   els.keepAlive.value = String(s.keep_alive);
   els.vadStop.value = String(s.vad_stop_ms);
   renderSttEngine(s);
   els.silenceTimeout.value = String(s.silence_timeout);
-  els.reasoning.value = s.reasoning;
   els.expressions.checked = s.expressions;
   els.soundTags.checked = s.sound_tags;
   soundTagText.show(s);
@@ -768,6 +1022,68 @@ function renderSettings() {
   // The session's Ollama server decides whether a call can start; it changes with
   // the session, the model picked, and once the model lists are known.
   renderAvailability();
+}
+
+// The hints of the Model tab as the page has them, for an Ollama model.
+const CONTEXT_HINT = els.contextHint.textContent;
+const REASONING_HINT = els.reasoningHint.textContent;
+
+// The model's own settings in the Model tab, by what its server is and can do: the
+// context sizes it takes, keep-alive (only where the server keeps models loaded),
+// the Reasoning choices it offers, and "Prefer the fastest provider" (OpenRouter).
+function renderModelSettings(s) {
+  const server = sessionServer(s);
+  const model = modelInfo(server, s.model);
+  const openrouter = isOpenRouter(server);
+  // Sizes above what the model takes are not offered; the session's own stays.
+  const most = openrouter ? model?.context_length : null;
+  for (const option of els.contextSize.options) {
+    const size = Number(option.value);
+    const over = Boolean(most) && size > most && size !== s.context_size;
+    option.disabled = over;
+    option.hidden = over;
+    option.textContent = `${tokensLabel(size)}${most && size > most ? " (more than the model takes)" : ""}`;
+  }
+  els.contextSize.value = String(s.context_size);
+  els.contextHint.textContent = serverCan(server, "loaded_context")
+    ? CONTEXT_HINT
+    : `How much of the conversation is sent with each reply${most ? `; this model takes at most ${tokensLabel(most)} tokens` : ""}. More costs more per reply.`;
+  els.keepAliveField.hidden = !serverCan(server, "unload");
+  renderReasoningChoices(s, model, openrouter);
+  els.fastProviderField.hidden = !openrouter;
+  els.fastProvider.checked = s.fast_provider;
+}
+
+// The Reasoning choices come from the model: "Model default (high)", then its levels
+// and Off where it allows; for an Ollama model Model default, On and Off. A value the
+// session has that the model does not offer stays listed, marked.
+function renderReasoningChoices(s, model, openrouter) {
+  const choices = model?.reasoning_choices ?? (openrouter
+    ? ["default", "max", "xhigh", "high", "medium", "low", "minimal", "on", "off"]
+    : ["default", "on", "off"]);
+  const all = choices.includes(s.reasoning) ? choices : [...choices, s.reasoning];
+  const inBrackets = model?.reasoning_default;
+  els.reasoning.replaceChildren(
+    ...all.map((value) => {
+      let label = REASONING_LABELS[value] ?? value;
+      if (value === "default" && inBrackets) {
+        label += ` (${(REASONING_LABELS[inBrackets] ?? inBrackets).toLowerCase()})`;
+      }
+      if (!choices.includes(value)) label += " (not offered by this model)";
+      return new Option(label, value);
+    }),
+  );
+  els.reasoning.value = s.reasoning;
+  let hint = REASONING_HINT;
+  if (openrouter) {
+    const levels = model?.reasoning?.efforts?.length > 0;
+    hint =
+      choices.length > 1
+        ? `${levels ? "Higher effort" : "Reasoning"} starts the answer later and costs more. OpenRouter bills the reasoning although it is never spoken.`
+        : "This model does not reason.";
+    if (model?.reasoning?.mandatory) hint += " This model always reasons, so Off is not offered.";
+  }
+  els.reasoningHint.textContent = hint;
 }
 
 // The speech recognisers this server runs (from the health check); the session's own
@@ -925,7 +1241,8 @@ function renderSettingsNotice() {
   const s = state.session;
   const missing = [];
   const listing = modelsOf(sessionServer(s));
-  if (listing && !listing.error && listing.models.length && !hasModel(listing, s.model)) {
+  const ollama = listing?.kind !== "openrouter";
+  if (ollama && listing && !listing.error && listing.models.length && !hasModel(listing, s.model)) {
     const where = manyServers() ? `on ${listing.server}` : "in Ollama";
     missing.push(`model “${shortModel(s.model)}” is not installed ${where}`);
   }
@@ -975,14 +1292,16 @@ async function patchSession(changes) {
     const updated = await api("PATCH", `/api/sessions/${id}`, changes);
     if (state.session.id !== id) return true;
     // Keep the live transcript; take the settings from the server.
-    const { messages, ...fields } = updated;
+    const { messages, notice, ...fields } = updated;
     Object.assign(state.session, fields);
     if (!inCall()) state.session.messages = messages;
     let when = "from the next turn";
     if ("stt_engine" in changes) when = "from the next call";
     if ("silence_timeout" in changes) when = "now";
     if ("silence_message" in changes) when = "the next time you say nothing";
-    setSettingsNote(inCall() ? `Saved; applies ${when}.` : "Saved.");
+    const saved = inCall() ? `Saved; applies ${when}.` : "Saved.";
+    // The new model does not take the session's Reasoning, which is back to default.
+    setSettingsNote(updated.notice?.message ? `${saved} ${updated.notice.message}` : saved);
     renderSettings();
     await loadSessions().catch(() => {});
     return true;
@@ -1953,6 +2272,10 @@ function onAppMessage(call, data) {
       renderReasoning(reply);
       break;
     }
+    case "usage":
+      // What a reply cost on OpenRouter (Ollama replies send none).
+      addCallCost(data);
+      break;
     case "notice":
       // Something about the call worth knowing, such as a model that got less
       // context than asked for; a notice without a message is withdrawn.
@@ -2012,6 +2335,8 @@ async function call() {
   }
   els.call.disabled = true;
   resetCompaction();
+  state.callCost = null;
+  renderCallCost();
   setCallState("connecting");
   state.live = newLive();
   state.call = { sessionId: state.session.id, pcId: null };
@@ -2228,6 +2553,7 @@ function endCall(message = "Call ended", stateName = "idle") {
   els.remote.srcObject = null;
   setCallState(stateName, message);
   renderCallControls();
+  renderCallCost();
   if (call && state.session) {
     // Replace the live transcript with what the server stored.
     const id = state.session.id;
@@ -2342,19 +2668,21 @@ function sessionServerUp(h) {
 }
 
 function openrouterKeyMissing(h) {
-  return state.session?.llm_server === "openrouter" && h.openrouter_key === false;
+  return Boolean(state.session) && isOpenRouter(sessionServer(state.session)) && h.openrouter_key === false;
 }
 
 function renderAvailability() {
   const h = state.health;
   const mic = micUnavailable();
   let reason = null;
+  let action = null;
   if (!h) {
     reason = null;
   } else if (h.status !== "ok") {
     reason = "The voicedm server is not reachable.";
   } else if (openrouterKeyMissing(h)) {
-    reason = "No OpenRouter key is stored, so a call on this OpenRouter model cannot start. Add one in Settings, or pick another model.";
+    reason = "No OpenRouter key is stored, so a call on this OpenRouter model cannot start. Add one, or pick another model in Settings.";
+    action = { label: "Add a key", run: () => openKey() };
   } else if (!sessionServerUp(h)) {
     const server = manyServers() && state.session ? ` at ${sessionServer(state.session)}` : "";
     reason = `The language model server (Ollama)${server} is not reachable, so a call cannot start. Checking again every few seconds.`;
@@ -2363,7 +2691,7 @@ function renderAvailability() {
     els.call.disabled = Boolean(reason || mic);
     els.call.title = reason ?? mic ?? "";
   }
-  setNotice("ollama", "error", inCall() ? null : reason);
+  setNotice("ollama", "error", inCall() ? null : reason, action);
   const elsewhere = h?.call && !inCall() ? h.call.session_id : null;
   setNotice(
     "busy",
@@ -2381,7 +2709,7 @@ async function loadModels() {
   state.modelsLoading = true;
   renderModelStatus();
   try {
-    const models = await api("GET", "/api/models");
+    const [models] = await Promise.all([api("GET", "/api/models"), loadSaved()]);
     if (request !== state.modelsRequest) return;
     state.models = models;
     state.modelsError = null;
@@ -2391,7 +2719,8 @@ async function loadModels() {
       const why = state.models.map((entry) => entry.error).join(" ");
       setNotice("models", "warn", `Cannot list the models: ${why}`);
     } else {
-      const none = answered.every((entry) => !entry.models.length);
+      const ollama = answered.filter((entry) => entry.kind !== "openrouter");
+      const none = ollama.length > 0 && ollama.every((entry) => !entry.models.length);
       setNotice(
         "models",
         "error",
@@ -2409,6 +2738,35 @@ async function loadModels() {
   if (state.session) renderSettings();
 }
 
+// The saved OpenRouter models, key or not; from voicedm's database alone.
+async function loadSaved() {
+  try {
+    state.saved = await api("GET", "/api/openrouter/saved");
+  } catch {
+    // Kept as they were; the model screen still lists what /api/models gives.
+  }
+}
+
+// Whether a key is stored and its hint, from voicedm alone (OpenRouter is asked
+// only with `check`, when a person opens the key's dialog or presses Check again).
+async function loadKey({ check = false } = {}) {
+  if (check) {
+    state.keyChecking = true;
+    renderKey();
+  }
+  try {
+    state.key = await api("GET", `/api/openrouter/key${check ? "?check=true" : ""}`);
+  } catch (err) {
+    if (check) setKeyNote(`Cannot check the key: ${err.message}`, true);
+  } finally {
+    state.keyChecking = false;
+  }
+  renderKey();
+  renderCatalogueKey();
+  if (els.modelDialog.open) renderModelFoot();
+  if (state.session) renderModels(state.session);
+}
+
 // Shown in Settings, not among the page's notices: nothing asks again once Settings
 // is closed, so a notice would stay after the voice server is back.
 async function loadVoices() {
@@ -2420,6 +2778,516 @@ async function loadVoices() {
     state.voicesError = `Cannot list the voices: ${err.message}`;
   }
   if (state.session) renderSettings();
+}
+
+// -- OpenRouter in the model screen: the way to the catalogue and the key, and the
+// saved models with Remove buttons --
+
+// The foot of the model screen: "Browse OpenRouter models" always (the one way in
+// for a setup without OpenRouter), the key's button once there is something to use
+// it for, "Edit saved" while models are saved, and a line on what to do next.
+function renderModelFoot() {
+  const stored = keyStored();
+  const count = state.saved.length;
+  let note = "";
+  if (!stored && count) {
+    note = `${count === 1 ? "1 saved OpenRouter model is" : `${count} saved OpenRouter models are`} not listed, as no OpenRouter key is stored. Add a key to use ${count === 1 ? "it" : "them"}.`;
+  }
+  els.modelOrNote.textContent = state.savedEditing ? "" : note;
+  els.openKeyFromModels.hidden = !(stored || count) || state.savedEditing;
+  els.openKeyFromModels.textContent = stored ? "OpenRouter key" : "Add a key";
+  els.editSaved.hidden = !count && !state.savedEditing;
+  els.editSaved.textContent = state.savedEditing ? "Done editing" : "Edit saved";
+  els.editSaved.setAttribute("aria-pressed", String(state.savedEditing));
+  els.openCatalogue.hidden = state.savedEditing;
+}
+
+function renderSavedEdit() {
+  els.savedEdit.hidden = !state.savedEditing;
+  if (!state.savedEditing) return;
+  const focused = els.savedEditList.contains(document.activeElement)
+    ? document.activeElement.dataset.id
+    : null;
+  const rows = state.saved.map((model) => {
+    const item = el("li", "saved-edit-item");
+    const text = el("span", "model-text");
+    text.append(el("span", "model-name", model.title ?? model.name));
+    text.append(el("span", "model-facts", model.name));
+    const remove = el("button", "button small danger", "Remove");
+    remove.type = "button";
+    remove.dataset.id = model.name;
+    remove.setAttribute("aria-label", `Remove ${model.title ?? model.name} from the saved models`);
+    remove.disabled = state.catalogueBusy.has(model.name);
+    remove.addEventListener("click", () => removeSaved(model.name));
+    item.append(text, remove);
+    return item;
+  });
+  els.savedEditList.replaceChildren(...rows);
+  if (!rows.length) els.savedEditList.append(el("li", "model-problem", "No models are saved."));
+  if (focused) {
+    const again = els.savedEditList.querySelector(`[data-id="${CSS.escape(focused)}"]`);
+    (again ?? els.editSaved).focus();
+  }
+}
+
+function toggleSavedEdit() {
+  state.savedEditing = !state.savedEditing;
+  renderModelScreen({ reveal: !state.savedEditing });
+  if (!state.savedEditing) (activeOption() ?? els.editSaved).focus();
+}
+
+// The focus goes to the next model's Remove button (or the one before), so a
+// keyboard user can go on removing.
+async function removeSaved(id) {
+  const at = state.saved.findIndex((m) => m.name === id);
+  await setSaved(id, false);
+  if (!state.saved.length && state.savedEditing) {
+    toggleSavedEdit();
+    return;
+  }
+  const buttons = [...els.savedEditList.querySelectorAll("button")];
+  (buttons[Math.min(at, buttons.length - 1)] ?? els.editSaved).focus();
+}
+
+// Save a model of the catalogue for the model screen, or take it off. One request
+// at a time per model; the screens show the outcome.
+async function setSaved(id, save) {
+  if (state.catalogueBusy.has(id)) return false;
+  state.catalogueBusy.add(id);
+  renderCatalogueRow(id);
+  if (els.modelDialog.open) renderSavedEdit();
+  const name = catalogueName(id);
+  let ok = true;
+  try {
+    await api(save ? "PUT" : "DELETE", `/api/openrouter/saved/${modelPath(id)}`);
+    setCatalogueNote(save ? `Saved “${name}” for the model screen.` : `Took “${name}” off the model screen.`);
+  } catch (err) {
+    // Unsaving one that is not saved any more (from another page) is done all the same.
+    ok = !save && err.status === 404;
+    if (!ok) setCatalogueNote(`${save ? "Not saved" : "Not removed"}: ${err.message}`, true);
+  }
+  state.catalogueBusy.delete(id);
+  const model = state.catalogue?.models.find((m) => m.id === id);
+  if (model && ok) model.saved = save;
+  await loadModels();
+  renderCatalogueRow(id);
+  if (els.catalogueDialog.open) renderCatalogue();
+  return ok;
+}
+
+// A model id in a path: each part percent-encoded (ids hold ":" and "~"), the "/"
+// kept, as the server takes the id with its slash.
+function modelPath(id) {
+  return id.split("/").map(encodeURIComponent).join("/");
+}
+
+function catalogueName(id) {
+  return (
+    state.catalogue?.models.find((m) => m.id === id)?.name ??
+    state.saved.find((m) => m.name === id)?.title ??
+    id
+  );
+}
+
+// -- the OpenRouter catalogue: every model OpenRouter lists for a chat in text, to
+// search, filter, sort, save for the model screen or use now --
+
+// Where the person was when they opened it, to go back there after "Use now".
+let catalogueOpener = null;
+
+function openCatalogue() {
+  catalogueOpener = document.activeElement;
+  state.catalogueNote = null;
+  // Filters are tucked away on a phone, shown on a wider screen.
+  els.catalogueFilters.open = window.matchMedia("(min-width: 721px)").matches;
+  els.catalogueDialog.showModal();
+  // Saved or used elsewhere since the rows were made.
+  for (const [id, entry] of state.catalogueRows) {
+    entry.model.saved = state.saved.some((m) => m.name === id);
+    renderCatalogueRow(id);
+  }
+  renderCatalogue();
+  renderCatalogueKey();
+  els.catalogueSearch.focus();
+  // voicedm reads it from OpenRouter only when its copy is an hour old.
+  loadCatalogue();
+  loadKey();
+}
+
+async function loadCatalogue({ refresh = false } = {}) {
+  const request = ++state.catalogueRequest;
+  state.catalogueLoading = true;
+  renderCatalogue();
+  try {
+    const catalogue = await api("GET", `/api/openrouter/catalogue${refresh ? "?refresh=true" : ""}`);
+    if (request !== state.catalogueRequest) return;
+    state.catalogue = catalogue;
+    state.catalogueError = null;
+    buildCatalogueRows();
+  } catch (err) {
+    if (request !== state.catalogueRequest) return;
+    state.catalogueError = err.message;
+  }
+  state.catalogueLoading = false;
+  renderCatalogue();
+}
+
+const STAR_ICON =
+  '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 16.9l-5.2 2.8 1-5.9-4.3-4.1 5.9-.8z" ' +
+  'stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>';
+
+// The rows are made once per reading of the catalogue and kept: a search or filter
+// only picks and orders them, so typing stays smooth with a few hundred models.
+function buildCatalogueRows() {
+  state.catalogueRows = new Map();
+  for (const model of state.catalogue.models) {
+    const row = el("li", "catalogue-row");
+    const text = el("div", "catalogue-text");
+    const name = el("span", "catalogue-name", model.name);
+    const id = el("span", "catalogue-id", model.id);
+    const facts = el("span", "model-facts");
+    const context = tokensLabel(model.context_length);
+    const parts = [model.provider, context ? `${context} context` : null, priceLabel(model)];
+    facts.append(el("span", null, parts.filter(Boolean).join(" · ")));
+    const badge = reasoningBadge(model.reasoning);
+    if (badge) facts.append(el("span", "model-mark reasoning", badge));
+    const current = el("span", "model-mark current", "current");
+    facts.append(current);
+    text.append(name, id, facts);
+    const actions = el("div", "catalogue-actions");
+    const star = el("button", "star-button");
+    star.type = "button";
+    star.innerHTML = STAR_ICON;
+    star.append(el("span", "visually-hidden", `Save ${model.name}`));
+    star.addEventListener("click", () => setSaved(model.id, !model.saved));
+    const use = el("button", "button small use-button", "Use now");
+    use.type = "button";
+    use.setAttribute("aria-label", `Use ${model.name} now`);
+    use.addEventListener("click", () => useNow(model));
+    actions.append(star, use);
+    row.append(text, actions);
+    const search = `${model.name} ${model.id} ${model.provider ?? ""}`.toLowerCase();
+    state.catalogueRows.set(model.id, { row, model, star, use, current, search });
+    renderCatalogueRow(model.id);
+  }
+}
+
+function sessionOnModel(id) {
+  const s = state.session;
+  return Boolean(s) && s.model === id && sessionServer(s) === OPENROUTER;
+}
+
+function renderCatalogueRow(id) {
+  const entry = state.catalogueRows.get(id);
+  if (!entry) return;
+  const { model, star, use, current } = entry;
+  star.setAttribute("aria-pressed", String(model.saved));
+  star.classList.toggle("saved", model.saved);
+  star.title = model.saved ? "Saved for the model screen; press to take it off" : "Save for the model screen";
+  star.disabled = state.catalogueBusy.has(id);
+  const inUse = sessionOnModel(id);
+  current.hidden = !inUse;
+  use.disabled = inUse;
+}
+
+// The catalogue's filters, as set now.
+function catalogueFilters() {
+  return {
+    text: els.catalogueSearch.value.trim().toLowerCase(),
+    free: els.filterFree.checked,
+    reasons: els.filterReasons.checked,
+    off: els.filterOff.checked,
+    saved: els.filterSaved.checked,
+    price: els.filterPrice.value === "" ? null : Number(els.filterPrice.value),
+    context: els.filterContext.value === "" ? null : Number(els.filterContext.value),
+    sort: els.catalogueSort.value,
+  };
+}
+
+function catalogueMatches(entry, f) {
+  const m = entry.model;
+  if (f.text && !f.text.split(/\s+/).every((word) => entry.search.includes(word))) return false;
+  if (f.free && !m.free) return false;
+  if (f.reasons && !m.reasoning) return false;
+  if (f.off && !m.reasoning_choices.includes("off")) return false;
+  if (f.saved && !m.saved) return false;
+  if (f.price !== null && (m.completion_price === null || m.completion_price > f.price)) return false;
+  if (f.context !== null && (m.context_length ?? 0) < f.context) return false;
+  return true;
+}
+
+const CATALOGUE_ORDER = {
+  // Output price first, as replies are mostly what is paid for; unknown prices last.
+  price: (a, b) =>
+    (a.completion_price ?? Infinity) - (b.completion_price ?? Infinity) ||
+    (a.prompt_price ?? Infinity) - (b.prompt_price ?? Infinity),
+  context: (a, b) => (b.context_length ?? 0) - (a.context_length ?? 0),
+  newest: (a, b) => (b.created ?? 0) - (a.created ?? 0),
+  name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }),
+};
+
+function renderCatalogue() {
+  const catalogue = state.catalogue;
+  const f = catalogueFilters();
+  const active = [f.free, f.reasons, f.off, f.saved, f.price !== null, f.context !== null].filter(Boolean).length;
+  els.catalogueFiltersSummary.textContent = active ? `Filters and order (${active} on)` : "Filters and order";
+  els.refreshCatalogue.disabled = state.catalogueLoading;
+  let problem = null;
+  let action = null;
+  if (!catalogue && state.catalogueLoading) {
+    problem = "Loading the models from OpenRouter…";
+  } else if (!catalogue && state.catalogueError) {
+    problem = `Cannot load the models: ${state.catalogueError}`;
+    action = ["Try again", () => loadCatalogue({ refresh: true })];
+  }
+  let shown = [];
+  if (catalogue) {
+    const order = CATALOGUE_ORDER[f.sort] ?? CATALOGUE_ORDER.price;
+    shown = [...state.catalogueRows.values()]
+      .filter((entry) => catalogueMatches(entry, f))
+      .sort((a, b) => order(a.model, b.model) || a.model.name.localeCompare(b.model.name));
+    if (!shown.length) {
+      problem = "No model matches the search and filters.";
+      action = ["Clear search and filters", clearCatalogueFilters];
+    }
+  }
+  els.catalogueProblem.hidden = !problem;
+  els.catalogueProblem.classList.toggle("error", Boolean(state.catalogueError && !catalogue));
+  els.catalogueProblemText.textContent = problem ?? "";
+  els.catalogueProblemAction.hidden = !action;
+  if (action) {
+    els.catalogueProblemAction.textContent = action[0];
+    els.catalogueProblemAction.onclick = action[1];
+  }
+  els.catalogueList.replaceChildren(...shown.map((entry) => entry.row));
+  renderCatalogueCount(shown.length);
+}
+
+// The line above the list: how many are shown, how old the list is, and a stale
+// copy's reason, or the outcome of the last action.
+function renderCatalogueCount(count) {
+  const catalogue = state.catalogue;
+  const note = state.catalogueNote;
+  els.catalogueCount.classList.toggle("error", Boolean(note?.error || catalogue?.stale));
+  if (note) {
+    els.catalogueCount.textContent = note.text;
+  } else if (!catalogue) {
+    els.catalogueCount.textContent = state.catalogueLoading ? "Loading…" : "";
+  } else {
+    const total = catalogue.models.length;
+    const shown = count === total ? `${total} models` : `${count} of ${total} models`;
+    const read = catalogue.fetched_at ? ` · list read ${relativeTime(catalogue.fetched_at)}` : "";
+    const stale = catalogue.stale
+      ? `. This list is old, as OpenRouter could not be asked again: ${catalogue.error ?? "no reason was given."}`
+      : "";
+    els.catalogueCount.textContent = state.catalogueLoading ? `${shown} · checking…` : `${shown}${read}${stale}`;
+  }
+}
+
+function setCatalogueNote(text, error = false) {
+  state.catalogueNote = text ? { text, error } : null;
+  if (els.catalogueDialog.open) renderCatalogue();
+  else if (els.modelDialog.open) els.modelOrNote.textContent = text ?? "";
+}
+
+function clearCatalogueFilters() {
+  els.catalogueSearch.value = "";
+  for (const box of [els.filterFree, els.filterReasons, els.filterOff, els.filterSaved]) box.checked = false;
+  els.filterPrice.value = "";
+  els.filterContext.value = "";
+  renderCatalogue();
+  els.catalogueSearch.focus();
+}
+
+// A search is applied a moment after the typing pauses, so each key stays quick.
+let catalogueSearchTimer = null;
+function searchCatalogue() {
+  clearTimeout(catalogueSearchTimer);
+  catalogueSearchTimer = setTimeout(() => {
+    state.catalogueNote = null;
+    renderCatalogue();
+  }, 120);
+}
+
+function renderCatalogueKey() {
+  const stored = keyStored();
+  const hint = state.key?.hint;
+  if (stored) els.catalogueKeyText.replaceChildren(...keyNodes("An OpenRouter key", hint));
+  else els.catalogueKeyText.textContent = "No OpenRouter key is stored. Browsing and saving need none; using a model does.";
+  els.openKeyFromCatalogue.textContent = stored ? "Key and credit" : "Add a key";
+}
+
+// "Use now": the session's model becomes this one, at once, and the screens close
+// back to where the person was. Without a key, the key's dialog opens first and the
+// model is used once a key is stored.
+async function useNow(model) {
+  if (!state.session) return;
+  if (!keyStored()) {
+    openKey({ purpose: model });
+    return;
+  }
+  const s = state.session;
+  const pick = { sessionId: s.id, server: OPENROUTER, model: model.id };
+  state.modelPick = pick;
+  setCatalogueNote(`Switching to “${model.name}”…`);
+  const ok = await patchSession({ model: model.id, llm_server: OPENROUTER });
+  if (state.modelPick === pick) state.modelPick = null;
+  if (state.session) renderModels(state.session);
+  if (!ok) {
+    setCatalogueNote(els.settingsNote.textContent || "Not saved.", true);
+    return;
+  }
+  state.catalogueNote = null;
+  els.catalogueDialog.close();
+  if (els.modelDialog.open) els.modelDialog.close();
+  else catalogueOpener?.focus?.();
+}
+
+// -- the OpenRouter key: a setting of the whole app, in a dialog of its own, opened
+// from the model screen, the catalogue, the Model tab and the notice of a session
+// that cannot call without one --
+
+let keyOpener = null;
+
+function openKey({ purpose = null } = {}) {
+  keyOpener = document.activeElement;
+  state.keyPurpose = purpose;
+  setKeyNote(null);
+  els.keyInput.value = "";
+  renderKey();
+  els.keyDialog.showModal();
+  els.keyInput.focus();
+  // A person opened the place that shows the credit: the one time it is asked.
+  loadKey({ check: true });
+}
+
+// "A key ending in …7e2d is stored.", the hint kept on one line.
+function keyNodes(start, hint) {
+  return hint ? [`${start} ending in `, el("span", "nowrap", hint), " is stored."] : [`${start} is stored.`];
+}
+
+function setKeyNote(text, error = false) {
+  els.keyNote.textContent = text ?? "";
+  els.keyNote.classList.toggle("error", error);
+}
+
+// What the check of the key said, in plain words.
+function keyCheckText(check) {
+  if (!check) return { text: "", error: false };
+  if (check.valid === false) return { text: check.error, error: true };
+  if (!check.checked) return { text: check.error, error: true };
+  const parts = ["It works."];
+  if (check.limit_remaining !== null && check.limit_remaining !== undefined) {
+    const of = check.limit !== null ? ` of ${money(check.limit)}` : "";
+    const reset = check.limit_reset ? `, renewed ${check.limit_reset}` : "";
+    parts.push(`Credit left: ${money(check.limit_remaining)}${of}${reset}.`);
+  } else if (check.limit === null) {
+    parts.push("The key has no spending limit.");
+  }
+  if (check.usage !== null && check.usage !== undefined) parts.push(`Spent with it so far: ${money(check.usage)}.`);
+  if (check.is_free_tier) parts.push("It is a free-tier key.");
+  if (check.expires_at) parts.push(`It expires on ${localTime(check.expires_at)}.`);
+  return { text: parts.join(" "), error: false };
+}
+
+function renderKey() {
+  const key = state.key;
+  const stored = keyStored();
+  const purpose = state.keyPurpose;
+  els.keyPurpose.hidden = !purpose;
+  if (purpose) els.keyPurpose.textContent = `To use “${purpose.name}”, add an OpenRouter key first. The model is used as soon as the key is stored.`;
+  if (stored) els.keyStateTitle.replaceChildren(...keyNodes("A key", key?.hint));
+  else els.keyStateTitle.textContent = "No key is stored.";
+  const { text, error } = state.keyChecking
+    ? { text: "Checking it with OpenRouter…", error: false }
+    : keyCheckText(stored ? key?.check : null);
+  els.keyCheck.textContent = text;
+  els.keyCheck.classList.toggle("error", error);
+  els.keyStoredActions.hidden = !stored;
+  els.checkKey.disabled = state.keyChecking || state.keyBusy;
+  els.removeKey.disabled = state.keyBusy;
+  els.keyLabel.textContent = stored ? "Replace it with another key" : "Paste a key";
+  els.storeKey.textContent = state.keyBusy ? "Checking…" : stored ? "Replace" : "Store";
+  els.storeKey.disabled = state.keyBusy;
+  els.keyInput.disabled = state.keyBusy;
+}
+
+async function storeKey(event) {
+  event.preventDefault();
+  if (state.keyBusy) return;
+  const key = els.keyInput.value;
+  if (!key.trim()) {
+    setKeyNote("Paste an OpenRouter key.", true);
+    return;
+  }
+  state.keyBusy = true;
+  setKeyNote("Checking the key with OpenRouter…");
+  renderKey();
+  let stored = false;
+  try {
+    state.key = await api("PUT", "/api/openrouter/key", { key });
+    stored = true;
+    els.keyInput.value = "";
+    const unchecked = state.key.check && !state.key.check.checked;
+    setKeyNote(unchecked ? state.key.check.error : "The key is stored.", unchecked);
+  } catch (err) {
+    setKeyNote(err.message, true);
+  }
+  state.keyBusy = false;
+  renderKey();
+  if (stored) await keyChanged();
+  else els.keyInput.focus();
+  const purpose = state.keyPurpose;
+  if (stored && purpose) {
+    state.keyPurpose = null;
+    els.keyDialog.close();
+    await useNow(purpose);
+  }
+}
+
+async function removeKey() {
+  if (state.keyBusy) return;
+  const question =
+    "Remove the OpenRouter key? Sessions on OpenRouter models cannot answer until a key is added again.";
+  if (!confirm(question)) return;
+  state.keyBusy = true;
+  renderKey();
+  try {
+    await api("DELETE", "/api/openrouter/key");
+    state.key = { set: false, hint: null, check: null };
+    setKeyNote("The key is removed. OpenRouter models cannot be used until a key is added.");
+  } catch (err) {
+    setKeyNote(err.message, true);
+  }
+  state.keyBusy = false;
+  renderKey();
+  await keyChanged();
+}
+
+// The key came or went: OpenRouter's server comes and goes with it.
+async function keyChanged() {
+  if (state.health) state.health = { ...state.health, openrouter_key: keyStored() };
+  renderCatalogueKey();
+  await Promise.all([loadModels(), refreshHealth()]);
+}
+
+// -- what a call costs on OpenRouter --
+
+function renderCallCost() {
+  const cost = state.callCost;
+  els.callCost.hidden = !cost;
+  if (!cost) return;
+  const replies = cost.replies === 1 ? "1 reply" : `${cost.replies} replies`;
+  const what = inCall() ? "What this call has cost on OpenRouter so far" : "What the last call cost on OpenRouter";
+  els.callCost.replaceChildren(el("span", "visually-hidden", `${what}: `), money(cost.cost));
+  els.callCost.title = `${what} (${replies})`;
+}
+
+function addCallCost(data) {
+  if (typeof data.cost !== "number") return;
+  const cost = state.callCost ?? { cost: 0, replies: 0 };
+  state.callCost = { cost: cost.cost + data.cost, replies: cost.replies + 1 };
+  renderCallCost();
 }
 
 // -- drawer (phone width) --
@@ -2488,6 +3356,58 @@ els.silenceTimeout.addEventListener("change", () =>
   patchSession({ silence_timeout: Number(els.silenceTimeout.value) }),
 );
 els.reasoning.addEventListener("change", () => patchSession({ reasoning: els.reasoning.value }));
+els.fastProvider.addEventListener("change", () =>
+  patchSession({ fast_provider: els.fastProvider.checked }),
+);
+els.modelKey.addEventListener("click", () => openKey());
+els.editSaved.addEventListener("click", toggleSavedEdit);
+els.openKeyFromModels.addEventListener("click", () => openKey());
+els.openCatalogue.addEventListener("click", openCatalogue);
+els.closeCatalogue.addEventListener("click", () => els.catalogueDialog.close());
+els.catalogueDialog.addEventListener("close", () => {
+  clearTimeout(catalogueSearchTimer);
+  if (els.modelDialog.open) els.openCatalogue.focus();
+});
+els.openKeyFromCatalogue.addEventListener("click", () => openKey());
+els.catalogueSearch.addEventListener("input", searchCatalogue);
+for (const control of [
+  els.filterFree,
+  els.filterReasons,
+  els.filterOff,
+  els.filterSaved,
+  els.filterPrice,
+  els.filterContext,
+  els.catalogueSort,
+]) {
+  control.addEventListener("change", () => {
+    state.catalogueNote = null;
+    renderCatalogue();
+  });
+}
+els.refreshCatalogue.addEventListener("click", () => {
+  state.catalogueNote = null;
+  loadCatalogue({ refresh: true });
+});
+els.closeKey.addEventListener("click", () => els.keyDialog.close());
+els.keyDialog.addEventListener("close", () => {
+  state.keyPurpose = null;
+  els.keyInput.value = "";
+  if (keyOpener?.isConnected && keyOpener.closest("dialog")?.open !== false) keyOpener.focus();
+});
+els.keyForm.addEventListener("submit", storeKey);
+els.checkKey.addEventListener("click", () => loadKey({ check: true }));
+els.removeKey.addEventListener("click", removeKey);
+// A press on the backdrop closes these too, as for the settings.
+for (const dialog of [els.catalogueDialog, els.keyDialog]) {
+  let outside = false;
+  dialog.addEventListener("pointerdown", (event) => {
+    outside = event.target === dialog;
+  });
+  dialog.addEventListener("click", (event) => {
+    if (outside && event.target === dialog) dialog.close();
+    outside = false;
+  });
+}
 els.unloadModels.addEventListener("click", unloadModels);
 els.refreshMemory.addEventListener("click", refreshMemory);
 els.expressions.addEventListener("change", () =>
