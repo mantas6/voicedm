@@ -520,6 +520,26 @@ class Storage:
             self._add_message, session_id, role, content, model, interrupted, kind
         )
 
+    async def update_message(self, message_id: int, content: str, *, interrupted: bool) -> None:
+        """Change a message's text and whether it was interrupted (a reply that went
+        on after it was cut off), and mark its session as used."""
+
+        def update() -> None:
+            stamp = now()
+            with self._conn:
+                self._conn.execute("BEGIN")
+                self._conn.execute(
+                    "UPDATE messages SET content = ?, interrupted = ? WHERE id = ?",
+                    (content, int(interrupted), message_id),
+                )
+                self._conn.execute(
+                    "UPDATE sessions SET updated_at = ? WHERE id ="
+                    " (SELECT session_id FROM messages WHERE id = ?)",
+                    (stamp, message_id),
+                )
+
+        await self._run(update)
+
     # -- saved prompts --
 
     def _get_prompt(self, prompt_id: int) -> dict | None:

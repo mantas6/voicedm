@@ -33,7 +33,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
-from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
@@ -50,6 +49,7 @@ from voicedm.replies import context_aggregators
 from voicedm.sound_tags import DEFAULT_SOUND_TAG_PROMPT, spoken_system_prompt
 from voicedm.storage import Storage
 from voicedm.tts_chatterbox import ChatterboxTTSService
+from voicedm.unheard import SegmentTranscribedFrame, SpeechStopStrategy
 from voicedm.upstream import Upstreams
 
 TIMEOUT = 5.0
@@ -268,14 +268,22 @@ class Call:
         async def on_context_changed(llm) -> None:
             self.memory.request_fold()  # as the bot does
 
+        self.unheard: list[bool] = []  # what the call told the page of speech without words
+
+        async def on_unheard(resume: bool) -> None:  # as the bot does
+            self.unheard.append(resume)
+            if resume:
+                await self.recorder.resume()
+
         aggregators = context_aggregators(
             self.context,
             written=lambda: self.llm.written,
             user_params=LLMUserAggregatorParams(
                 user_turn_strategies=UserTurnStrategies(
-                    stop=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.05)]
+                    stop=[SpeechStopStrategy(user_speech_timeout=0.05)]
                 ),
             ),
+            on_unheard=on_unheard,
         )
         self.aggregators = aggregators
         self.recorder = TurnRecorder(
@@ -357,6 +365,19 @@ class Call:
         await asyncio.sleep(0.05)
         await self.worker.queue_frame(TranscriptionFrame(text, "user", "2026-01-01T00:00:00Z"))
         await self.worker.queue_frame(VADUserStoppedSpeakingFrame())
+        await self.worker.queue_frame(SegmentTranscribedFrame())
+
+    async def noise(self, transcribed_after: float = 0.0, words: str | None = None) -> None:
+        """Speech that voice detection hears, which the speech recogniser finishes
+        ``transcribed_after`` seconds after it stopped: without words, or late with
+        ``words``."""
+        await self.worker.queue_frame(VADUserStartedSpeakingFrame())
+        await asyncio.sleep(0.05)
+        await self.worker.queue_frame(VADUserStoppedSpeakingFrame())
+        await asyncio.sleep(transcribed_after)
+        if words:
+            await self.worker.queue_frame(TranscriptionFrame(words, "user", "2026-01-01T00:00:00Z"))
+        await self.worker.queue_frame(SegmentTranscribedFrame())
 
     async def type(self, text: str) -> None:
         """A message typed on the page during the call."""

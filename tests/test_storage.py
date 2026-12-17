@@ -112,6 +112,22 @@ async def test_messages_keep_order_role_model_and_interruption(store):
         await store.add_message(sid, "system", "nope")
 
 
+async def test_a_reply_that_went_on_is_updated_in_place(store):
+    session = await store.create_session("m1", "v.wav", "")
+    sid = session["id"]
+    await store.add_message(sid, "user", "Tell me a story.")
+    cut = await store.add_message(sid, "assistant", "Once upon", model="m1", interrupted=True)
+    before = (await store.get_session(sid))["updated_at"]
+    await store.update_message(cut["id"], "Once upon a time. The end.", interrupted=False)
+    messages = await store.messages(sid)
+    assert [(m["id"], m["content"], m["model"], m["interrupted"]) for m in messages[1:]] == [
+        (cut["id"], "Once upon a time. The end.", "m1", False)
+    ]
+    stored = await store.get_session(sid)
+    assert stored["title"] == "Once upon a time. The end."
+    assert stored["updated_at"] >= before
+
+
 async def test_the_last_message_is_the_title(store):
     session = await store.create_session("m", "v", "p")
     other = await store.create_session("m", "v", "p")

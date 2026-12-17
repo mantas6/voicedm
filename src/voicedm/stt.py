@@ -28,6 +28,7 @@ from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 
 from voicedm.config import DEFAULT_PARAKEET, Config
+from voicedm.unheard import SegmentTranscribedFrame
 
 if TYPE_CHECKING:
     from faster_whisper import WhisperModel
@@ -43,7 +44,21 @@ PARAKEET_REVISION = "0bbb45a3365852604aef28b538a8f066f4ccaa85"
 PARAKEET_SIZES = {"int8": "0.7 GB", "fp32": "2.5 GB"}
 
 
-class SharedWhisperSTTService(WhisperSTTService):
+class ReportsSegments(SegmentedSTTService):
+    """A segmented speech recogniser that tells when it has finished a segment, with
+    words or without (``SegmentTranscribedFrame``, after the segment's transcription):
+    the end of a turn without words waits for that (see ``unheard``)."""
+
+    async def _push_segment_frames(self, audio: bytes) -> None:
+        try:
+            await super()._push_segment_frames(audio)
+        except Exception:
+            await self.push_frame(SegmentTranscribedFrame())
+            raise
+        await self.push_frame(SegmentTranscribedFrame())
+
+
+class SharedWhisperSTTService(ReportsSegments, WhisperSTTService):
     """``WhisperSTTService`` that uses an already loaded model instead of loading one."""
 
     def __init__(self, *, whisper: WhisperModel, **kwargs) -> None:
@@ -182,7 +197,7 @@ class ParakeetLoader:
         return await asyncio.shield(task)
 
 
-class ParakeetSTTService(SegmentedSTTService):
+class ParakeetSTTService(ReportsSegments):
     """Parakeet speech to text for one call, with the model shared through a
     ``ParakeetLoader``.
 

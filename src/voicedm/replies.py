@@ -14,18 +14,65 @@ that the spoken sentences cover (``written_prefix``): all of it for a reply play
 the end, and for an interrupted one its start up to the end of the last sentence
 played in full, exactly as written. Should the spoken text not be found in what the
 model wrote, the spoken text is kept, as before.
+
+A reply cut off by speech that gave no words goes on (see ``unheard``): the next
+request ends with the reply as far as it was spoken, which ends where the sentence that
+was cut off began, followed by the whitespace the model wrote after it (``resume``),
+and Ollama continues that last message. What the voice then speaks joins the same
+message (``continued``), so the reply stays one message, again as the model wrote it.
+A model can start the reply over instead of continuing it (some do when they reason
+first); then the new text replaces the old.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
+from pipecat.frames.frames import LLMFullResponseEndFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregator,
     LLMContextAggregatorPair,
+    LLMUserAggregator,
     LLMUserAggregatorParams,
 )
+
+from voicedm.unheard import UnheardUserAggregator
+
+# How much of the start of a cut-off reply a continuation has to repeat to count as
+# starting the reply over, in characters other than whitespace.
+RESTART_CHARS = 40
+
+
+def without_space(text: str) -> str:
+    return "".join(text.split())
+
+
+def restarted(before: str, continuation: str) -> bool:
+    """Whether ``continuation`` starts ``before`` over instead of going on from it."""
+    start = without_space(before)[:RESTART_CHARS]
+    return bool(start) and without_space(continuation).startswith(start)
+
+
+def continued(before: str, continuation: str) -> str:
+    """A cut-off reply with what came after it: joined, or the continuation alone if
+    it started the reply over."""
+    return continuation if restarted(before, continuation) else before + continuation
+
+
+def resume_point(text: str) -> str:
+    """``text``, a reply as far as it was spoken, up to where the sentence that was cut
+    off begins. Pipecat's sentence splitting gives the voice an opening quote mark (or
+    other marks without letters) at the end of the sentence before; those are left out,
+    with the whitespace in front of them kept."""
+    stripped = text.rstrip()
+    start = len(stripped)
+    while start > 0 and not stripped[start - 1].isspace():
+        start -= 1
+    tail = stripped[start:]
+    if start > 0 and not any(char.isalnum() for char in tail):
+        return stripped[:start]
+    return text
 
 
 def written_prefix(written: str, spoken: str) -> str | None:
@@ -47,11 +94,25 @@ def written_prefix(written: str, spoken: str) -> str | None:
 
 class WrittenReplyAggregator(LLMAssistantAggregator):
     """The assistant aggregator, keeping a reply in the context as the model wrote it
-    (``written`` gives the text the LLM service has produced for the current reply)."""
+    (``written`` gives the text the LLM service has produced for the current reply).
+
+    A reply that follows another assistant message, rather than a user message,
+    continues it: its text joins that message instead of becoming one of its own.
+    """
 
     def __init__(self, context: LLMContext, *, written: Callable[[], str], **kwargs) -> None:
         super().__init__(context, **kwargs)
         self._written = written
+        # The last reply kept, and the whitespace the model wrote after it.
+        self._kept: dict | None = None
+        self._space = ""
+
+    async def _handle_llm_end(self, frame: LLMFullResponseEndFrame) -> None:
+        # The reply has been played to its end.
+        user = self._paired_user_aggregator
+        if isinstance(user, UnheardUserAggregator):
+            user.reply_ended()
+        await super()._handle_llm_end(frame)
 
     def aggregation_string(self) -> str:
         spoken = super().aggregation_string()
@@ -59,17 +120,71 @@ class WrittenReplyAggregator(LLMAssistantAggregator):
             return spoken
         return written_prefix(self._written(), spoken) or spoken
 
+    async def _add_aggregation_to_context(self) -> str:
+        if not self._aggregation:
+            return ""
+        messages = self._context.messages
+        last = messages[-1] if messages else None
+        if (
+            last is None
+            or last.get("role") != "assistant"
+            or not isinstance(last.get("content"), str)
+        ):
+            aggregation = await super()._add_aggregation_to_context()
+            if aggregation:
+                self._note_kept(self._context.messages[-1], aggregation)
+            return aggregation
+        aggregation = self.aggregation_string()
+        await self.reset()
+        last["content"] = continued(last["content"], aggregation)
+        self._note_kept(last, aggregation)
+        return aggregation
+
+    def _note_kept(self, message: dict, aggregation: str) -> None:
+        written = self._written()
+        rest = written[len(aggregation) :] if written.startswith(aggregation) else ""
+        self._kept = message
+        self._space = rest[: len(rest) - len(rest.lstrip())]
+
+    def resume(self) -> None:
+        """Ready the context for the cut-off reply to go on, if it ends with that reply:
+        from its ``resume_point``, followed by the whitespace the model wrote there (a
+        space if none is known), so that the continuation does not run on from its
+        last word."""
+        messages = self._context.messages
+        last = messages[-1] if messages else None
+        if last is None or last is not self._kept:
+            return
+        content = resume_point(last["content"])
+        if content and not content[-1].isspace():
+            content += self._space or " "
+        last["content"] = content
+
+
+class ContextAggregators(LLMContextAggregatorPair):
+    """A pair of context aggregators made elsewhere."""
+
+    def __init__(self, user: LLMUserAggregator, assistant: LLMAssistantAggregator) -> None:
+        self._user = user
+        self._assistant = assistant
+
 
 def context_aggregators(
     context: LLMContext,
     *,
     written: Callable[[], str],
     user_params: LLMUserAggregatorParams | None = None,
+    on_unheard: Callable[[bool], Awaitable[None]] | None = None,
 ) -> LLMContextAggregatorPair:
-    """Pipecat's pair of context aggregators, with ``WrittenReplyAggregator`` as the
-    assistant one."""
-    pair = LLMContextAggregatorPair(context, user_params=user_params)
-    pair._assistant = WrittenReplyAggregator(
-        context, written=written, _paired_user_aggregator=pair.user()
+    """Pipecat's pair of context aggregators, with ``UnheardUserAggregator`` as the
+    user one and ``WrittenReplyAggregator`` as the assistant one."""
+    assistant = WrittenReplyAggregator(context, written=written)
+    user = UnheardUserAggregator(
+        context,
+        params=user_params or LLMUserAggregatorParams(),
+        resume=assistant.resume,
+        on_unheard=on_unheard,
     )
-    return pair
+    # Pipecat wires this when it makes the pair.
+    assistant._paired_user_aggregator = user
+    return ContextAggregators(user, assistant)

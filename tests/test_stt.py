@@ -29,9 +29,11 @@ from voicedm.stt import (
     PARAKEET_REVISION,
     ParakeetLoader,
     ParakeetSTTService,
+    ReportsSegments,
     SharedWhisperSTTService,
     parakeet_downloaded,
 )
+from voicedm.unheard import SegmentTranscribedFrame
 from voicedm.upstream import Upstreams
 
 TIMEOUT = 5.0
@@ -248,6 +250,30 @@ async def test_a_segment_parakeet_hears_nothing_in_gives_no_transcript():
     assert await transcripts(service, pcm(0, 0, 0)) == []
     service = ParakeetSTTService(loader=loader_of(FakeParakeet(" ")), fallback=FakeWhisper())
     assert await transcripts(service, pcm(0, 0, 0)) == []
+
+
+@pytest.mark.parametrize("heard", ["Hello there.", ""])
+async def test_each_segment_ends_with_a_frame_that_says_so(heard):
+    service = ParakeetSTTService(loader=loader_of(FakeParakeet(heard)), fallback=FakeWhisper())
+    pushed = []
+
+    async def push_frame(frame, direction=None) -> None:
+        pushed.append(frame)
+
+    service.push_frame = push_frame
+    await service._push_segment_frames(pcm(0, 16384))
+    words = [TranscriptionFrame] if heard else []
+    assert [type(frame) for frame in pushed] == [*words, SegmentTranscribedFrame]
+    assert not pushed[-1].interruptible
+    # Also when transcribing fails, which Pipecat reports and goes on.
+    pushed.clear()
+    service._model = None
+    service._fallback = None
+    service.engine = "whisper"
+    with pytest.raises(AttributeError):
+        await service._push_segment_frames(pcm(0, 16384))
+    assert [type(frame) for frame in pushed] == [SegmentTranscribedFrame]
+    assert issubclass(SharedWhisperSTTService, ReportsSegments)
 
 
 async def test_parakeet_is_loaded_once_off_the_event_loop_and_shared():

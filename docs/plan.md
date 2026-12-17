@@ -80,7 +80,8 @@ transport.input()
   server URL is optional config.
 - **VAD / turns:** `SileroVADAnalyzer` (on the user context aggregator) with
   interruptions enabled, and an explicit silence-based end of turn
-  (`SpeechTimeoutUserTurnStopStrategy`); Pipecat's default stop strategy is the
+  (`SpeechStopStrategy`, Pipecat's `SpeechTimeoutUserTurnStopStrategy` that also ends
+  a turn without words, see Speech without words); Pipecat's default stop strategy is the
   smart-turn model, which needs torch. Smart turn is a later improvement if the
   silence-based end-of-turn feels too eager or too slow. The VAD's `stop_secs` is the
   session's speech pause (see Speech pause); its other values are Pipecat's defaults.
@@ -299,6 +300,73 @@ got 40% (8% with a 0.8 s speech pause), at about the speed of `small.en`.
   7.9% against 6.9% at 0.8 s) for about 10% less time per clip, so `fp32` is the
   default. Each loads in about 3 s once on disk.
 
+### Speech without words
+
+Voice detection hears a cough, a knock or a mumble as speech: it starts a user turn,
+which stops the voice at once, as any speech does. The recogniser then often finds no
+words in it (Whisper drops segments it takes for no speech, Parakeet returns empty
+text). What happens next (`unheard.py`):
+
+- **The turn ends without words** (`SpeechStopStrategy`): once the VAD has heard the
+  user stop, the 0.6 s pause has passed and the recogniser has finished every piece
+  of speech it was given, none with a word. Each segmented recogniser sends a
+  `SegmentTranscribedFrame` after each segment, with words or without and also when
+  transcribing fails (`ReportsSegments` in `stt.py`); it is an ordinary frame, not a
+  system one, so it cannot pass the segment's transcription, and no interruption drops
+  it. So the turn ends `max(0.6 s, transcription time)` after the VAD stop, as a turn
+  with words does; in real calls with Whisper `base.en` that was 1.3 to 1.5 s, as
+  Whisper tries again at higher temperatures when it is unsure. While a segment is
+  still being transcribed, the turn stays open, so late words still count: they make
+  an ordinary turn, which goes on interrupting the reply. Pipecat's own end of such a
+  turn, five seconds without speech (`user_turn_stop_timeout`), stays as a fallback.
+- **The model gets nothing for it, and nothing is stored.** Pipecat answers such a
+  turn with a prompt of its own (as a user message, since Ollama has no developer
+  role): "The user may have said something while you were responding, but it was not
+  recognized. ... Briefly ask them to repeat what they said ...", and the model said
+  sorry and asked; `UnheardUserAggregator` replaces that.
+- **A reply it cut off goes on.** A turn cuts off a reply if it starts after a reply
+  was asked for (a context frame from the user aggregator: speech, a typed message, a
+  silence, a reply going on) and before the end of that reply has been played.
+  (Pipecat's "the bot was interrupted" is not used: it is set at the start of a call
+  and cleared whenever the voice pauses, between sentences too.) The request is then
+  the one before, unchanged, ending:
+  - with the reply as far as it was spoken, if any of it was: as the model wrote it
+    (see Storage), up to where the cut sentence begins, followed by the whitespace
+    the model wrote there (a space if it had written nothing more), so the
+    continuation does not run on from the last word. Pipecat's sentence splitting
+    gives the voice an opening quote mark at the end of the sentence before; marks
+    without letters at the end are left out (`replies.resume_point`). Ollama
+    continues a last assistant message, so the model goes on from there, and the
+    request reuses the whole cached prompt (0.2 s to read in a real call where the
+    turn before took 20 s from cold).
+  - with the user message the reply was for, if none of it was spoken: the same
+    request again.
+  What the voice then speaks joins the same message: in the context, as the model
+  wrote it (the next request starts with the continuation request, its last message
+  extended); in the database, the stored message is updated in place
+  (`Storage.update_message`) and is marked interrupted only if the rest is cut off
+  too; on the page, the reply's bubble opens again without its "interrupted" mark.
+  A model can start the reply over instead of continuing it; if the continuation
+  repeats the first 40 letters of what was spoken, it takes the place of the old text
+  in all three. A reply goes on at most three times in a row without words from the
+  user (`MAX_RESUMES_IN_A_ROW`); after that it stays cut off.
+- **Otherwise nothing happens**: no reply was cut off (the bot was waiting), or there
+  is no user message in the context (a new session). The page goes back to
+  "Listening" with "(not understood)" after it, until the state next changes.
+- How continuing a last assistant message went on the test server, by kind of chat
+  template and the request's `think`: a template rendered by Ollama itself (a recent
+  reasoning family): continues cleanly with `think: false`; with the model's default
+  or `true` the model reasons first, and once started the reply over (handled as
+  above); a real call with the default continued from the next sentence. Older
+  templates (a legacy chat template, a hybrid model's template) continue with any
+  `think`, even mid-word. A small reasoning model with `think: true` continued
+  correctly; with `false` it wrote notes about the task instead of the story. The
+  request keeps the session's `think`: switching it changes how such a template
+  renders the prompt, so Ollama would read the whole conversation again.
+- Whisper sometimes turns such a sound into a word ("Two.", "You", a row of letters);
+  that is words, and an ordinary turn. Pipecat's filter drops a segment Whisper gives
+  a "no speech" probability of 0.4 or more, which most such sounds get.
+
 ### Silence timer
 
 Each session can have the bot go on when the user says nothing (`silence_timeout`, in
@@ -324,7 +392,11 @@ the same text. A change during a call is sent the next time the timer fires.
   yet played (from the user aggregator's context frame to the reply's end passing the
   output transport, so a pause between two sentences does not count), and while a
   summary is being written (a reply asked for then would wait for it). It starts from
-  nothing each time all that is over, also after speech that gave no words.
+  nothing each time all that is over, also after speech that gave no words. Such
+  speech stops it like speech; the model is not told of it, and the timer is not what
+  answers it: if it cut off a reply, the reply goes on (a context frame, so the timer
+  waits for that reply's end), and otherwise the count starts again from nothing.
+  It does not count as the user saying something.
 - After `MAX_SILENCES_IN_A_ROW` (3) silence messages with nothing from the user in
   between, it waits until the user says something (speech with words, or a typed
   message): nobody may be listening.
@@ -954,6 +1026,12 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   transcript is a polite live region, so the changing count is hidden from screen
   readers; a hidden text says "Reasoning" when it starts and "Reasoned 212 words" when
   it settles. The counts are not kept after the call.
+- Speech without words shows no user message. If it cut off a reply that then goes
+  on (`{"type": "unheard", "resume": true}`), that reply's bubble opens again, without
+  its "interrupted" mark and from the start of the cut sentence, and the rest joins
+  it; if the model starts the reply over, the new text replaces the old. Otherwise
+  (`"resume": false`) the state goes back to "Listening (not understood)"; the note
+  goes with the next change of state.
 - The state stays "speaking" while a reply still has unspoken text, and "listening"
   follows "bot stopped speaking" only after a short delay, because Pipecat reports a
   stop between sentences whenever synthesis is slower than playback.
@@ -1170,7 +1248,8 @@ service to a faster host; only the URLs change.
   the Chatterbox service (WAV parsing, errors, timeouts) against a fake HTTP server, the
   API routes with fake upstreams.
 - **Pipeline:** a Pipecat pipeline test with fake STT/LLM/TTS services to check turn
-  persistence and interruption handling, by speech and by typed messages.
+  persistence and interruption handling, by speech and by typed messages, and speech
+  without words (asks nothing, lets a cut-off reply go on, waits for late words).
 - **End to end (manual, recorded in the PR):** a call from a desktop browser and from a
   phone; time from end of speech to first audio, from the metrics log; barge-in;
   changing voice and model mid-call; a cold start of both upstreams.

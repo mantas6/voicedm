@@ -47,7 +47,6 @@ from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
-from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
 from pipecat.workers.runner import WorkerRunner
@@ -61,7 +60,7 @@ from voicedm.memory import (
     ollama_summariser,
 )
 from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOption
-from voicedm.replies import context_aggregators
+from voicedm.replies import context_aggregators, continued, resume_point
 from voicedm.silence import SilenceTimer, effective_silence_message
 from voicedm.sound_tags import spoken_system_prompt
 from voicedm.storage import SILENCE, Storage
@@ -74,6 +73,7 @@ from voicedm.stt import (
     load_whisper,
 )
 from voicedm.tts_chatterbox import ChatterboxTTSService
+from voicedm.unheard import SpeechStopStrategy
 from voicedm.upstream import OLLAMA, UpstreamError, Upstreams, explain
 
 if TYPE_CHECKING:
@@ -247,6 +247,10 @@ class TurnRecorder:
 
     ``add_user_turn`` puts a user message into the call that is not the user's words
     (a silence); those, spoken or typed, come as transcriptions.
+
+    After ``resume`` (a reply cut off by speech without words goes on), the next reply
+    is the rest of the last one: it joins that stored message, which counts as
+    interrupted only if the rest is interrupted too.
     """
 
     def __init__(
@@ -267,6 +271,10 @@ class TurnRecorder:
         self._reply_model: str | None = None
         self._lock = asyncio.Lock()
         self._user: LLMUserAggregator | None = None
+        # The last message saved: (id, role, content).
+        self._last: tuple[int, str, str] | None = None
+        # The stored reply that the next one goes on with: (id, content).
+        self._resuming: tuple[int, str] | None = None
 
     def attach(self, aggregators: LLMContextAggregatorPair) -> None:
         user, assistant = aggregators.user(), aggregators.assistant()
@@ -284,9 +292,21 @@ class TurnRecorder:
         @assistant.event_handler("on_assistant_turn_stopped")
         async def on_assistant_turn(aggregator, message: AssistantTurnStoppedMessage) -> None:
             model = self._reply_model or self._llm_model()
-            await self._save("assistant", message.content, model, message.interrupted)
+            resuming, self._resuming = self._resuming, None
+            if resuming:
+                await self._save_rest(resuming, message.content, message.interrupted)
+            else:
+                await self._save("assistant", message.content, model, message.interrupted)
             if self._after_reply:
                 self._after_reply()
+
+    async def resume(self) -> None:
+        """The next reply goes on with the last one, if that was a reply: it was cut
+        off before it ended. Otherwise none of it was spoken, and the next reply is
+        all of it."""
+        async with self._lock:
+            last = self._last
+            self._resuming = (last[0], last[2]) if last and last[1] == "assistant" else None
 
     async def add_user_turn(self, text: str, kind: str | None = None) -> None:
         """A user message that is no user turn: ``text`` joins the call's context,
@@ -318,7 +338,7 @@ class TurnRecorder:
             if not content:
                 return
             try:
-                await self.store.add_message(
+                saved = await self.store.add_message(
                     self.session_id, role, content, model=model, interrupted=interrupted, kind=kind
                 )
             except Exception:
@@ -327,6 +347,28 @@ class TurnRecorder:
                 if self._on_save_error:
                     await self._on_save_error()
                 return
+            self._last = (saved["id"], role, content)
+            if self._on_saved:
+                self._on_saved()
+
+    async def _save_rest(self, resuming: tuple[int, str], rest: str, interrupted: bool) -> None:
+        """Join the rest of a cut-off reply to the stored message (or put it in its
+        place, if the model started the reply over)."""
+        rest = " ".join(rest.split())
+        # Cut off again before any of it was spoken: the message stays as it was.
+        if not rest:
+            return
+        message_id, before = resuming
+        content = " ".join(continued(resume_point(before) + " ", rest).split())
+        async with self._lock:
+            try:
+                await self.store.update_message(message_id, content, interrupted=interrupted)
+            except Exception:
+                logger.exception(f"Session {self.session_id}: could not save a reply's rest")
+                if self._on_save_error:
+                    await self._on_save_error()
+                return
+            self._last = (message_id, "assistant", content)
             if self._on_saved:
                 self._on_saved()
 
@@ -368,10 +410,11 @@ def vad_params(vad_stop_ms: int) -> VADParams:
 
 def user_aggregator_params(vad_stop_ms: int) -> LLMUserAggregatorParams:
     """The user aggregator's settings: voice detection with the session's pause, and
-    a silence-based end of turn (the default smart-turn model needs torch)."""
+    a silence-based end of turn (the default smart-turn model needs torch), which
+    also ends a turn that gave no words (see ``unheard``)."""
     return LLMUserAggregatorParams(
         vad_analyzer=SileroVADAnalyzer(params=vad_params(vad_stop_ms)),
-        user_turn_strategies=UserTurnStrategies(stop=[SpeechTimeoutUserTurnStopStrategy()]),
+        user_turn_strategies=UserTurnStrategies(stop=[SpeechStopStrategy()]),
     )
 
 
@@ -650,9 +693,20 @@ class Bot:
             expressions=session["expressions"],
             sound_tags=session["sound_tags"],
         )
+
+        async def on_unheard(resume: bool) -> None:
+            """Speech without words ended a turn: the model is asked nothing, and a
+            reply it cut off goes on (``resume``). The page shows no user message."""
+            if resume:
+                await recorder.resume()
+            send({"type": "unheard", "resume": resume})
+
         # The context keeps each reply as the model wrote it, so Ollama's cache holds.
         aggregators = context_aggregators(
-            context, written=lambda: llm.written, user_params=user_aggregator_params(vad_stop_ms)
+            context,
+            written=lambda: llm.written,
+            user_params=user_aggregator_params(vad_stop_ms),
+            on_unheard=on_unheard,
         )
         # Summarises with the call's current model, server, context size and keep-alive
         # time, as the session has them, so no second model gets loaded and none is

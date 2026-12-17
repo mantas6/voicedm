@@ -102,7 +102,13 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   Reset to default). The transcript shows it as a quiet note, and it never becomes the
   session's title. After three in a row it waits until you speak again. A new time
   applies at once, a new text the next time the time is up; messages already sent
-  keep their text.
+  keep their text. A sound that is not understood as words (a cough, a knock) starts
+  the count again from nothing.
+- A sound the speech recognition finds no words in, such as a cough or a knock, stops
+  the bot's voice as speech does, but nothing goes to the model and nothing is stored.
+  If it cut off a reply, the reply goes on from the start of the sentence that was cut
+  and stays one message; otherwise the status says "(not understood)". Words that are
+  still being recognised are waited for, so speaking over the bot still works.
 - Two separate settings in the Sounds tab let the bot make sounds such as a laugh or
   a sigh with Chatterbox's Turbo model, which performs nine tags such as `[laugh]`
   and reads any other bracket text aloud. "Voice actions as sounds" turns actions the

@@ -116,6 +116,11 @@ const state = {
   muted: false,
   callState: "idle",
   listenTimer: null,
+  // Speech that gave no words: the user turns of the call so far, the last of them
+  // that ended without words, and whether the status says so.
+  userTurns: 0,
+  unheardTurn: null,
+  unheard: false,
   live: null, // the live transcript of the current call
   // The current call: { pc, channel, pcId, sessionId, ended }. `pc` is also kept in
   // state.pc; while reconnecting after a drop, state.pc is null and state.call stays.
@@ -240,6 +245,7 @@ function setCallState(name, text) {
   state.listenTimer = null;
   // "Re-reading" belongs to one thinking phase: any change of state ends it.
   if (name !== "thinking" || state.callState !== "thinking") state.rereading = false;
+  state.unheard = false;
   state.callState = name;
   state.statusText = text ?? null;
   els.dot.dataset.state = name;
@@ -257,6 +263,7 @@ function renderStatus() {
   if (!state.statusText && ["listening", "thinking", "speaking"].includes(name)) {
     if (state.compacting) note = "(compacting)";
     else if (name === "thinking" && state.rereading) note = "(re-reading)";
+    else if (name === "listening" && state.unheard) note = "(not understood)";
   }
   const warming = state.warming;
   if (warming && ["warming", "listening", "thinking"].includes(name)) {
@@ -1540,7 +1547,8 @@ function scrollTranscript() {
 // server reports each sentence spoken. An interrupted reply keeps the spoken part.
 
 function newLive() {
-  return { user: null, bot: null };
+  // `cut`: the last reply, if it was interrupted, which can still go on.
+  return { user: null, bot: null, cut: null };
 }
 
 function removeEmptyHint() {
@@ -1551,6 +1559,7 @@ function addUserText(text) {
   const live = state.live;
   if (!live || !text.trim()) return;
   if (live.bot) finishBotReply(false);
+  live.cut = null;
   if (!live.user) {
     removeEmptyHint();
     live.user = messageNode("user", "");
@@ -1579,9 +1588,41 @@ function botReply() {
       settled: false,
     };
     live.user = null;
+    live.cut = null;
     els.transcript.append(node);
   }
   return live.bot;
+}
+
+// Speech that gave no words cut off the reply, which now goes on: the reply is open
+// again, without its interrupted mark, and what comes next joins it. A model can start
+// the reply over instead (see `startedOver`).
+function resumeBotReply() {
+  const live = state.live;
+  const reply = live.cut;
+  live.cut = null;
+  if (!reply || live.bot || els.transcript.lastElementChild !== reply.node) return;
+  reply.node.classList.remove("interrupted");
+  reply.mark?.remove();
+  reply.node.querySelector(".body").after(el("span", "pending"));
+  // From where the cut sentence begins (as replies.resume_point on the server).
+  reply.spoken = reply.spoken.replace(/\s+[^\p{L}\p{N}\s]+$/u, "");
+  reply.before = reply.spoken;
+  reply.generated = `${reply.spoken} `;
+  reply.llmActive = false;
+  live.bot = reply;
+  renderBotReply(reply);
+}
+
+// Whether the text of a reply that went on repeats the start of what came before it
+// (as replies.restarted on the server): the model started the reply over.
+const RESTART_CHARS = 40;
+
+function startedOver(reply) {
+  const before = reply.before.replace(/\s+/g, "").slice(0, RESTART_CHARS);
+  const after = reply.generated.slice(reply.before.length).replace(/\s+/g, "");
+  if (after.length < before.length) return null; // too early to tell
+  return after.startsWith(before);
 }
 
 // The part of `generated` after the text matching `spoken`, ignoring whitespace.
@@ -1668,7 +1709,9 @@ function finishBotReply(interrupted) {
   }
   if (interrupted) {
     reply.node.classList.add("interrupted");
-    reply.node.append(el("span", "meta", "interrupted"));
+    reply.mark = el("span", "meta", "interrupted");
+    reply.node.append(reply.mark);
+    state.live.cut = reply;
   }
 }
 
@@ -1706,10 +1749,13 @@ function onServerMessage(call, event) {
       onAppMessage(call, data);
       break;
     case "user-started-speaking":
+      state.userTurns += 1;
       if (replyInProgress()) finishBotReply(true);
       setCallState("listening");
       break;
     case "user-stopped-speaking":
+      // A turn without words that asks nothing: the server has said so already.
+      if (state.unheardTurn === state.userTurns) break;
       setCallState("thinking");
       break;
     case "user-transcription":
@@ -1734,6 +1780,17 @@ function onServerMessage(call, event) {
     case "bot-llm-text": {
       const reply = botReply();
       reply.generated += data.text ?? "";
+      if (reply.before !== undefined && reply.before !== null) {
+        const over = startedOver(reply);
+        if (over !== null) {
+          // Started over: the new text takes the place of the old.
+          if (over) {
+            reply.generated = reply.generated.slice(reply.before.length);
+            reply.spoken = "";
+          }
+          reply.before = null;
+        }
+      }
       if (reply.generated.trim()) settleReasoning(reply);
       renderBotReply(reply);
       // The conversation has been read: the reply is under way.
@@ -1843,6 +1900,19 @@ function onAppMessage(call, data) {
       break;
     case "saved":
       showSaved(call);
+      break;
+    case "unheard":
+      // The user's speech gave no words, so the model is asked nothing. A reply it
+      // cut off goes on; otherwise the call waits for the user again.
+      state.unheardTurn = state.userTurns;
+      if (data.resume) {
+        resumeBotReply();
+        setCallState("thinking");
+      } else {
+        setCallState("listening");
+        state.unheard = true;
+        renderStatus();
+      }
       break;
     case "silence":
       // The bot is told the user said nothing, and answers that.
