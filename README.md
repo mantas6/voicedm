@@ -153,7 +153,9 @@ not used for two weeks is deleted with its messages (`VOICEDM_SESSION_MAX_AGE_DA
 keeps them all). System prompts worth keeping can be saved by name in Settings; saved
 prompts are never deleted automatically, and picking one copies its text into the
 session. The session remembers the saved prompt its text came from, so edits can be
-saved back over it later with Update.
+saved back over it later with Update. A reply that is talked over is stored as far as
+it was spoken, marked interrupted. During the call the model keeps its own words for
+that part, line breaks included, so Ollama does not read them again on the next turn.
 
 Test and lint:
 

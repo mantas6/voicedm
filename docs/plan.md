@@ -612,6 +612,16 @@ prompts (                        -- saved system prompts, never pruned
   transport, which releases each sentence's text once its audio has played, so
   "spoken" means the sentences played to the end. A reply interrupted before its first
   sentence finished is not stored. Hanging up mid-reply counts as an interruption.
+- During a call, the live context keeps each reply as the model wrote it, not as it was
+  stored (`replies.py`). The output transport hands on the spoken sentences one by one
+  and the aggregator joins them with single spaces, which loses the model's line breaks
+  and the spacing around quotes. A context that differs from what the model wrote makes
+  Ollama read the reply again from the first difference on, on every later turn (a few
+  seconds for a long reply on a slow server). So the aggregator matches the spoken text
+  against the model's text, ignoring whitespace, and keeps the matching start of the
+  model's text: all of it for a reply played to the end, the played sentences for an
+  interrupted one. The database still stores the spoken text; a new call reads the
+  whole conversation from the start anyway.
 - Each assistant message stores the model that was set when its reply started.
 - A session has no stored title. Its title is its most recent message, from the user or
   the bot, cut to about 60 characters at a word; it is worked out each time sessions are
@@ -739,7 +749,8 @@ prompt, so the prompt layout is designed to keep that start stable:
   only costs the next turn.
 - A new call starts from the summary and the messages after `summary_upto`
   (`memory.build_context`); after a fold the live context is the same as what a new
-  call would start from (apart from transcript whitespace).
+  call would start from (apart from whitespace: the call keeps each reply as the
+  model wrote it, the database as it was spoken).
 
 `GET /api/sessions/{id}` returns `summary` and `summary_upto`; the page shows the
 summary as a collapsed "Earlier conversation summary" block above the history. During

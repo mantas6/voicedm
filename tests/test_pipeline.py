@@ -28,7 +28,6 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
@@ -47,6 +46,7 @@ from voicedm.bot import (
 )
 from voicedm.memory import SUMMARY_HEADER, CallMemory, MemoryLLMService, build_context
 from voicedm.ollama_llm import ThinkOption
+from voicedm.replies import context_aggregators
 from voicedm.sound_tags import DEFAULT_SOUND_TAG_PROMPT, spoken_system_prompt
 from voicedm.storage import Storage
 from voicedm.tts_chatterbox import ChatterboxTTSService
@@ -268,8 +268,9 @@ class Call:
         async def on_context_changed(llm) -> None:
             self.memory.request_fold()  # as the bot does
 
-        aggregators = LLMContextAggregatorPair(
+        aggregators = context_aggregators(
             self.context,
+            written=lambda: self.llm.written,
             user_params=LLMUserAggregatorParams(
                 user_turn_strategies=UserTurnStrategies(
                     stop=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.05)]
@@ -465,6 +466,89 @@ async def test_interrupted_reply_keeps_only_what_was_spoken(store):
     # The interrupted request was stopped: its connection closed before the end.
     first, second = call.ollama.streams
     assert (first.closed_early, second.closed_early) == (True, False)
+
+
+# The model's own spacing: paragraph breaks between the sentences.
+WRITTEN_REPLY = ["Well.", "\n\nThe first", " sentence.", "\nThe second", " sentence.", " The"]
+WRITTEN_TEXT = "Well.\n\nThe first sentence.\nThe second sentence."
+
+
+def starts_with(request: dict, earlier: dict) -> bool:
+    """Whether ``request`` sends what ``earlier`` sent, and more after it."""
+    n = len(earlier["messages"])
+    return request["system"] == earlier["system"] and request["messages"][:n] == earlier["messages"]
+
+
+async def test_after_an_interruption_the_request_continues_the_one_before(store):
+    session = await store.create_session("model-a", "Alpha.wav", "Be brief.")
+    history = [
+        {"id": 1, "role": "user", "content": "Hello"},
+        {"id": 2, "role": "assistant", "content": "Hi there."},
+    ]
+    hold = asyncio.Event()  # never set: the reply stalls in its fourth sentence
+    replies = [[*WRITTEN_REPLY, hold, " third."], ["Sure."], ["Fine."]]
+    async with Call(store, session, history, replies) as call:
+        await call.say("Tell me a story")
+
+        async def speaking() -> bool:
+            return bool(call.tts_requests)
+
+        await eventually(speaking)
+        await asyncio.sleep(3.5 * SENTENCE_SECONDS)  # three sentences have been played
+        await call.say("Stop, something else")
+        await call.wait_for_messages(4)
+        await call.say("Thanks")
+        messages = await call.wait_for_messages(6)
+    first, second, third = call.ollama.requests
+    assert starts_with(second, first) and starts_with(third, second)
+    # The spoken part of the interrupted reply, exactly as the model wrote it: the
+    # start of its text, up to the end of the last sentence played in full.
+    assert second["messages"][len(first["messages"])] == {
+        "role": "assistant",
+        "content": WRITTEN_TEXT,
+    }
+    assert "".join(WRITTEN_REPLY).startswith(WRITTEN_TEXT)
+    assert second["messages"][len(first["messages"]) + 1 :] == [
+        {"role": "user", "content": "Stop, something else"}
+    ]
+    assert third["messages"][len(second["messages"])] == {"role": "assistant", "content": "Sure."}
+    # The history keeps it with the spacing tidied, marked interrupted.
+    assert (messages[1]["content"], messages[1]["interrupted"]) == (
+        "Well. The first sentence. The second sentence.",
+        True,
+    )
+
+
+async def test_a_reply_played_to_the_end_is_kept_as_the_model_wrote_it(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    written = ["*She smiles.*", "\n\nHello", " there.\n", "How are", " you?"]
+    async with Call(store, session, [], [written, ["Good."]]) as call:
+        await call.say("Hi")
+        await call.wait_for_messages(2)
+        await call.say("Fine")
+        messages = await call.wait_for_messages(4)
+    first, second = call.ollama.requests
+    assert starts_with(second, first)
+    assert second["messages"][1] == {"role": "assistant", "content": "".join(written)}
+    assert messages[1]["content"] == "*She smiles.* Hello there. How are you?"
+
+
+async def test_a_reply_interrupted_before_a_sentence_was_played_is_left_out(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    hold = asyncio.Event()
+    replies = [["The first sentence.", " The", hold, " second."], ["Sure."]]
+    async with Call(store, session, [], replies) as call:
+        await call.say("Tell me a story")
+
+        async def speaking() -> bool:
+            return bool(call.tts_requests)
+
+        await eventually(speaking)
+        await call.say("Stop")
+        await call.wait_for_messages(3)
+    first, second = call.ollama.requests
+    assert starts_with(second, first)
+    assert second["messages"][len(first["messages"]) :] == [{"role": "user", "content": "Stop"}]
 
 
 async def test_hang_up_mid_reply_saves_the_spoken_part(store):

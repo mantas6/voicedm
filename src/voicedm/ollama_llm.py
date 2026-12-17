@@ -402,6 +402,9 @@ class OllamaChatLLMService(LLMService):
         self.think = think or ThinkOption()
         # (model, context size asked for) -> context size Ollama loaded it with
         self._loaded: dict[tuple[str, int], int] = {}
+        # The text of the current (or last) reply as the model wrote it, without its
+        # reasoning: what the context keeps of the reply (see ``replies``).
+        self.written = ""
         self._register_event_handler("on_context_changed")
 
     def can_generate_metrics(self) -> bool:
@@ -508,6 +511,10 @@ class OllamaChatLLMService(LLMService):
         task = asyncio.current_task()
         return task is not None and task.cancelling() > 0
 
+    async def _push_llm_text(self, text: str) -> None:
+        self.written += text
+        await super()._push_llm_text(text)
+
     async def _report_reasoning(self, words: int | None) -> None:
         """Send the page the count of words the reply has reasoned, if one is due. It
         goes down the pipeline, so it comes in order with the reply's text."""
@@ -549,6 +556,7 @@ class OllamaChatLLMService(LLMService):
             await self.push_frame(frame, direction)
             return
         try:
+            self.written = ""
             await self.push_frame(LLMFullResponseStartFrame())
             await self.start_processing_metrics()
             await self._process_context(frame.context)

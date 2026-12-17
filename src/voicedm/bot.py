@@ -61,6 +61,7 @@ from voicedm.memory import (
     ollama_summariser,
 )
 from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOption
+from voicedm.replies import context_aggregators
 from voicedm.silence import SilenceTimer, effective_silence_message
 from voicedm.sound_tags import spoken_system_prompt
 from voicedm.storage import SILENCE, Storage
@@ -649,8 +650,9 @@ class Bot:
             expressions=session["expressions"],
             sound_tags=session["sound_tags"],
         )
-        aggregators = LLMContextAggregatorPair(
-            context, user_params=user_aggregator_params(vad_stop_ms)
+        # The context keeps each reply as the model wrote it, so Ollama's cache holds.
+        aggregators = context_aggregators(
+            context, written=lambda: llm.written, user_params=user_aggregator_params(vad_stop_ms)
         )
         # Summarises with the call's current model, server, context size and keep-alive
         # time, as the session has them, so no second model gets loaded and none is
