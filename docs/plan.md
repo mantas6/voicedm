@@ -685,7 +685,12 @@ prompts (                        -- saved system prompts, never pruned
   `interrupted`. That is what the assistant aggregator reports: it sits after the output
   transport, which releases each sentence's text once its audio has played, so
   "spoken" means the sentences played to the end. A reply interrupted before its first
-  sentence finished is not stored. Hanging up mid-reply counts as an interruption.
+  sentence finished is not stored. Hanging up mid-reply counts as an interruption,
+  also once the whole reply has been written: with the client gone, the output
+  transport has nowhere to play it and lets the rest through at once, as if played, so
+  the assistant aggregator keeps no text that comes after the client has left and
+  counts the reply as interrupted (`connected` in `WrittenReplyAggregator`). This
+  holds for the rest of a reply that went on as well.
 - During a call, the live context keeps each reply as the model wrote it, not as it was
   stored (`replies.py`). The output transport hands on the spoken sentences one by one
   and the aggregator joins them with single spaces, which loses the model's line breaks

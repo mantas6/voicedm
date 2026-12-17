@@ -701,10 +701,12 @@ class Bot:
                 await recorder.resume()
             send({"type": "unheard", "resume": resume})
 
-        # The context keeps each reply as the model wrote it, so Ollama's cache holds.
+        # The context keeps each reply as the model wrote it, so Ollama's cache holds,
+        # and as far as the client heard it.
         aggregators = context_aggregators(
             context,
             written=lambda: llm.written,
+            connected=connection.is_connected,
             user_params=user_aggregator_params(vad_stop_ms),
             on_unheard=on_unheard,
         )

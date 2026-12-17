@@ -22,13 +22,18 @@ and Ollama continues that last message. What the voice then speaks joins the sam
 message (``continued``), so the reply stays one message, again as the model wrote it.
 A model can start the reply over instead of continuing it (some do when they reason
 first); then the new text replaces the old.
+
+Once the client has hung up or gone away, the output transport has nowhere to play
+the reply, so it lets the rest of it through at once, as if played. None of that was
+heard: a reply that ends after the client is gone counts as cut off where the client
+left (``connected``).
 """
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
-from pipecat.frames.frames import LLMFullResponseEndFrame
+from pipecat.frames.frames import LLMFullResponseEndFrame, TextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregator,
@@ -98,11 +103,22 @@ class WrittenReplyAggregator(LLMAssistantAggregator):
 
     A reply that follows another assistant message, rather than a user message,
     continues it: its text joins that message instead of becoming one of its own.
+
+    ``connected`` says whether the client is still there to hear the reply; text
+    released after it has gone is not kept, and the reply counts as interrupted.
     """
 
-    def __init__(self, context: LLMContext, *, written: Callable[[], str], **kwargs) -> None:
+    def __init__(
+        self,
+        context: LLMContext,
+        *,
+        written: Callable[[], str],
+        connected: Callable[[], bool] = lambda: True,
+        **kwargs,
+    ) -> None:
         super().__init__(context, **kwargs)
         self._written = written
+        self._connected = connected
         # The last reply kept, and the whitespace the model wrote after it.
         self._kept: dict | None = None
         self._space = ""
@@ -112,7 +128,14 @@ class WrittenReplyAggregator(LLMAssistantAggregator):
         user = self._paired_user_aggregator
         if isinstance(user, UnheardUserAggregator):
             user.reply_ended()
-        await super()._handle_llm_end(frame)
+        if self._connected():
+            await super()._handle_llm_end(frame)
+        else:
+            await self._trigger_assistant_turn_stopped(interrupted=True)
+
+    async def _handle_text(self, frame: TextFrame) -> None:
+        if self._connected():
+            await super()._handle_text(frame)
 
     def aggregation_string(self) -> str:
         spoken = super().aggregation_string()
@@ -173,12 +196,13 @@ def context_aggregators(
     context: LLMContext,
     *,
     written: Callable[[], str],
+    connected: Callable[[], bool] = lambda: True,
     user_params: LLMUserAggregatorParams | None = None,
     on_unheard: Callable[[bool], Awaitable[None]] | None = None,
 ) -> LLMContextAggregatorPair:
     """Pipecat's pair of context aggregators, with ``UnheardUserAggregator`` as the
     user one and ``WrittenReplyAggregator`` as the assistant one."""
-    assistant = WrittenReplyAggregator(context, written=written)
+    assistant = WrittenReplyAggregator(context, written=written, connected=connected)
     user = UnheardUserAggregator(
         context,
         params=user_params or LLMUserAggregatorParams(),

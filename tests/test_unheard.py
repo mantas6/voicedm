@@ -122,6 +122,30 @@ async def test_a_reply_cut_off_by_speech_without_words_goes_on(store):
     ]
 
 
+async def test_a_reply_that_goes_on_stays_cut_off_when_the_client_leaves(store):
+    session = await store.create_session("model-a", "Alpha.wav", "Be brief.")
+    hold = asyncio.Event()  # never set
+    replies = [[*CUT_REPLY, hold, " third."], ["The third", " sentence.", "\n\nThe end."]]
+    async with Call(store, session, HISTORY, replies) as call:
+        await call.say("Tell me a story")
+        await speaking(call)
+        await asyncio.sleep(3.5 * SENTENCE_SECONDS)  # three sentences have been played
+        await call.noise()
+        await told(call, 1)
+
+        async def going_on() -> bool:
+            return len(call.ollama.streams) == 2 and call.ollama.streams[1].finished
+
+        await eventually(going_on)
+        call.output.gone = True  # hung up before any of the rest was played
+        await asyncio.sleep(3 * SENTENCE_SECONDS)
+        messages = await store.messages(session["id"])
+    assert summary(messages) == [
+        ("user", "Tell me a story", None, False),
+        ("assistant", "Well. The first sentence. The second sentence.", "model-a", True),
+    ]
+
+
 async def test_a_reply_cut_off_before_anything_was_spoken_is_asked_for_again(store):
     session = await store.create_session("model-a", "Alpha.wav", "Be brief.")
     hold = asyncio.Event()  # never set: the first sentence is never finished

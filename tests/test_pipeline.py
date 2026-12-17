@@ -179,17 +179,22 @@ class PlaybackOutput(BaseOutputTransport):
 
     Like the WebRTC one, it releases the TTS text as its audio starts playing and
     drops what is queued when an interruption arrives, which is what lets the
-    assistant aggregator know how much of a reply was spoken.
+    assistant aggregator know how much of a reply was spoken. Once the client is
+    ``gone``, it plays nothing and lets the rest through at once, as the WebRTC one
+    does without a client.
     """
 
     def __init__(self) -> None:
         super().__init__(TransportParams(audio_out_enabled=True))
+        self.gone = False
 
     async def start(self, frame: StartFrame) -> None:
         await super().start(frame)
         await self.set_transport_ready(frame)
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+        if self.gone:
+            return False
         await asyncio.sleep(len(frame.audio) / 2 / frame.sample_rate / frame.num_channels)
         return True
 
@@ -278,6 +283,7 @@ class Call:
         aggregators = context_aggregators(
             self.context,
             written=lambda: self.llm.written,
+            connected=lambda: not self.output.gone,
             user_params=LLMUserAggregatorParams(
                 user_turn_strategies=UserTurnStrategies(
                     stop=[SpeechStopStrategy(user_speech_timeout=0.05)]
@@ -582,6 +588,21 @@ async def test_hang_up_mid_reply_saves_the_spoken_part(store):
     messages = await store.messages(session["id"])
     assert summary(messages) == [
         ("user", "Go on", None, False),
+        ("assistant", "The first sentence.", "model-a", True),
+    ]
+
+
+async def test_hang_up_with_the_whole_reply_queued_saves_the_spoken_part(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    replies = [["The first sentence.", " The second sentence.", " The third sentence."]]
+    # Written to the end: the rest waits to be played when the client leaves.
+    async with Call(store, session, [], replies) as call:
+        await call.say("Tell me a story")
+        await into_second_sentence(call)
+        call.output.gone = True  # hung up: the rest goes through unheard
+        messages = await call.wait_for_messages(2)
+    assert summary(messages) == [
+        ("user", "Tell me a story", None, False),
         ("assistant", "The first sentence.", "model-a", True),
     ]
 
