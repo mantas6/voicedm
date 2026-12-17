@@ -252,8 +252,8 @@ class StreamedReply(httpx.AsyncByteStream):
 
 class FakeOpenRouter:
     """OpenRouter's API as voicedm uses it, speaking its wire format: the public
-    model list (``models``, the recorded sample unless replaced), the key's status
-    and the account's credits, and chat completions, streamed as server-sent events
+    model list (``models``, the recorded sample unless replaced), the key's status,
+    and chat completions, streamed as server-sent events
     or not. Each chat request takes the next of ``replies``: a list for
     ``StreamedReply`` (or the text of an answer that is not streamed), or a whole
     ``httpx.Response`` such as an error.
