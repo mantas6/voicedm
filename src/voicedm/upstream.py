@@ -40,7 +40,7 @@ NO_KEEP_ALIVE = {"Connection": "close"}
 
 
 def ollama_body(
-    model: str, context_size: int, keep_alive: int, *, think: bool | None, **fields: Any
+    model: str, context_size: int, keep_alive: int, *, think: Think, **fields: Any
 ) -> dict[str, Any]:
     """The body of every request to Ollama that uses a model (all but an unload).
 
@@ -54,7 +54,8 @@ def ollama_body(
     ``think`` asks the model to reason before it answers (true) or not to (false);
     None sends nothing, and the model does as it does by default. Every caller has to
     say which (see ``think_option``). The option changes only how the model writes,
-    so a change never reloads it.
+    so a change never reloads it. Only a yes or no is sent: Ollama's own effort
+    levels are not used.
     """
     body = {
         "model": model,
@@ -62,7 +63,7 @@ def ollama_body(
         "keep_alive": keep_alive,
         "options": {"num_ctx": context_size},
     }
-    if think is not None:
+    if isinstance(think, bool):
         body["think"] = think
     return body
 
@@ -70,7 +71,7 @@ def ollama_body(
 def think_option(reasoning: str, *, side: bool = False) -> bool | None:
     """Ollama's ``think`` option for a session's ``reasoning`` setting ("default",
     "on" or "off"; see ``config.REASONINGS``): None (not sent) for the model's own
-    default.
+    default. An effort level, which only OpenRouter models offer, sends nothing.
 
     A ``side`` request, one whose answer is not spoken (a summary), never asks for
     reasoning: there it only costs time. It asks for none when the setting is off.
@@ -82,20 +83,31 @@ def think_option(reasoning: str, *, side: bool = False) -> bool | None:
     return None
 
 
+# Status codes that are about the account or the service, never about an option.
+NOT_REFUSALS = (401, 402, 403, 404, 408, 429)
+
+
 def think_refused(error: UpstreamError) -> bool:
-    """Whether Ollama refused a request because of its ``think`` option.
+    """Whether a server refused a request because of its reasoning option.
 
     Ollama answers ``think: true`` for a model it does not list as able to reason
     with HTTP 400 and "<model> does not support thinking"; other versions may refuse
-    other values in other words, which all name the option. A model's name, which the message
-    quotes, does not count: it may have "think" in it.
+    other values in other words, which all name the option. OpenRouter is taken to
+    answer a ``reasoning`` a model does not take (such as turning off one that always
+    reasons) with a 400 whose message speaks of reasoning or its effort, before the
+    stream or as its first chunk. A model's name, which a message quotes, does not
+    count: it may have "think" in it.
     """
-    if error.kind != "status" or error.status is None or not 400 <= error.status < 500:
+    if error.kind not in ("status", "error") or error.status is None:
         return False
-    return error.status != 404 and "think" in QUOTED.sub("", error.detail).lower()
+    if not 400 <= error.status < 500 or error.status in NOT_REFUSALS:
+        return False
+    detail = QUOTED.sub("", error.detail).lower()
+    return any(word in detail for word in ("think", "reasoning", "effort"))
 
 
 OLLAMA = "the language model server (Ollama)"
+OPENROUTER = "OpenRouter"
 CHATTERBOX = "the voice server (Chatterbox)"
 
 
@@ -104,17 +116,26 @@ class UpstreamError(RuntimeError):
 
     ``kind`` says how: ``unreachable`` (no connection), ``timeout``, ``status`` (an
     HTTP error status, in ``status``, with the server's own message in ``detail``),
-    ``error`` (an error reported in the middle of a streamed answer, in ``detail``),
-    ``invalid`` (an answer that could not be used) or ``empty`` (nothing installed).
+    ``error`` (an error reported in the middle of an answer, in ``detail``, with the
+    code the server gives it in ``status``, if any), ``cut`` (a streamed answer that
+    stopped before its end), ``invalid`` (an answer that could not be used) or
+    ``empty`` (nothing installed). ``meta`` has what else a server says of it (for
+    OpenRouter, its ``error_type`` and ``limit_source``).
     """
 
     def __init__(
-        self, message: str, kind: str = "invalid", status: int | None = None, detail: str = ""
+        self,
+        message: str,
+        kind: str = "invalid",
+        status: int | None = None,
+        detail: str = "",
+        meta: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.kind = kind
         self.status = status
         self.detail = detail
+        self.meta = meta or {}
 
 
 def error_detail(response: httpx.Response) -> str:
@@ -137,8 +158,12 @@ def ollama_service(server: str) -> str:
 
 def explain(error: UpstreamError, service: str, what: str = "") -> str:
     """A message for the page about a failed request to ``service`` (how a backend
-    names its LLM server, such as ``OLLAMA`` or an ``ollama_service``, or
-    ``CHATTERBOX``). ``what`` names the model or voice the request was for."""
+    names its LLM server, such as ``OLLAMA``, an ``ollama_service`` or ``OPENROUTER``,
+    or ``CHATTERBOX``). ``what`` names the model or voice the request was for."""
+    if service == OPENROUTER:
+        from voicedm.openrouter import explain_openrouter
+
+        return explain_openrouter(error, what)
     llm = service != CHATTERBOX
     if error.kind == "unreachable":
         return f"Cannot reach {service}."
@@ -204,18 +229,24 @@ async def reachable(client: httpx.AsyncClient, url: str, **kwargs: Any) -> bool:
 
 
 # The value sent for a session's reasoning setting: None (nothing sent, the model
-# does as it does by default) or whether to reason. See ``think_option``.
-Think = bool | None
+# does as it does by default), whether to reason, or (OpenRouter) an effort level or
+# the least reasoning a model allows. Each backend makes it from the setting
+# (``LLMBackend.think_option``) and turns it into its request.
+Think = bool | str | None
 
 
 @dataclass(frozen=True, slots=True)
 class Usage:
     """The token counts of a finished request, as its backend reports them, and the
-    backend's own line about it for the log (``detail``)."""
+    backend's own line about it for the log (``detail``); what it cost (``cost``, in
+    the server's credits) and how many of the reply tokens were reasoning, when the
+    server says."""
 
     prompt_tokens: int
     reply_tokens: int
     detail: str
+    cost: float | None = None
+    reasoning_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +291,25 @@ class LLMBackend(ABC):
     def service(self, alone: bool) -> str:
         """How messages name this server; ``alone`` when it is the only LLM server."""
 
+    @property
+    def label(self) -> str:
+        """How a short message names it ("not available on …")."""
+        return self.name
+
+    def think_option(self, reasoning: str, *, side: bool = False) -> Think:
+        """The think value for a session's ``reasoning`` setting (Ollama's: see
+        ``think_option``); ``side`` for a request whose answer is not spoken."""
+        return think_option(reasoning, side=side)
+
+    async def has_model(self, model: str) -> bool | None:
+        """Whether it offers ``model``; None when it cannot tell now. Raises
+        ``UpstreamError`` when it cannot be asked."""
+        return model in await self.list_models()
+
+    async def context_length(self, model: str) -> int | None:
+        """The most tokens of context ``model`` takes, if the server says."""
+        return None
+
     async def ok(self) -> bool:
         """Whether the server answers (``HEALTH``)."""
         return True
@@ -282,9 +332,11 @@ class LLMBackend(ABC):
         context_size: int,
         keep_alive: int,
         think: Think,
+        fast_provider: bool = True,
     ) -> str:
         """A one-off chat request, not streamed; the reply text without reasoning.
-        ``limit`` bounds the whole request, in seconds."""
+        ``limit`` bounds the whole request, in seconds. ``fast_provider`` asks a
+        server that picks among providers for the one that answers first."""
 
     @abstractmethod
     def stream_chat(
@@ -295,6 +347,7 @@ class LLMBackend(ABC):
         context_size: int,
         keep_alive: int,
         think: Think,
+        fast_provider: bool = True,
     ) -> AsyncIterator[ChatPiece]:
         """A streamed chat request, piece by piece. Raises ``UpstreamError`` on
         failure, also for an error reported in the middle of the answer. Leaving the
@@ -376,6 +429,7 @@ class OllamaBackend(LLMBackend):
         context_size: int,
         keep_alive: int,
         think: Think,
+        fast_provider: bool = True,
     ) -> str:
         """Any reasoning comes apart from the text (``message.thinking``) and is
         dropped."""
@@ -401,6 +455,7 @@ class OllamaBackend(LLMBackend):
         context_size: int,
         keep_alive: int,
         think: Think,
+        fast_provider: bool = True,
     ) -> AsyncIterator[ChatPiece]:
         """Each line Ollama sends as a piece: ``message.content`` is the text,
         ``message.thinking`` the reasoning, and the last line has ``done`` and the
@@ -539,6 +594,11 @@ class Upstreams:
         """How messages name an LLM server."""
         return self.backend(server).service(alone=len(self.backends) == 1)
 
+    def think_option(self, reasoning: str, server: str | None, *, side: bool = False) -> Think:
+        """The think value LLM server ``server`` gets for a session's ``reasoning``
+        setting (see ``LLMBackend.think_option``)."""
+        return self.backend(server).think_option(reasoning, side=side)
+
     async def chatterbox_ok(self) -> bool:
         url = f"{self.chatterbox_url}/v1/audio/voices"
         return await reachable(self.client, url, headers=NO_KEEP_ALIVE)
@@ -549,6 +609,12 @@ class Upstreams:
         names = self._with(HEALTH)
         answers = await asyncio.gather(*(self.backends[name].ok() for name in names))
         return dict(zip(names, answers, strict=True))
+
+    def llm_health(self, asked: dict[str, bool]) -> dict[str, bool]:
+        """Every LLM server, by name in order: the answer of each one the health
+        check asked (``asked``), and true for each it may not ask (OpenRouter), which
+        counts as there while it is configured."""
+        return {name: asked.get(name, True) for name in self.backends}
 
     async def health(
         self, chatterbox: bool = False
@@ -629,6 +695,10 @@ class Upstreams:
         lists it. If none does (or none answers), it gets no server, which is then
         found when the model is used. With a single server nothing needs asking.
         Without ``preferred``: the first model of the first server that answers.
+        A server whose health is not asked (OpenRouter, whose models are the saved
+        ones) is a fallback only: its first model is taken when no other server is
+        configured or every other one answered with none, never because another one
+        is down, which would send the first conversation to a paid service unasked.
         """
         if preferred and len(self.backends) == 1:
             return preferred, self.first_server
@@ -637,12 +707,15 @@ class Upstreams:
         if preferred:
             found = (name for name, models in answered.items() if preferred in models)
             return preferred, next(found, None)
+        fallback = set(self.backends) - set(self._with(HEALTH))
+        down = len(answered) < len(listings)
         for name, models in answered.items():
-            if models:
+            if models and not (name in fallback and down):
                 return models[0], name
-        if answered:
-            raise UpstreamError("Ollama has no models installed", "empty")
-        raise next(iter(listings.values()))  # no server answered: why the first did not
+        failed = [e for e in listings.values() if isinstance(e, UpstreamError)]
+        if failed:
+            raise failed[0]  # why the first server that did not answer did not
+        raise UpstreamError("no models are installed or saved", "empty")
 
     async def resolve_voice(self, preferred: str | None) -> str:
         """``preferred`` if set, else the first listed voice."""
@@ -663,6 +736,7 @@ class Upstreams:
         context_size: int,
         keep_alive: int,
         think: Think,
+        fast_provider: bool = True,
     ) -> str:
         """A one-off chat request to LLM server ``server``, not streamed; the reply
         text, without any reasoning.
@@ -671,7 +745,13 @@ class Upstreams:
         ``limit`` bounds the whole request, in seconds.
         """
         return await self.backend(server).chat(
-            model, messages, limit, context_size=context_size, keep_alive=keep_alive, think=think
+            model,
+            messages,
+            limit,
+            context_size=context_size,
+            keep_alive=keep_alive,
+            think=think,
+            fast_provider=fast_provider,
         )
 
     def stream_chat(
@@ -683,6 +763,7 @@ class Upstreams:
         context_size: int,
         keep_alive: int,
         think: Think,
+        fast_provider: bool = True,
     ) -> AsyncIterator[ChatPiece]:
         """A streamed chat request to LLM server ``server``: the answer piece by piece
         (see ``ChatPiece``). Raises ``UpstreamError`` on failure, also for an error
@@ -692,7 +773,12 @@ class Upstreams:
         makes the server stop generating.
         """
         return self.backend(server).stream_chat(
-            model, messages, context_size=context_size, keep_alive=keep_alive, think=think
+            model,
+            messages,
+            context_size=context_size,
+            keep_alive=keep_alive,
+            think=think,
+            fast_provider=fast_provider,
         )
 
     async def warm_up_chatterbox(self, voice: str) -> None:
@@ -735,6 +821,18 @@ class Upstreams:
         if not self.can(server, LOADED_CONTEXT):
             return None
         return await self.backend(server).loaded_context(model)
+
+    async def context_limit(self, model: str, server: str | None) -> int | None:
+        """The most context ``model`` gets on ``server``: the size it was loaded with
+        where the server tells (Ollama), else the most the model takes, where the
+        server says (OpenRouter's ``context_length``); None if neither is known."""
+        if self.can(server, LOADED_CONTEXT):
+            return await self.backend(server).loaded_context(model)
+        try:
+            return await self.backend(server).context_length(model)
+        except UpstreamError as e:
+            logger.info(f"Cannot tell how much context {model} takes: {e}")
+            return None
 
     async def memory_all(self) -> dict[str, list[dict[str, Any]] | UpstreamError]:
         """The loaded models of each LLM server that tells them (``MEMORY``; see
@@ -805,14 +903,24 @@ class Upstreams:
         answered = True
         for name in names:
             try:
-                if model in await self.list_models(name):
-                    return None
+                found = await self.backend(name).has_model(model)
             except UpstreamError as e:
                 logger.info(f"Not checking the model {model!r} on {name}: not available: {e}")
+                found = None
+            if found:
+                return None
+            if found is None:
                 answered = False
         if not answered:
             return None
-        where = "Ollama" if len(self.backends) == 1 else (server or "any Ollama server")
+        if server:
+            where = self.backend(server).label
+        elif len(self.backends) > 1:
+            where = (
+                "any server" if self._with(HEALTH) != list(self.backends) else "any Ollama server"
+            )
+        else:
+            where = self.backend().label if not self._with(HEALTH) else "Ollama"
         return f"The model “{model}” is not available on {where}."
 
     async def check_voice(self, voice: str) -> str | None:

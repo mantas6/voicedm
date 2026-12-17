@@ -623,11 +623,15 @@ class FakeBackend(LLMBackend):
         self.asked.append(("describe_models",))
         return [{"name": "vendor/fake", "price": 1}]
 
-    async def chat(self, model, messages, limit, *, context_size, keep_alive, think) -> str:
+    async def chat(
+        self, model, messages, limit, *, context_size, keep_alive, think, fast_provider=True
+    ) -> str:
         self.asked.append(("chat", model, context_size, think))
         return "from the fake"
 
-    async def stream_chat(self, model, messages, *, context_size, keep_alive, think):
+    async def stream_chat(
+        self, model, messages, *, context_size, keep_alive, think, fast_provider=True
+    ):
         self.asked.append(("stream_chat", model, context_size, think))
         yield ChatPiece(reasoning="Hm.")
         yield ChatPiece(text="Hi.")

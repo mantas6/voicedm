@@ -69,7 +69,7 @@ DEFAULT_FAST_PROVIDER = True
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
 # The name the OpenRouter server is shown and stored under. No Ollama server may have
 # it.
-OPENROUTER = "openrouter"
+OPENROUTER_SERVER = "openrouter"
 # ``VOICEDM_OLLAMA_URL`` set to this configures no Ollama server (OpenRouter only).
 NO_OLLAMA = "off"
 
@@ -111,9 +111,9 @@ def server_name(url: str) -> str:
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError(f"VOICEDM_OLLAMA_URL: {url!r} is not an http:// or https:// URL")
     name = parts.netloc.rpartition("@")[2]
-    if name == OPENROUTER:
+    if name == OPENROUTER_SERVER:
         raise ValueError(
-            f"VOICEDM_OLLAMA_URL: an Ollama server cannot be called {OPENROUTER!r}, "
+            f"VOICEDM_OLLAMA_URL: an Ollama server cannot be called {OPENROUTER_SERVER!r}, "
             "which is the name of the OpenRouter server; use its address or another name"
         )
     return name
