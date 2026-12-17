@@ -52,9 +52,12 @@ from voicedm.unheard import UnheardUserAggregator
 # starting the reply over, in characters other than whitespace.
 RESTART_CHARS = 40
 # A continuation that starts with the reply's first word and, within its first
-# RETOLD_WITHIN words, repeats RETOLD_RUN words in a row of the reply's first sentence
-# tells the reply over in other words.
+# RETOLD_WITHIN words, repeats RETOLD_RUN words in a row of the reply's first sentence,
+# or RETOLD_SHORT_RUNS different runs of RETOLD_SHORT_RUN words of it, tells the reply
+# over in other words.
 RETOLD_RUN = 5
+RETOLD_SHORT_RUN = 3
+RETOLD_SHORT_RUNS = 2
 RETOLD_WITHIN = 30
 # Marks that go right after the word before them, with no space.
 ATTACHED = ",.;:!?)]}…”’%'"
@@ -76,16 +79,24 @@ def retold(before: str, continuation: str) -> bool:
     the same word, written with a capital as at the start of a reply, and soon
     repeats a run of words of the reply's first sentence ("Once upon a time there was
     a small grey cat named Miso." told over as "Once to the left of the bakery, a
-    small grey cat named Miso ..."). A reply that goes on mentions such things again
-    too, but rarely five words in a row of its own opening, after its first word."""
+    small grey cat named Miso ..."), or two shorter runs of it ("In a quiet old
+    library, there lived an owl named Hoot." told over as "In a quiet, ancient
+    library, an owl named Orion ..."). A reply that goes on mentions such things
+    again too, but rarely five words in a row of its own opening after its first
+    word, or two runs of three of them after starting with the same word."""
     first, again = _words(before), _words(continuation)
     if not first or not again or again[0] != first[0] or not again[0][0].isupper():
         return False
     end = _SENTENCE_END.search(before)
     opening = [w.lower() for w in _words(before[: end.end()] if end else before)]
-    runs = {tuple(opening[i : i + RETOLD_RUN]) for i in range(1, len(opening) - RETOLD_RUN + 1)}
     told = [w.lower() for w in again[:RETOLD_WITHIN]]
-    return any(tuple(told[i : i + RETOLD_RUN]) in runs for i in range(1, len(told)))
+
+    def runs(words: list[str], size: int, start: int = 0) -> set[tuple[str, ...]]:
+        return {tuple(words[i : i + size]) for i in range(start, len(words) - size + 1)}
+
+    if runs(opening, RETOLD_RUN, 1) & runs(told, RETOLD_RUN, 1):
+        return True
+    return len(runs(opening, RETOLD_SHORT_RUN) & runs(told, RETOLD_SHORT_RUN)) >= RETOLD_SHORT_RUNS
 
 
 def restarted(before: str, continuation: str) -> bool:

@@ -350,6 +350,18 @@ MISO_RETOLD = (
     "out of the oven."
 )
 
+# Seen from a model that always reasons, asked to go on with a story cut after its
+# third sentence: it told it over with another name.
+OWL = (
+    "In a quiet old library, there lived an owl named Hoot. Every night, Hoot would "
+    "perch on the top shelf and watch over the silent stacks. He loved the scent of old "
+    "paper and the rustle of turning pages."
+)
+OWL_RETOLD = (
+    "In a quiet, ancient library, an owl named Orion perched on the highest shelf and "
+    "watched over the rows of books."
+)
+
 
 @pytest.mark.parametrize(
     ("before", "after", "together"),
@@ -378,6 +390,11 @@ def test_a_continuation_joins_with_one_gap(before, after, together):
         (MISO + " ", "Once a day, Miso went down to the shop.", False),
         (MISO + " ", "Every morning, the small grey cat named Miso woke up.", False),
         ("Once upon a time.", "Once upon a time.", True),
+        (OWL, OWL_RETOLD, True),
+        (OWL + " ", OWL_RETOLD, True),
+        # The same first words once more, but going on.
+        (OWL + " ", "In a quiet corner, he found a book nobody had opened.", False),
+        (OWL + " ", "In the morning, the owl named Hoot slept.", False),
     ],
 )
 def test_telling_the_reply_over_in_other_words_counts_as_starting_over(before, after, over):

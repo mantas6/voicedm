@@ -1019,8 +1019,17 @@ whitespace either wrote, a line break before a space, or a space when neither wr
 one and the continuation does not start with a mark such as a comma), and counts as
 starting over not only a continuation that repeats the first 40 letters but also one
 that starts with the reply's first word, capitalised, and within its first 30 words
-repeats five words in a row of the reply's first sentence (`retold`); the new text then
-replaces the old. The rule does not ask that the heard part end mid-sentence: in a call
+repeats five words in a row of the reply's first sentence, or two different runs of
+three words of it (`retold`); the new text then replaces the old. The second form was
+added after the end-to-end check, where a model that always reasons told a story over
+with another name ("In a quiet, ancient library, an owl named Orion …" after "In a
+quiet old library, there lived an owl named Hoot. …"), which the first did not catch,
+so the stored message held both tellings. The page applies the same rule while the
+text comes in (`startedOver` and `retold` in `app.js`), so the live transcript and the
+stored message agree. What is still not caught: in the same check that model, asked
+three more times to go on after a noise, told the story over each time, twice
+starting with another first word ("Finn the fox had found …" after "In a tall
+lighthouse …"); such a reply keeps both tellings. The rule does not ask that the heard part end mid-sentence: in a call
 it always ends at a sentence end, since the voice speaks whole sentences. Should a
 request ever be refused as put (HTTP 400 or 422) while going on, the reply stays as it
 was, logged only, without an error for the user.

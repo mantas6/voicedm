@@ -1947,15 +1947,58 @@ function resumeBotReply() {
   renderBotReply(reply);
 }
 
-// Whether the text of a reply that went on repeats the start of what came before it
-// (as replies.restarted on the server): the model started the reply over.
+// Whether the text of a reply that went on repeats the start of what came before it,
+// word for word or in other words (as replies.restarted on the server): the model
+// started the reply over. Null while too little of it has come to tell.
 const RESTART_CHARS = 40;
+const RETOLD_RUN = 5;
+const RETOLD_SHORT_RUN = 3;
+const RETOLD_SHORT_RUNS = 2;
+const RETOLD_WITHIN = 30;
+const SENTENCE_END = /[.!?…]+(?=[\s"”’')\]*]|$)/u;
 
 function startedOver(reply) {
   const before = reply.before.replace(/\s+/g, "").slice(0, RESTART_CHARS);
-  const after = reply.generated.slice(reply.before.length).replace(/\s+/g, "");
-  if (after.length < before.length) return null; // too early to tell
-  return after.startsWith(before);
+  const text = reply.generated.slice(reply.before.length);
+  const after = text.replace(/\s+/g, "");
+  if (after.length >= before.length && after.startsWith(before)) return true;
+  // A word still being written is left out until it is whole.
+  const told = textWords(text);
+  if (/[\p{L}\p{N}]$/u.test(text)) told.pop();
+  if (retold(reply.before, told)) return true;
+  if (after.length < before.length || told.length < RETOLD_WITHIN) return null;
+  return false;
+}
+
+function textWords(text) {
+  return text.match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+// Word runs of `size` in `words`, from `start` on, as strings.
+function wordRuns(words, size, start = 0) {
+  const runs = new Set();
+  for (let i = start; i + size <= words.length; i++) runs.add(words.slice(i, i + size).join(" "));
+  return runs;
+}
+
+// Whether the words of a continuation tell `before` over in other words (as
+// replies.retold): the same first word, with a capital, and soon five words in a row
+// of the reply's first sentence, or two different runs of three of them.
+function retold(before, again) {
+  const first = textWords(before);
+  if (!first.length || !again.length || again[0] !== first[0] || !/^\p{Lu}/u.test(again[0])) {
+    return false;
+  }
+  const end = SENTENCE_END.exec(before);
+  const opening = textWords(end ? before.slice(0, end.index + end[0].length) : before).map(
+    (w) => w.toLowerCase(),
+  );
+  const told = again.slice(0, RETOLD_WITHIN).map((w) => w.toLowerCase());
+  const long = wordRuns(told, RETOLD_RUN, 1);
+  if ([...wordRuns(opening, RETOLD_RUN, 1)].some((run) => long.has(run))) return true;
+  const short = wordRuns(told, RETOLD_SHORT_RUN);
+  const shared = [...wordRuns(opening, RETOLD_SHORT_RUN)].filter((run) => short.has(run));
+  return shared.length >= RETOLD_SHORT_RUNS;
 }
 
 // The part of `generated` after the text matching `spoken`, ignoring whitespace.
