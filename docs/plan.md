@@ -741,10 +741,28 @@ servers mid-call, and the summariser shares the client with the call.
 ### The key
 
 `VOICEDM_OPENROUTER_API_KEY`, or better `VOICEDM_OPENROUTER_API_KEY_FILE` (a file
-holding the key; setting both is refused at startup). It is sent as `Authorization:
-Bearer <key>`. The key stays on the server: never sent to the page, never logged (the
-request logging must not print headers), never stored in SQLite. No attribution
-headers (`HTTP-Referer`, `X-Title`) are sent.
+holding the key). It is sent as `Authorization: Bearer <key>`, and only to the
+requests that need it (chat, `/key`, `/credits`; the public model list gets none).
+The key stays on the server: never sent to the page, never logged (the request
+logging does not print headers), never stored in SQLite. No attribution headers
+(`HTTP-Referer`, `X-Title`) are sent.
+
+- In the program the key is a `config.Secret`, whose `repr` and `str` hide it, so a
+  dump of the configuration, an exception or a log line that shows the config does
+  not show the key; the `Config` field is also left out of its `repr`. Error text
+  from OpenRouter is cleaned of the key before it is logged or shown, should a
+  server ever echo it. Tests check the log (loguru and the standard `logging`, at
+  DEBUG), every OpenRouter endpoint's answers and the database file.
+- Setting both variables is refused at startup, as is a key file that cannot be
+  read, is empty, or holds more than one word (white space around the key is
+  dropped). The server does not start then, rather than run without the OpenRouter
+  the owner meant to have; the message names the file, never its content.
+- OpenRouter alone: `VOICEDM_OLLAMA_URL=off` configures no Ollama server, which is
+  allowed only with a key. Everything that needs an Ollama server asks
+  `Upstreams.can` already, so nothing else changes: `/api/health` then has no
+  Ollama servers (`upstreams.ollama` is false, `llm_servers` has `openrouter`), the
+  Memory tab and "Unload all" list nothing. A new session takes the first saved
+  OpenRouter model.
 
 ### Requests
 
@@ -1477,7 +1495,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_HOST` | `0.0.0.0` | Listen address |
 | `VOICEDM_PORT` | `8780` | Listen port |
 | `VOICEDM_DATA_DIR` | `./data` | SQLite database and model cache |
-| `VOICEDM_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL, or several separated by commas |
+| `VOICEDM_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL, or several separated by commas; `off` for none (only with an OpenRouter key) |
 | `VOICEDM_CHATTERBOX_URL` | `http://localhost:8004` | Chatterbox TTS server base URL |
 | `VOICEDM_WHISPER_MODEL` | `base.en` | faster-whisper model name, or a directory holding a converted model |
 | `VOICEDM_PARAKEET` | `fp32` | Parakeet build to offer (`fp32` or `int8`), or `off` |
@@ -1489,6 +1507,11 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_SUMMARY_TIMEOUT` | `300` | Seconds for one summarisation request |
 | `VOICEDM_SESSION_MAX_AGE_DAYS` | `14` | Sessions not used for this many days are deleted; `0` keeps them all |
 | `VOICEDM_LOG_LEVEL` | `INFO` | Log level; `DEBUG` adds Pipecat's per-frame detail, including conversation text |
+| `VOICEDM_OPENROUTER_API_KEY` | unset | OpenRouter API key; without a key (here or in the file) OpenRouter is off |
+| `VOICEDM_OPENROUTER_API_KEY_FILE` | unset | File holding the key (preferred); setting both is refused |
+| `VOICEDM_OPENROUTER_MODELS` | unset | Model ids to save on the first start with a key, separated by commas |
+| `VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION` | `false` | `true` drops `data_collection: "deny"` (yes/no, on/off and 1/0 work too) |
+| `VOICEDM_OPENROUTER_URL` | `https://openrouter.ai/api/v1` | For a stand-in in tests and the VM test only |
 
 The summary settings have no dedicated NixOS module options; set them through the
 module's `environment` option. The context size is a setting of each session, not of

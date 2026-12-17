@@ -504,8 +504,6 @@ class Upstreams:
         *,
         backends: Iterable[LLMBackend] = (),
     ) -> None:
-        if not ollama:
-            raise ValueError("at least one Ollama server is needed")
         self.backends: dict[str, LLMBackend] = {
             name: OllamaBackend(name, url, client) for name, url in ollama.items()
         }
@@ -513,6 +511,8 @@ class Upstreams:
             if backend.name in self.backends:
                 raise ValueError(f"two LLM servers are called {backend.name!r}")
             self.backends[backend.name] = backend
+        if not self.backends:
+            raise ValueError("at least one LLM server is needed")
         self.chatterbox_url = chatterbox_url.rstrip("/")
         self.client = client
         self.tts_timeout = tts_timeout

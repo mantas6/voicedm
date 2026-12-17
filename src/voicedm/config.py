@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -50,14 +50,28 @@ SILENCE_TIMEOUTS = (0, 15, 30, 60, 120, 300)
 DEFAULT_SILENCE_TIMEOUT = 0
 
 # Whether a session's model reasons before it answers (``reasoning``): as the model
-# does by default (Ollama's ``think`` option is not sent, as before the setting), or
-# asked to (on) or not to (off). Reasoning makes the spoken reply start later. Later
-# sessions copy theirs.
+# does by default (nothing is asked, as before the setting), asked to (on) or not to
+# (off), or, for an OpenRouter model that takes them, asked to with one of the effort
+# levels OpenRouter knows (highest first). Which of these a model offers depends on
+# the model (see ``openrouter.reasoning_choices``); an Ollama model offers the first
+# three. Reasoning makes the spoken reply start later. Later sessions copy theirs.
 REASONING_DEFAULT = "default"
 REASONING_ON = "on"
 REASONING_OFF = "off"
-REASONINGS = (REASONING_DEFAULT, REASONING_ON, REASONING_OFF)
+EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal")
+REASONINGS = (REASONING_DEFAULT, REASONING_ON, REASONING_OFF, *EFFORTS)
 DEFAULT_REASONING = REASONING_DEFAULT
+# Whether OpenRouter is asked to pick the provider that answers first (``fast_provider``,
+# "Prefer the fastest provider"). Later sessions copy theirs.
+DEFAULT_FAST_PROVIDER = True
+
+# OpenRouter's API; ``VOICEDM_OPENROUTER_URL`` changes it for a stand-in in tests.
+OPENROUTER_URL = "https://openrouter.ai/api/v1"
+# The name the OpenRouter server is shown and stored under. No Ollama server may have
+# it.
+OPENROUTER = "openrouter"
+# ``VOICEDM_OLLAMA_URL`` set to this configures no Ollama server (OpenRouter only).
+NO_OLLAMA = "off"
 
 # The builds of the Parakeet model the server can run (``VOICEDM_PARAKEET``), and the
 # default. On noisy test speech the full-precision build (2.5 GB, about 2.5 GB of
@@ -91,11 +105,18 @@ def parse_urls(value: str | Iterable[str]) -> tuple[str, ...]:
 
 def server_name(url: str) -> str:
     """The short name a server is shown and stored under: the host and port of its
-    URL (``gpu.example.lan:11434``), without any user name or password in it."""
+    URL (``gpu.example.lan:11434``), without any user name or password in it. The
+    name of the OpenRouter server is taken."""
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError(f"VOICEDM_OLLAMA_URL: {url!r} is not an http:// or https:// URL")
-    return parts.netloc.rpartition("@")[2]
+    name = parts.netloc.rpartition("@")[2]
+    if name == OPENROUTER:
+        raise ValueError(
+            f"VOICEDM_OLLAMA_URL: an Ollama server cannot be called {OPENROUTER!r}, "
+            "which is the name of the OpenRouter server; use its address or another name"
+        )
+    return name
 
 
 def server_names(urls: Iterable[str]) -> dict[str, str]:
@@ -114,12 +135,99 @@ def server_names(urls: Iterable[str]) -> dict[str, str]:
     return servers
 
 
+class Secret:
+    """A value that must not be shown: its ``repr`` and ``str`` hide it, so it stays
+    out of the log, error messages and dumps of the configuration. ``reveal()``
+    gives it to the one place that sends it."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def reveal(self) -> str:
+        return self._value
+
+    def __repr__(self) -> str:
+        return "Secret('…')"
+
+    __str__ = __repr__
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Secret) and other._value == self._value
+
+    def __hash__(self) -> int:
+        return hash(self._value)
+
+    def __reduce__(self):
+        raise TypeError("a Secret is not to be pickled")
+
+
+def truth(name: str, value: str | None, default: bool) -> bool:
+    """A yes/no environment variable: true/false, yes/no, on/off or 1/0."""
+    if value is None:
+        return default
+    lowered = value.lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"VOICEDM_{name} must be true or false, not {value!r}")
+
+
+def read_key(env_key: str | None, key_file: str | None) -> Secret | None:
+    """The OpenRouter API key from ``VOICEDM_OPENROUTER_API_KEY`` or from the file
+    ``VOICEDM_OPENROUTER_API_KEY_FILE`` names, without white space around it; None
+    when neither is set.
+
+    Setting both is refused, as is a file that cannot be read or holds no key: the
+    server does not start rather than run without the OpenRouter the owner meant to
+    have. The messages name the file, never what is in it.
+    """
+    if env_key and key_file:
+        raise ValueError(
+            "VOICEDM_OPENROUTER_API_KEY and VOICEDM_OPENROUTER_API_KEY_FILE are both set; "
+            "set only one (the file is better: the key then stays out of the environment)"
+        )
+    if key_file:
+        try:
+            text = Path(key_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as e:
+            reason = e.strerror if isinstance(e, OSError) and e.strerror else type(e).__name__
+            raise ValueError(
+                f"VOICEDM_OPENROUTER_API_KEY_FILE: cannot read {key_file}: {reason}"
+            ) from None
+        key = text.strip()
+        if not key:
+            raise ValueError(f"VOICEDM_OPENROUTER_API_KEY_FILE: {key_file} holds no key")
+        if any(char.isspace() for char in key):
+            raise ValueError(
+                f"VOICEDM_OPENROUTER_API_KEY_FILE: {key_file} holds more than one word; "
+                "it must hold the key alone"
+            )
+        return Secret(key)
+    return Secret(env_key) if env_key else None
+
+
+def parse_ids(value: str | Iterable[str]) -> tuple[str, ...]:
+    """OpenRouter model ids from a comma-separated list (or an iterable of them), in
+    the given order, without empty entries or repeats."""
+    items = value.split(",") if isinstance(value, str) else value
+    ids: list[str] = []
+    for item in items:
+        model = item.strip()
+        if model and model not in ids:
+            ids.append(model)
+    return tuple(ids)
+
+
 @dataclass(frozen=True)
 class Config:
     host: str = "0.0.0.0"
     port: int = 8780
     data_dir: Path = Path("./data")
-    # Ollama servers, in the configured order; a new session prefers the first.
+    # Ollama servers, in the configured order; a new session prefers the first. None
+    # at all only with OpenRouter (``VOICEDM_OLLAMA_URL=off``).
     ollama_urls: tuple[str, ...] = ("http://localhost:11434",)
     chatterbox_url: str = "http://localhost:8004"
     whisper_model: str = "base.en"
@@ -138,13 +246,28 @@ class Config:
     # Loguru level for the service's log; DEBUG adds Pipecat's per-frame detail
     # (including conversation text).
     log_level: str = "INFO"
+    # The OpenRouter API key; None leaves OpenRouter off. Never shown (``Secret``).
+    openrouter_key: Secret | None = field(default=None, repr=False)
+    openrouter_url: str = OPENROUTER_URL
+    # Whether providers that may keep or train on requests may be used; off sends
+    # ``provider.data_collection: "deny"`` with every request.
+    openrouter_allow_data_collection: bool = False
+    # Model ids saved for the model screen on the first start with a key.
+    openrouter_models: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         urls = parse_urls(self.ollama_urls)
-        if not urls:
-            raise ValueError("VOICEDM_OLLAMA_URL must name at least one Ollama server")
+        if not urls and self.openrouter_key is None:
+            raise ValueError(
+                "VOICEDM_OLLAMA_URL must name at least one Ollama server, unless an "
+                "OpenRouter key is set (VOICEDM_OPENROUTER_API_KEY_FILE)"
+            )
         server_names(urls)  # names must be unique
         object.__setattr__(self, "ollama_urls", urls)
+        object.__setattr__(self, "openrouter_url", self.openrouter_url.rstrip("/"))
+        object.__setattr__(self, "openrouter_models", parse_ids(self.openrouter_models))
+        if self.openrouter_key is not None and not isinstance(self.openrouter_key, Secret):
+            raise TypeError("openrouter_key must be a Secret")
         if self.parakeet is not None and self.parakeet not in PARAKEET_VARIANTS:
             raise ValueError(
                 f"VOICEDM_PARAKEET must be one of {', '.join(PARAKEET_VARIANTS)} or off, "
@@ -164,6 +287,11 @@ class Config:
         """Server name -> base URL, in the configured order."""
         return server_names(self.ollama_urls)
 
+    @property
+    def openrouter(self) -> bool:
+        """Whether OpenRouter is configured (a key is set)."""
+        return self.openrouter_key is not None
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Config:
         env = os.environ if env is None else env
@@ -173,6 +301,7 @@ class Config:
             return value or None
 
         defaults = cls()
+        ollama = get("OLLAMA_URL")
         max_age = int(get("SESSION_MAX_AGE_DAYS") or defaults.session_max_age_days)
         parakeet = (get("PARAKEET") or defaults.parakeet or "off").lower()
         if max_age < 0:
@@ -181,7 +310,9 @@ class Config:
             host=get("HOST") or defaults.host,
             port=int(get("PORT") or defaults.port),
             data_dir=Path(get("DATA_DIR") or defaults.data_dir),
-            ollama_urls=parse_urls(get("OLLAMA_URL") or defaults.ollama_urls),
+            ollama_urls=()
+            if ollama and ollama.lower() == NO_OLLAMA
+            else parse_urls(ollama or defaults.ollama_urls),
             chatterbox_url=(get("CHATTERBOX_URL") or defaults.chatterbox_url).rstrip("/"),
             whisper_model=get("WHISPER_MODEL") or defaults.whisper_model,
             parakeet=None if parakeet == "off" else parakeet,
@@ -193,4 +324,12 @@ class Config:
             summary_timeout=float(get("SUMMARY_TIMEOUT") or defaults.summary_timeout),
             session_max_age_days=max_age,
             log_level=(get("LOG_LEVEL") or defaults.log_level).upper(),
+            openrouter_key=read_key(get("OPENROUTER_API_KEY"), get("OPENROUTER_API_KEY_FILE")),
+            openrouter_url=get("OPENROUTER_URL") or defaults.openrouter_url,
+            openrouter_allow_data_collection=truth(
+                "OPENROUTER_ALLOW_DATA_COLLECTION",
+                get("OPENROUTER_ALLOW_DATA_COLLECTION"),
+                defaults.openrouter_allow_data_collection,
+            ),
+            openrouter_models=parse_ids(get("OPENROUTER_MODELS") or ""),
         )
