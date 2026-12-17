@@ -70,6 +70,7 @@ from voicedm.config import (
     DEFAULT_FAST_PROVIDER,
     DEFAULT_KEEP_ALIVE,
     DEFAULT_REASONING,
+    OPENROUTER_SERVER,
     REASONING_LABELS,
 )
 from voicedm.openrouter import CHEAPEST
@@ -203,7 +204,8 @@ class ThinkOption:
         sent to the model again and the request is to be made once more without it."""
         if value is None or not isinstance(error, UpstreamError) or not think_refused(error):
             return False
-        logger.warning(f"{server} refused think={value} for {model}: {error.detail}")
+        name = "OpenRouter" if server == OPENROUTER_SERVER else "Ollama"
+        logger.warning(f"{name} refused think={value} for {model} on {server}: {error.detail}")
         if value == CHEAPEST:
             message = ""  # only summaries asked for it: nothing the page needs to know
         elif isinstance(value, str):
