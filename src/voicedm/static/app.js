@@ -2156,7 +2156,12 @@ function onServerMessage(call, event) {
     case "bot-llm-text": {
       const reply = botReply();
       reply.generated += data.text ?? "";
-      if ((data.text ?? "").trim()) reply.answered = true;
+      if ((data.text ?? "").trim()) {
+        reply.answered = true;
+        // The model answers again: an error of an earlier reply (a model that was
+        // refused, a server that was down) no longer holds.
+        if (state.notices.has("call-llm")) setNotice("call-llm");
+      }
       if (reply.before !== undefined && reply.before !== null) {
         const over = startedOver(reply);
         if (over !== null) {
