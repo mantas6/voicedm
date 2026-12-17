@@ -727,11 +727,19 @@ stays in `Upstreams` as before.
 - **What a call learns about a model's reasoning option** (values a server refused,
   models seen reasoning) stays in `ThinkOption` (`llm.py`), kept per server and model,
   so it covers OpenRouter models without change. The value a backend gets is
-  `think`, of the type `Think` in `upstream.py` (None: nothing sent; a bool); phase 2
-  widens it to effort levels (strings), with `Dropped`'s key in `llm.py`, and
-  `think_option()` (the session's setting to the value) to the new settings. Whether
-  an error is a refusal of the option is decided by `think_refused()`, which knows
-  Ollama's wording; phase 2 extends it for OpenRouter's (check).
+  `think`, of the type `Think` in `upstream.py`: None (nothing sent), a bool, or a
+  string (an effort level, or `openrouter.CHEAPEST`, the least reasoning a summary
+  asks for). Each backend makes it from the session's setting
+  (`LLMBackend.think_option(reasoning, side=...)`; `Upstreams.think_option(reasoning,
+  server, side=...)`, which `ThinkOption` is given as `option`). Whether an error is
+  a refusal of the option is decided by `think_refused()`: a 4xx other than
+  401/402/403/404/408/429 whose message, without quoted names, speaks of "think",
+  "reasoning" or "effort". That covers Ollama's wording and OpenRouter's one
+  refusal (see Reasoning levels). A refused level is told as "The server does not
+  take Reasoning “High” for the model “…”, so the setting is left out and the model
+  does what it does by default."; a refused `CHEAPEST` is left out without a word
+  (only summaries ask for it). A refusal is only retried when no text of the reply
+  has been written yet.
 - `explain()` says "model" for any service but the voice server, so it already
   serves an OpenRouter service name.
 
@@ -779,19 +787,37 @@ test's imitation; it is not meant for anything else). The call's replies are str
   collection allowed and the setting off, no `provider` at all).
 - `reasoning` as the session's Reasoning setting says (see Reasoning levels).
 - No `max_tokens`: reasoning counts against it, and one too small leaves an empty
-  answer (`finish_reason: "length"`) that is billed all the same. No `usage` field:
-  OpenRouter sends the usage in every stream's last chunk.
+  answer (`finish_reason: "length"`) that is billed all the same. No `usage` or
+  `stream_options` field: OpenRouter sends the usage unasked (seen).
+- A last message from the assistant (a cut-off reply to go on with) is sent without
+  the whitespace at its end, which some providers refuse.
 
-The stream: lines starting with `:` are comments (`: OPENROUTER PROCESSING`, sent
-while a slow model has not started) and are skipped; `data: [DONE]` ends it; every
-other `data:` line is a chunk. A chunk's `choices[0].delta.content` is answer text,
-`choices[0].delta.reasoning` reasoning text (`reasoning_details` repeats it with more
-structure and is not used). The last chunk before `[DONE]` carries `usage`
-(`prompt_tokens`, `completion_tokens`, `completion_tokens_details.reasoning_tokens`,
-`prompt_tokens_details.cached_tokens`, `cost` in credits) and, unlike OpenAI, a choice
-with an empty delta that repeats the `finish_reason`. Closing the connection
-(an interruption) stops the generation and the billing with providers that support
-it.
+The stream (as seen in real calls): lines are `data: {json}`, and `data: [DONE]` ends
+it. Lines starting with `:` are comments (`: OPENROUTER PROCESSING`, documented for
+slow starts; none were seen in short replies) and are skipped. Each chunk is
+`{"id", "object": "chat.completion.chunk", "created", "model", "provider",
+"choices": [{"index": 0, "delta": {"content", "role"}, "finish_reason",
+"native_finish_reason"}]}`; `delta.content` may be `""`. A reasoning chunk has
+`"content": ""`, `"reasoning": "<text>"` and `"reasoning_details": [{"type":
+"reasoning.text", "text": "<the same text>", ...}]`; only `delta.reasoning` is counted,
+and `"reasoning": null` comes on the chunk that ends it. A reply ends with two chunks
+with `finish_reason: "stop"`: the first without usage, the second (with
+`"service_tier": null`) with `usage`: `{"prompt_tokens", "completion_tokens",
+"total_tokens", "cost" (US dollars, a number), "is_byok", "prompt_tokens_details":
+{"cached_tokens", "cache_write_tokens", ...}, "cost_details", "completion_tokens_details":
+{"reasoning_tokens", ...}}`. So the stream is read to `[DONE]`, and the usage taken
+wherever it comes; a stream that stops without `[DONE]` and without a
+`finish_reason` was cut off. Without `stream`, the answer is `{"choices": [{"message":
+{"role", "content", "refusal", "reasoning"}, "finish_reason"}], "usage", "provider"}`.
+Closing the connection (an interruption) stops the generation and the billing with
+providers that support it.
+
+`provider: {"data_collection": "deny", "sort": "latency"}` is accepted; on one try
+`sort: "latency"` brought the first data after 0.5 s against 1.65 s without.
+
+The reply's cost goes to the log line with the usage, and to the page as a server
+message after the reply: `{"type": "usage", "cost", "prompt_tokens", "reply_tokens",
+"reasoning_tokens"}` (sent only when OpenRouter gives a cost; the page may ignore it).
 
 ### Reasoning levels
 
@@ -818,6 +844,17 @@ What is sent: Default sends no `reasoning` field; a level sends `reasoning: {"ef
 level}`; On sends `reasoning: {"enabled": true}`; Off sends `reasoning: {"effort":
 "none"}` when `none` is listed and `reasoning: {"enabled": false}` otherwise (in the
 model list read, every model that is not `mandatory` and lists levels listed `none`).
+
+What OpenRouter does with it (seen, on a model listing `xhigh`, `high`, `low`, `none`):
+no field: it reasons; `{"effort": "low"}`: it reasons less; `{"effort": "none"}` and
+`{"enabled": false}`: no reasoning, `reasoning_tokens` 0; `{"effort": "medium"}`, a
+level the model does not list: taken (HTTP 200), and it reasons, so a level is mapped,
+never refused; `{"effort": "high"}` on a model without reasoning: taken and ignored.
+The one refusal: Off (either form) on a `mandatory` model, HTTP 400 `{"error":
+{"message": "Reasoning is mandatory for this endpoint and cannot be disabled.",
+"code": 400, "metadata": {"provider_name": null}}}`. The request then goes once more
+without `reasoning`, Off is left out for that model, and the page gets the notice it
+gets when Ollama refuses Off.
 When a session moves to a model that does not offer its saved value (a level on an
 Ollama model or on a model without it, Off on a `mandatory` one, On on a model with
 levels), the stored setting becomes `default` and the page gets a one-line notice
@@ -827,8 +864,10 @@ indicator, as for Ollama, and never speaks, stores or shows the text. Some model
 not return their reasoning (it is billed all the same); their replies show no count.
 
 Summaries use the cheapest reasoning the model allows: Off where it is not
-`mandatory`, else the lowest level it lists, else nothing. A value OpenRouter refuses
-for a model is learnt and left out as for Ollama (`ThinkOption`).
+`mandatory`, else the lowest level it lists, else nothing (`openrouter.CHEAPEST`, made
+into a field from what is known of the model). They are not sent with `sort:
+"latency"` unless the session prefers the fastest provider, as for replies. A value
+OpenRouter refuses for a model is learnt and left out as for Ollama (`ThinkOption`).
 
 The hint under the setting says that higher effort starts the answer later and costs
 more, and that OpenRouter bills reasoning although it is never spoken.
@@ -858,31 +897,61 @@ are fine.
 ### Errors
 
 Errors before a stream starts come with an HTTP status and a JSON body
-`{"error": {"code", "message", "metadata"}}`; `metadata.error_type` is a typed code.
-Errors after the stream has started come inside it: a chunk with a top-level `error`
-of the same shape (the HTTP status stays 200) and `finish_reason: "error"`, after
-which the stream ends. Each becomes a plain message, as `explain()` does now:
+`{"error": {"message", "code" (the same status), "metadata"}}` (seen); the
+documentation adds `metadata.error_type`, a typed code. An answer may carry more beside
+`error` (an unknown model's carries the account's `user_id`), so only `error.message`
+is ever kept, logged or shown. Errors after the stream has started come inside it, by
+the documentation (none could be made to happen): a chunk with a top-level `error` of
+the same shape (the HTTP status stays 200) and `finish_reason: "error"`, after which
+the stream ends. Each becomes a plain message (`explain_openrouter` in
+`openrouter.py`, which `explain()` hands OpenRouter's errors to):
 
-| Case | Message, roughly |
+| Case | Message |
 |---|---|
-| 401 (`authentication`) | OpenRouter does not accept the API key. Check `VOICEDM_OPENROUTER_API_KEY_FILE`. |
-| 402 (`payment_required`) | The OpenRouter account is out of credits. |
-| 403 with a key limit | The OpenRouter key has reached its spending limit. |
-| 403 moderation or refusal | The provider refused the request, with its reason. |
-| 429 (`rate_limit_exceeded`) | OpenRouter is limiting requests; try again in a moment (free models have small per-minute and daily limits). |
-| no provider accepts the request with `data_collection: "deny"` | No provider of “model” takes requests without keeping them; pick another model. (check: the status, 404 or 503, and the wording) |
-| 404 for the model | The model “…” is not available on OpenRouter. Pick another in Settings. |
-| 502, 503, an error inside the stream | OpenRouter reported an error: the message. |
+| 401: a wrong key ("User not found.", seen) | OpenRouter does not accept the stored key. Add a working key in Settings. |
+| 402 (`payment_required`; documented) | The OpenRouter account is out of credits. |
+| 403 with `metadata.limit_source` (documented) | The OpenRouter key has reached its spending limit. |
+| 403 moderation or refusal (documented) | The provider refused the request: its message. |
+| 403, anything else | OpenRouter refused the request: its message. |
+| 429 (documented) | OpenRouter is limiting requests; try again in a moment. Free models allow only a few requests a minute and a day. |
+| 404 with `metadata.failed_routing_step` "Filter by Data Policy", or "data policy" in the message (seen: "No endpoints found matching your data policy (Free model training). Configure: …") | No provider of “model” takes requests without keeping them, so it cannot be used here. Pick another model in Settings. |
+| 404, any other (seen: "No allowed providers are available for the selected model. …") | OpenRouter has no provider for “model” now: its message |
+| 400 "… is not a valid model ID" (seen) | OpenRouter does not know the model “model”. Pick another in Settings. |
+| another 4xx | OpenRouter returned an error (HTTP n): its message |
+| 5xx, an error inside the stream | OpenRouter reported an error: its message |
+| no connection / no answer in time | Cannot reach OpenRouter. / OpenRouter did not answer in time. |
+| the stream stops early | OpenRouter stopped answering before the reply was complete. |
+| an answer that cannot be read | OpenRouter sent an answer that could not be used. |
+
+Two of three `:free` models tried were refused for the data policy, and the same
+model answered with `data_collection` left out.
 
 ### Continuing a cut-off reply
 
 When speech gives no words and it cut off a reply, voicedm sends the request again
 ending with the reply so far as an assistant message, and the model continues it (see
-Speech without words). OpenRouter documents a trailing assistant message as "assistant
-prefill", but whether it works depends on the model and the provider (some newer
-models refuse prefill). Phase 2 tries it with a few models, relies on the existing
-handling of a model that starts over, and when the request is refused leaves the
-reply as it was, without an error for the user (logged only).
+Speech without words). Seen in real calls (the same request, no special flag):
+
+- A plain model continued exactly, starting with the space (`" and every morning …"`).
+- A reasoning model with reasoning off continued without the space (`"and every
+  morning …"` after `"… above a bakery,"`).
+- The same model reasoning by default reasoned briefly, then went on with a new
+  sentence.
+- A model whose reasoning is mandatory answered, but told the story over in other
+  words (`"Once to the left of the bakery, a small grey cat named Miso …"` after a
+  reply that began `"Once upon a time there was a small grey cat named Miso."`).
+- No request was refused for ending with an assistant message.
+
+So `replies.continued` joins the two parts with exactly one gap (`joined`: the
+whitespace either wrote, a line break before a space, or a space when neither wrote
+one and the continuation does not start with a mark such as a comma), and counts as
+starting over not only a continuation that repeats the first 40 letters but also one
+that starts with the reply's first word, capitalised, and within its first 30 words
+repeats five words in a row of the reply's first sentence (`retold`); the new text then
+replaces the old. The rule does not ask that the heard part end mid-sentence: in a call
+it always ends at a sentence end, since the voice speaks whole sentences. Should a
+request ever be refused as put (HTTP 400 or 422) while going on, the reply stays as it
+was, logged only, without an error for the user.
 
 ### Prompt cache
 
@@ -1011,11 +1080,13 @@ Checked in phase 1 (December 2026) against OpenRouter's public model list
   `effort: "none"` or as `enabled: false`, and `mandatory` models refuse it.
   `supported_parameters` also names `reasoning` and `reasoning_effort`, but does not
   agree with the `reasoning` object for a few models; the object is what counts.
-- Streaming, usage, mid-stream errors and the error codes are as described above;
-  the 503 "no available model provider that meets your routing requirements" is the
-  documented rejection when routing preferences leave no provider (check that it is
-  the one `data_collection: "deny"` gives).
-- The key can be checked with `GET /api/v1/key` (it needs the key).
+- Checked in phase 2 with real calls made by the owner with their key (voicedm's
+  developers make none): the stream and its two closing chunks, the usage and its
+  cost, what each `reasoning` value does and the one refusal, the error answers (401,
+  the data policy's 404, other routing 404s, an unknown model's 400), the answer of
+  `GET /api/v1/key` and going on with a cut-off reply. These are written into the
+  sections above, and the fake OpenRouter in the tests speaks exactly this.
+- Not seen, built from the documentation: 402, 403, 429 and errors inside a stream.
 
 ## Storage
 

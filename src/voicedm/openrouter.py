@@ -413,13 +413,23 @@ def parse_catalogue(body: Any) -> dict[str, ModelInfo]:
 @dataclass(frozen=True, slots=True)
 class Problem:
     """What OpenRouter said went wrong: its ``code`` (an HTTP status, also inside a
-    stream), ``message``, and from its ``metadata`` the typed ``error_type`` and the
-    ``limit_source`` of a spending limit."""
+    stream), ``message``, and from its ``metadata`` the typed ``error_type``, the
+    ``limit_source`` of a spending limit and the ``failed_routing_step`` of a request
+    no provider took. Nothing else of the answer is kept: it can hold the account's
+    user id."""
 
     code: int | None
     message: str
     error_type: str | None = None
     limit_source: str | None = None
+    routing_step: str | None = None
+
+    def meta(self) -> dict[str, str | None]:
+        return {
+            "error_type": self.error_type,
+            "limit_source": self.limit_source,
+            "routing_step": self.routing_step,
+        }
 
 
 def problem(error: Any) -> Problem:
@@ -438,15 +448,16 @@ def problem(error: Any) -> Problem:
         error.get("message") if isinstance(error.get("message"), str) else "",
         _text(metadata.get("error_type")),
         _text(metadata.get("limit_source")),
+        _text(metadata.get("failed_routing_step")),
     )
 
 
 # The error types of a provider or filter declining a request.
 REFUSALS = ("content_policy_violation", "refusal")
-# The words OpenRouter's routing rejection uses (a 404 or 503 when no provider
-# meets the request's requirements, such as ``data_collection: "deny"``).
-# A plain "No endpoints found for <model>" is a model that is gone.
-NO_PROVIDER = ("data policy", "routing requirements", "privacy", "provider preferences")
+# A request no provider takes without keeping it is refused with HTTP 404, "No
+# endpoints found matching your data policy (...)", and the routing step that left no
+# provider in its metadata.
+DATA_POLICY_STEP = "Filter by Data Policy"
 
 
 def explain_openrouter(error: UpstreamError, what: str = "", *, deny: bool = True) -> str:
@@ -455,6 +466,7 @@ def explain_openrouter(error: UpstreamError, what: str = "", *, deny: bool = Tru
     that keep nothing."""
     status, detail = error.status, error.detail
     error_type = error.meta.get("error_type")
+    name = f"“{what}”" if what else "this model"
     if error.kind == "unreachable":
         return "Cannot reach OpenRouter."
     if error.kind == "timeout":
@@ -468,10 +480,7 @@ def explain_openrouter(error: UpstreamError, what: str = "", *, deny: bool = Tru
     reason = f": {detail}" if detail else "."
     lowered = detail.lower()
     if status == 401 or error_type == "authentication":
-        return (
-            "OpenRouter does not accept the API key. Check the key voicedm is given "
-            "(VOICEDM_OPENROUTER_API_KEY_FILE)."
-        )
+        return "OpenRouter does not accept the stored key. Add a working key in Settings."
     if status == 402 or error_type == "payment_required":
         return "The OpenRouter account is out of credits."
     if status == 403 and error.meta.get("limit_source"):
@@ -483,14 +492,19 @@ def explain_openrouter(error: UpstreamError, what: str = "", *, deny: bool = Tru
             "OpenRouter is limiting requests; try again in a moment. Free models allow "
             "only a few requests a minute and a day."
         )
-    if status in (404, 503) and any(words in lowered for words in NO_PROVIDER) and deny:
-        name = f"“{what}”" if what else "this model"
+    if (
+        status == 404
+        and deny
+        and (error.meta.get("routing_step") == DATA_POLICY_STEP or "data policy" in lowered)
+    ):
         return (
             f"No provider of {name} takes requests without keeping them, so it cannot "
             "be used here. Pick another model in Settings."
         )
-    if status == 404 and what:
-        return f"The model “{what}” is not available on OpenRouter. Pick another in Settings."
+    if status == 400 and "not a valid model id" in lowered:
+        return f"OpenRouter does not know the model {name}. Pick another in Settings."
+    if status == 404:
+        return f"OpenRouter has no provider for {name} now{reason}"
     if status == 403:
         return f"OpenRouter refused the request{reason}"
     if error.kind == "status" and status is not None and status < 500 and status != 408:
@@ -618,7 +632,7 @@ class OpenRouterBackend(LLMBackend):
             "status",
             response.status_code,
             detail,
-            meta={"error_type": found.error_type, "limit_source": found.limit_source},
+            meta=found.meta(),
         )
 
     def _reported_error(self, url: str, error: Any) -> UpstreamError:
@@ -631,7 +645,7 @@ class OpenRouterBackend(LLMBackend):
             "error",
             found.code,
             detail,
-            meta={"error_type": found.error_type, "limit_source": found.limit_source},
+            meta=found.meta(),
         )
 
     def _transport_error(self, method: str, url: str, e: Exception) -> UpstreamError:
@@ -782,6 +796,12 @@ class OpenRouterBackend(LLMBackend):
     ) -> dict[str, Any]:
         """A chat request: the messages, the provider preferences and the reasoning
         (for off and the least reasoning, from what is known of the model)."""
+        if messages and messages[-1]["role"] == "assistant":
+            # A reply to go on with (see ``unheard``): some providers refuse an
+            # assistant message that ends in whitespace. The model then writes the
+            # space itself, or not (``replies.continued`` puts it in).
+            last = {**messages[-1], "content": messages[-1]["content"].rstrip()}
+            messages = [*messages[:-1], last]
         body: dict[str, Any] = {"model": model, "messages": messages, "stream": stream}
         provider: dict[str, Any] = {}
         if not self.allow_data_collection:
@@ -858,11 +878,13 @@ class OpenRouterBackend(LLMBackend):
         think: Think,
         fast_provider: bool = True,
     ) -> AsyncIterator[ChatPiece]:
-        """Each chunk's ``delta.content`` as text and ``delta.reasoning`` as reasoning;
-        the last piece has the usage, which OpenRouter sends in the chunk before
-        ``[DONE]``. An error before the stream starts comes as an HTTP status, after
-        it as a chunk with a top-level ``error``. A stream that ends without
-        ``[DONE]`` and without any reason to stop was cut off (``kind`` "cut")."""
+        """Each chunk's ``delta.content`` as text and ``delta.reasoning`` as reasoning
+        (``delta.reasoning_details`` repeats the same text and is not read); the last
+        piece has the usage. Two chunks end a reply, both with its ``finish_reason``,
+        the second with the ``usage``, so the stream is read up to ``[DONE]``. An
+        error before the stream starts comes as an HTTP status, after it as a chunk
+        with a top-level ``error``. A stream that ends without ``[DONE]`` and without
+        any reason to stop was cut off (``kind`` "cut")."""
         url = f"{self.url}/chat/completions"
         body = await self.body(
             model, messages, stream=True, think=think, fast_provider=fast_provider
@@ -912,10 +934,7 @@ class OpenRouterBackend(LLMBackend):
                 raise self._reported_error(url, "the provider failed")
         delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
         text = delta.get("content") if isinstance(delta.get("content"), str) else ""
-        reasoning = (
-            delta.get("reasoning") if "reasoning" in delta else delta.get("reasoning_content")
-        )
-        reasoning = reasoning if isinstance(reasoning, str) else ""
+        reasoning = delta.get("reasoning") if isinstance(delta.get("reasoning"), str) else ""
         if not text and not reasoning:
             return None
         return ChatPiece(text=text, reasoning=reasoning)

@@ -61,6 +61,18 @@ REASONING_OFF = "off"
 EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal")
 REASONINGS = (REASONING_DEFAULT, REASONING_ON, REASONING_OFF, *EFFORTS)
 DEFAULT_REASONING = REASONING_DEFAULT
+# How messages name each value, as the page does.
+REASONING_LABELS = {
+    REASONING_DEFAULT: "Model default",
+    REASONING_ON: "On",
+    REASONING_OFF: "Off",
+    "max": "Max",
+    "xhigh": "Extra high",
+    "high": "High",
+    "medium": "Medium",
+    "low": "Low",
+    "minimal": "Minimal",
+}
 # Whether OpenRouter is asked to pick the provider that answers first (``fast_provider``,
 # "Prefer the fastest provider"). Later sessions copy theirs.
 DEFAULT_FAST_PROVIDER = True

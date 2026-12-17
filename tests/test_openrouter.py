@@ -16,20 +16,26 @@ from fakes import (
     LEVELS,
     MANDATORY,
     MANDATORY_NO_LEVELS,
+    MANDATORY_REASONING,
     OFF_BY_DEFAULT,
     ON_ONLY,
     OPENROUTER_KEY,
     OPENROUTER_MODELS,
     PLAIN,
     ROUTER,
+    WRONG_KEY,
     FakeOpenRouter,
     chunk,
+    data_policy_refusal,
     or_error,
     sse,
+    unknown_model,
 )
 
 from voicedm import openrouter
 from voicedm.config import Secret
+from voicedm.llm import ThinkOption
+from voicedm.memory import llm_summariser
 from voicedm.openrouter import (
     CHEAPEST,
     MemorySaved,
@@ -302,7 +308,8 @@ async def test_the_context_length_of_a_model():
 
 
 async def test_a_streamed_reply_piece_by_piece_with_its_usage():
-    fake = FakeOpenRouter([[("reasoning", "Let me see."), "Hello", " there."]])
+    # A comment line, as OpenRouter may send while a model starts.
+    fake = FakeOpenRouter([[":", ("reasoning", "Let me see."), "Hello", " there."]])
     backend, client = backend_for(fake)
     pieces = await collect(stream(backend))
     assert [(p.text, p.reasoning, p.done) for p in pieces] == [
@@ -339,6 +346,24 @@ async def test_the_request_asks_providers_to_keep_nothing_and_for_the_fastest():
     assert second["provider"] == {"data_collection": "deny"}
     # No max_tokens: reasoning counts against it. No usage: it comes anyway.
     assert "max_tokens" not in first and "usage" not in first and "reasoning" not in first
+    await client.aclose()
+
+
+async def test_a_reply_to_go_on_with_is_sent_without_its_trailing_space():
+    fake = FakeOpenRouter([["and every morning"]])
+    backend, client = backend_for(fake)
+    messages = [
+        {"role": "user", "content": "A story, please."},
+        {"role": "assistant", "content": "Miso lived above a bakery, "},
+    ]
+    await collect(
+        backend.stream_chat(PLAIN, messages, context_size=8192, keep_alive=-1, think=None)
+    )
+    assert fake.chats[0]["messages"][-1] == {
+        "role": "assistant",
+        "content": "Miso lived above a bakery,",
+    }
+    assert messages[-1]["content"].endswith(", ")  # the call's own is left as it was
     await client.aclose()
 
 
@@ -478,9 +503,8 @@ async def test_unreachable_and_timeout():
     "response, message",
     [
         (
-            or_error(401, "User not found.", error_type="authentication"),
-            "OpenRouter does not accept the API key. Check the key voicedm is given "
-            "(VOICEDM_OPENROUTER_API_KEY_FILE).",
+            or_error(401, WRONG_KEY),
+            "OpenRouter does not accept the stored key. Add a working key in Settings.",
         ),
         (
             or_error(402, "Insufficient credits", error_type="payment_required"),
@@ -510,24 +534,28 @@ async def test_unreachable_and_timeout():
             "a few requests a minute and a day.",
         ),
         (
-            or_error(404, "No endpoints found matching your data policy (Free model publication)."),
+            data_policy_refusal(),
             f"No provider of “{PLAIN}” takes requests without keeping them, so it cannot be "
             "used here. Pick another model in Settings.",
         ),
         (
-            or_error(
-                503, "There is no available model provider that meets your routing requirements."
-            ),
+            # Recognised by its routing step alone, should the words change.
+            or_error(404, "Something else", failed_routing_step="Filter by Data Policy"),
             f"No provider of “{PLAIN}” takes requests without keeping them, so it cannot be "
             "used here. Pick another model in Settings.",
         ),
         (
-            or_error(404, f"No endpoints found for {PLAIN}.", error_type="not_found"),
-            f"The model “{PLAIN}” is not available on OpenRouter. Pick another in Settings.",
+            or_error(404, "No allowed providers are available for the selected model."),
+            f"OpenRouter has no provider for “{PLAIN}” now: No allowed providers are "
+            "available for the selected model.",
         ),
         (
-            or_error(400, "Invalid model specified", error_type="invalid_request"),
-            "OpenRouter returned an error (HTTP 400): Invalid model specified",
+            unknown_model(PLAIN),
+            f"OpenRouter does not know the model “{PLAIN}”. Pick another in Settings.",
+        ),
+        (
+            or_error(400, "Invalid request", error_type="invalid_request"),
+            "OpenRouter returned an error (HTTP 400): Invalid request",
         ),
         (
             or_error(502, "Provider returned error", error_type="provider_unavailable"),
@@ -714,12 +742,38 @@ async def test_off_and_the_least_reasoning_use_what_is_known_of_the_model():
 
 
 async def test_a_refused_reasoning_is_recognised():
-    fake = FakeOpenRouter()
-    fake.refuse_reasoning.append({"effort": "none"})
+    """OpenRouter refuses turning off the reasoning of a model that always reasons;
+    any other setting it takes (a level the model does not list is mapped)."""
+    fake = FakeOpenRouter([["Fine."]])
     backend, client = backend_for(fake)
     with pytest.raises(UpstreamError) as caught:
-        await collect(stream(backend, LEVELS, think=False))
-    assert think_refused(caught.value)
+        await collect(stream(backend, MANDATORY, think=False))
+    assert fake.chats[0]["reasoning"] == {"enabled": False}
+    assert caught.value.status == 400 and think_refused(caught.value)
+    assert caught.value.detail == MANDATORY_REASONING
+    await collect(stream(backend, MANDATORY, think="high"))
+    await client.aclose()
+
+
+async def test_a_wrong_key_is_refused_as_openrouter_does():
+    fake = FakeOpenRouter()
+    client = httpx.AsyncClient(transport=httpx.MockTransport(fake))
+    backend = OpenRouterBackend(client, Secret("sk-or-v1-wrong"), URL)
+    with pytest.raises(UpstreamError) as caught:
+        await collect(stream(backend))
+    assert caught.value.status == 401 and caught.value.detail == WRONG_KEY
+    await client.aclose()
+
+
+async def test_the_answer_is_read_without_its_other_fields():
+    """An error answer can name the account (``user_id``); only its message is kept."""
+    fake = FakeOpenRouter([unknown_model("vendor/nothing")])
+    backend, client = backend_for(fake)
+    with pytest.raises(UpstreamError) as caught:
+        await collect(stream(backend))
+    error = caught.value
+    for text in (str(error), error.detail, repr(error), explain(error, OPENROUTER, PLAIN)):
+        assert "user_0123456789" not in text
     await client.aclose()
 
 
@@ -785,8 +839,7 @@ async def test_a_key_that_is_not_accepted():
     status = await backend.key_status()
     assert status == {
         "valid": False,
-        "error": "OpenRouter does not accept the API key. Check the key voicedm is given "
-        "(VOICEDM_OPENROUTER_API_KEY_FILE).",
+        "error": "OpenRouter does not accept the stored key. Add a working key in Settings.",
     }
     await client.aclose()
 
@@ -901,3 +954,93 @@ async def test_the_context_limit_of_a_model_on_each_server():
     upstreams, client = with_ollama(fake, {"models": []})
     assert await upstreams.context_limit(PLAIN, "openrouter") == 32000
     await client.aclose()
+
+
+# -- the reasoning setting in a call --
+
+
+async def summaries_on(fake: FakeOpenRouter, model: str, settings: list[str], think) -> list[str]:
+    backend, client = backend_for(fake, saved=(model,))
+    upstreams = Upstreams({}, "http://tts.test", client, backends=[backend])
+    current = {"reasoning": settings[0]}
+    summarise = llm_summariser(
+        upstreams,
+        lambda: model,
+        "Summarise.",
+        5,
+        lambda: "openrouter",
+        lambda: 4096,
+        lambda: 300,
+        lambda: current["reasoning"],
+        think,
+        lambda: False,
+    )
+    written = []
+    for reasoning in settings:
+        current["reasoning"] = reasoning
+        written.append(await summarise("", [{"role": "user", "content": "Hi"}]))
+    await client.aclose()
+    return written
+
+
+@pytest.mark.parametrize(
+    ("model", "reasoning"),
+    [
+        (PLAIN, None),  # nothing to turn down
+        (LEVELS, {"effort": "none"}),
+        (ON_ONLY, {"enabled": False}),
+        (MANDATORY, {"effort": "minimal"}),  # the least it takes
+        (MANDATORY_NO_LEVELS, None),
+    ],
+)
+async def test_summaries_ask_for_the_least_reasoning_the_model_takes(model, reasoning):
+    fake = FakeOpenRouter(["S", "S"])
+    told: list[str] = []
+    written = await summaries_on(fake, model, ["default", "high"], ThinkOption(told.append))
+    assert written == ["S", "S"]
+    assert [c.get("reasoning") for c in fake.chats] == [reasoning, reasoning]
+    assert all("provider" not in c or "sort" not in c["provider"] for c in fake.chats)
+    assert told == []
+
+
+async def test_off_refused_by_a_model_that_always_reasons_is_left_out_and_told():
+    fake = FakeOpenRouter(["S", "S"])
+    told: list[str] = []
+    think = ThinkOption(told.append)
+    backend, client = backend_for(fake, saved=(MANDATORY,))
+    upstreams = Upstreams({}, "http://tts.test", client, backends=[backend])
+    think.option = upstreams.think_option
+    value = think.value("off", MANDATORY, "openrouter")
+    with pytest.raises(UpstreamError) as caught:
+        await upstreams.chat(
+            MANDATORY, [], 5, "openrouter", context_size=1, keep_alive=0, think=value
+        )
+    assert think.refused(caught.value, value, MANDATORY, "openrouter")
+    assert think.value("off", MANDATORY, "openrouter") is None
+    assert told == [
+        f"The server does not take Reasoning “Off” for the model “{MANDATORY}”, so the "
+        "setting is left out and the model does what it does by default."
+    ]
+    await client.aclose()
+
+
+def test_a_refused_level_is_left_out_and_told_by_its_name():
+    told: list[str] = []
+    think = ThinkOption(told.append, option=lambda reasoning, server, side=False: reasoning)
+    error = UpstreamError("x", "status", 400, "Invalid reasoning effort: xhigh")
+    assert think.value("xhigh", "m", "openrouter") == "xhigh"
+    assert think.refused(error, "xhigh", "m", "openrouter")
+    assert think.value("xhigh", "m", "openrouter") is None
+    assert told == [
+        "The server does not take Reasoning “Extra high” for the model “m”, so the setting "
+        "is left out and the model does what it does by default."
+    ]
+
+
+def test_the_least_reasoning_refused_is_left_out_without_a_word():
+    told: list[str] = []
+    think = ThinkOption(told.append, option=lambda reasoning, server, side=False: CHEAPEST)
+    error = UpstreamError("x", "status", 400, "Reasoning is mandatory for this endpoint")
+    assert think.refused(error, CHEAPEST, "m", "openrouter")
+    assert think.value("default", "m", "openrouter", side=True) is None
+    assert told == []

@@ -655,7 +655,10 @@ class Bot:
         # What did not work of the reasoning setting for a model, shared by the
         # replies and the summaries and with later calls, so none sends it again.
         think = ThinkOption(
-            notify=think_left_out, dropped=self.think_dropped, reasoned=self.reasoned
+            notify=think_left_out,
+            dropped=self.think_dropped,
+            reasoned=self.reasoned,
+            option=upstreams.think_option,
         )
 
         stt: SharedWhisperSTTService | ParakeetSTTService

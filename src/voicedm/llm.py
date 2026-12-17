@@ -17,8 +17,11 @@ reports time to first byte, processing time and token usage, and pushes an error
 frame when the server fails. An interruption cancels the request, which closes the
 connection and makes the server stop generating.
 
-The session's reasoning setting decides Ollama's ``think`` option: not sent (the
-model reasons or not as it does by default), true or false (see ``think_option``).
+The session's reasoning setting decides what the request asks of the model's
+reasoning: for Ollama its ``think`` option, not sent (the model reasons or not as it
+does by default), true or false (see ``think_option``); for OpenRouter its
+``reasoning``, which also takes an effort level (see ``openrouter.reasoning_field``).
+Each backend makes its value from the setting (``LLMBackend.think_option``).
 A model that reasons sends its thinking apart from the answer (``ChatPiece.reasoning``,
 from Ollama's ``message.thinking``). It is neither spoken nor kept, as with the
 OpenAI-compatible endpoint before; it only ends the time to first byte, which
@@ -28,8 +31,13 @@ Reasoning a model writes into the answer text itself, between reasoning markers
 well (``InlineThinking``). The words of both are counted, and the page is sent the
 count as it grows (``ReasoningCount``), never the reasoning itself.
 
-A setting must never make a call fail: a ``think`` value Ollama refuses for a model
-is sent once more without it and then left out for that model (``ThinkOption``).
+A setting must never make a call fail: a value a server refuses for a model is sent
+once more without it and then left out for that model (``ThinkOption``).
+
+A reply that goes on after speech without words (see ``unheard``) ends its request
+with the reply so far as an assistant message. A server that refuses that (an
+OpenRouter model without "prefill") leaves the reply as it was: the refusal is
+logged, and the page is told nothing.
 """
 
 from __future__ import annotations
@@ -57,7 +65,14 @@ from pipecat.services.settings import LLMSettings
 from pipecat.utils.errors import ErrorCategory, classify_http_status_code
 from pipecat.utils.types import NOT_GIVEN, NotGiven
 
-from voicedm.config import DEFAULT_CONTEXT_SIZE, DEFAULT_KEEP_ALIVE, DEFAULT_REASONING
+from voicedm.config import (
+    DEFAULT_CONTEXT_SIZE,
+    DEFAULT_FAST_PROVIDER,
+    DEFAULT_KEEP_ALIVE,
+    DEFAULT_REASONING,
+    REASONING_LABELS,
+)
+from voicedm.openrouter import CHEAPEST
 from voicedm.upstream import (
     ChatPiece,
     Think,
@@ -83,17 +98,23 @@ class ChatSettings(LLMSettings):
         context_size: Tokens of context Ollama loads the model with (``num_ctx``).
         keep_alive: Seconds Ollama keeps the model loaded after a request, -1 for
             no limit (``keep_alive``).
-        reasoning: Whether the model is asked to reason: "default", "on" or "off"
-            (``think``, see ``think_option``).
+        reasoning: Whether the model is asked to reason: "default", "on", "off" or an
+            effort level (see ``LLMBackend.think_option``).
+        fast_provider: Whether a server that picks among providers (OpenRouter) is
+            asked for the one that answers first.
     """
 
     context_size: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     keep_alive: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     reasoning: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    fast_provider: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
-# (server, model, think value) -> why it is left out, as the page is told
-Dropped = dict[tuple[str | None, str, bool], str]
+# (server, model, think value) -> why it is left out, as the page is told ("": it is
+# not told)
+Dropped = dict[tuple[str | None, str, Think], str]
+# (reasoning setting, server, side=...) -> the think value a server gets for it
+ThinkMaker = Callable[..., Think]
 # (server, model) of the models seen reasoning
 Reasoned = set[tuple[str | None, str]]
 
@@ -116,13 +137,31 @@ def on_left_out_reasons(model: str) -> str:
     )
 
 
-class ThinkOption:
-    """What a call sends as Ollama's ``think`` option for a model, given the
-    session's reasoning setting, less what did not work for that model.
+def ollama_think(reasoning: str, server: str | None, *, side: bool = False) -> Think:
+    return think_option(reasoning, side=side)
 
-    A value Ollama refuses for a model (``think: true`` for one it does not list as
-    able to reason) is not sent to that model on that server again, so no reply
-    needs two requests; the refused request goes once more without it. Such a model
+
+def left_out(value: Think, model: str) -> str:
+    """The notice for a model whose server refused a level (or anything but on and
+    off, which have their own)."""
+    label = REASONING_LABELS.get(str(value), str(value))
+    return (
+        f"The server does not take Reasoning “{label}” for the model “{model}”, so the "
+        "setting is left out and the model does what it does by default."
+    )
+
+
+class ThinkOption:
+    """What a call sends for a model's reasoning (Ollama's ``think`` option,
+    OpenRouter's ``reasoning``), given the session's reasoning setting, less what did
+    not work for that model. ``option`` makes the value from the setting for a
+    server (``Upstreams.think_option``); without it, Ollama's is used.
+
+    A value a server refuses for a model (``think: true`` for one Ollama does not
+    list as able to reason; a level or off an OpenRouter model does not take) is not
+    sent to that model on that server again, so no reply needs two requests; the
+    refused request goes once more without it. The least reasoning a summary asks
+    of an OpenRouter model is left out the same way, without telling the page. Such a model
     may still reason by default, through its template: once a reply shows that it
     does, the page is told so. ``think: false`` is left out too for a model that
     reasoned in its answer text anyway: without the option, Ollama keeps its
@@ -141,16 +180,18 @@ class ThinkOption:
         notify: Callable[[str], None] | None = None,
         dropped: Dropped | None = None,
         reasoned: Reasoned | None = None,
+        option: ThinkMaker | None = None,
     ) -> None:
         self.notify = notify or (lambda message: None)
         self._dropped: Dropped = {} if dropped is None else dropped
         self.reasoned: Reasoned = set() if reasoned is None else reasoned
+        self.option = option
         # (server, model, think value) -> the message this call was told of it
-        self._told: dict[tuple[str | None, str, bool], str] = {}
+        self._told: dict[tuple[str | None, str, Think], str] = {}
 
     def value(self, reasoning: str, model: str, server: str | None, *, side: bool = False) -> Think:
-        """The ``think`` value to send to ``model`` on ``server`` (None: none)."""
-        value = think_option(reasoning, side=side)
+        """The think value to send to ``model`` on ``server`` (None: none)."""
+        value = (self.option or ollama_think)(reasoning, server, side=side)
         key = (server, model, value)
         if value is None or key not in self._dropped:
             return value
@@ -158,12 +199,16 @@ class ThinkOption:
         return None
 
     def refused(self, error: Exception, value: Think, model: str, server: str | None) -> bool:
-        """Whether ``error`` is Ollama refusing the ``value`` sent; if so, it is not
+        """Whether ``error`` is the server refusing the ``value`` sent; if so, it is not
         sent to the model again and the request is to be made once more without it."""
         if value is None or not isinstance(error, UpstreamError) or not think_refused(error):
             return False
-        logger.warning(f"Ollama refused think={value} for {model} on {server}: {error.detail}")
-        if not value:
+        logger.warning(f"{server} refused think={value} for {model}: {error.detail}")
+        if value == CHEAPEST:
+            message = ""  # only summaries asked for it: nothing the page needs to know
+        elif isinstance(value, str):
+            message = left_out(value, model)
+        elif not value:
             message = (
                 f"The server does not take Reasoning “Off” for the model “{model}”, so "
                 "the setting is left out and the model does what it does by default."
@@ -195,13 +240,13 @@ class ThinkOption:
             "is left out and its reasoning is kept apart, unspoken.",
         )
 
-    def _drop(self, key: tuple[str | None, str, bool], message: str) -> None:
+    def _drop(self, key: tuple[str | None, str, Think], message: str) -> None:
         self._dropped.setdefault(key, message)
         self._tell(key)
 
-    def _tell(self, key: tuple[str | None, str, bool]) -> None:
+    def _tell(self, key: tuple[str | None, str, Think]) -> None:
         message = self._dropped[key]
-        if self._told.get(key) != message:
+        if message and self._told.get(key) != message:
             self._told[key] = message
             self.notify(message)
 
@@ -348,6 +393,12 @@ class ReasoningCount:
         return self.words
 
 
+def refused_request(error: UpstreamError) -> bool:
+    """Whether a server refused a request as it was put (HTTP 400 or 422, before the
+    stream or as its first piece), rather than failing to answer it."""
+    return error.kind in ("status", "error") and error.status in (400, 422)
+
+
 def chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Chat messages as the backends take them: a role and text content."""
     result = []
@@ -402,6 +453,7 @@ class ChatLLMService(LLMService):
             context_size=DEFAULT_CONTEXT_SIZE,
             keep_alive=DEFAULT_KEEP_ALIVE,
             reasoning=DEFAULT_REASONING,
+            fast_provider=DEFAULT_FAST_PROVIDER,
         )
         if settings is not None:
             store.apply_update(settings)
@@ -409,6 +461,8 @@ class ChatLLMService(LLMService):
         self.upstreams = upstreams
         self.server = server
         self.think = think or ThinkOption()
+        if self.think.option is None:
+            self.think.option = upstreams.think_option
         # (model, context size asked for) -> context size Ollama loaded it with
         self._loaded: dict[tuple[str, int], int] = {}
         # The text of the current (or last) reply as the model wrote it, without its
@@ -449,14 +503,25 @@ class ChatLLMService(LLMService):
         model, size, window = self._settings.model, self._settings.context_size, self.window
         server = self.server
         think = self.think.value(self._settings.reasoning, model, server)
+        # A reply going on after speech without words (see ``unheard``).
+        continuing = bool(messages) and messages[-1]["role"] == "assistant"
         await self.start_ttfb_metrics()
         try:
-            done = await self._stream_reply(messages, model, server, size, think)
+            try:
+                done = await self._stream_reply(messages, model, server, size, think)
+            except UpstreamError as e:
+                # Refused before anything was written: once more without the option.
+                if self.written or not self.think.refused(e, think, model, server):
+                    raise
+                done = await self._stream_reply(messages, model, server, size, None)
         except UpstreamError as e:
-            # Refused before anything was written: once more without the option.
-            if not self.think.refused(e, think, model, server):
+            if not (continuing and not self.written and refused_request(e)):
                 raise
-            done = await self._stream_reply(messages, model, server, size, None)
+            logger.warning(
+                f"{self}: {server} refused to go on with a cut-off reply on {model}; it "
+                f"stays as it was: {e.detail or e}"
+            )
+            return
         if done and done.usage:
             await self._report_usage(done.usage, model, window)
 
@@ -488,6 +553,7 @@ class ChatLLMService(LLMService):
             context_size=size,
             keep_alive=self._settings.keep_alive,
             think=think,
+            fast_provider=bool(self._settings.fast_provider),
         )
         try:
             async with aclosing(stream) as pieces:
@@ -541,6 +607,17 @@ class ChatLLMService(LLMService):
             f"{self}: reply on {model} ({self.server or self.upstreams.first_server}), "
             f"context {window}: {usage.detail}"
         )
+        # What the reply cost, for the page, where the server says (OpenRouter). Down
+        # the pipeline, so it comes after the reply's text.
+        if usage.cost is not None:
+            data = {
+                "type": "usage",
+                "cost": usage.cost,
+                "prompt_tokens": prompt,
+                "reply_tokens": reply,
+                "reasoning_tokens": usage.reasoning_tokens,
+            }
+            await self.push_frame(RTVIServerMessageFrame(data=data))
         # The memory budget keeps the prompt below this; more means the estimate of
         # characters per token is off for this model or this conversation.
         if prompt > window - reply_room(window):

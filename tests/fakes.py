@@ -132,31 +132,70 @@ def chunk(model: str, delta: dict, finish: str | None = None, **extra) -> dict:
 
 
 def usage(reasoning_tokens: int = 0) -> dict:
+    """The usage OpenRouter sends with every reply, unasked."""
     return {
         "prompt_tokens": PROMPT_TOKENS_OR,
         "completion_tokens": 7 + reasoning_tokens,
         "total_tokens": PROMPT_TOKENS_OR + 7 + reasoning_tokens,
         "cost": COST,
         "is_byok": False,
-        "prompt_tokens_details": {"cached_tokens": 100, "audio_tokens": 0},
+        "prompt_tokens_details": {
+            "cached_tokens": 100,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0,
+        },
+        "cost_details": {
+            "upstream_inference_cost": None,
+            "upstream_inference_prompt_cost": 0.0003,
+            "upstream_inference_completions_cost": 0.00012,
+        },
         "completion_tokens_details": {"reasoning_tokens": reasoning_tokens, "image_tokens": 0},
     }
 
 
-def or_error(status: int, message: str, **metadata) -> httpx.Response:
-    """An OpenRouter error answer before a stream starts."""
-    body: dict = {"error": {"code": status, "message": message}}
+def or_error(status: int, message: str, extra: dict | None = None, **metadata) -> httpx.Response:
+    """An OpenRouter error answer: ``{"error": {"message", "code", "metadata"}}``
+    with the HTTP status as its code, and ``extra`` beside ``error``."""
+    body: dict = {"error": {"message": message, "code": status}, **(extra or {})}
     if metadata:
         body["error"]["metadata"] = metadata
     return httpx.Response(status, json=body)
+
+
+# The errors seen from OpenRouter itself.
+WRONG_KEY = "User not found."
+NO_KEY = "No cookie auth credentials found"
+MANDATORY_REASONING = "Reasoning is mandatory for this endpoint and cannot be disabled."
+
+
+def data_policy_refusal() -> httpx.Response:
+    """No provider of the model takes requests with ``data_collection: "deny"``."""
+    return or_error(
+        404,
+        "No endpoints found matching your data policy (Free model training). Configure: "
+        "https://openrouter.ai/settings/privacy",
+        routing_funnel=[{"step": "Initial Endpoints", "endpoint_count": 1}],
+        failed_routing_step="Filter by Data Policy",
+    )
+
+
+def unknown_model(model: str) -> httpx.Response:
+    """A model id OpenRouter does not know; the answer names the account."""
+    return or_error(
+        400, f"{model} is not a valid model ID", {"user_id": "user_0123456789TESTUSERID"}
+    )
 
 
 class StreamedReply(httpx.AsyncByteStream):
     """One streamed answer: text chunks; ``("reasoning", text)`` for reasoning; an
     ``asyncio.Event`` holds the answer there until set; an exception becomes an
     error chunk in the stream (HTTP 200 stays); ``"cut"`` ends the stream there, as
-    a dropped connection does. A comment comes first, as OpenRouter sends while a
-    model starts. Notes whether the client closed it before the end."""
+    a dropped connection does; ``":"`` sends a comment line, as OpenRouter may while
+    a model starts. As OpenRouter, it repeats reasoning in ``reasoning_details``,
+    sends ``"reasoning": null`` in the first chunk of text after it, and ends a
+    reply with two chunks: one with ``finish_reason`` and one more with the usage.
+    Notes whether the client closed it before the end."""
 
     def __init__(self, model: str, chunks: list, *, done: bool = True) -> None:
         self.model = model
@@ -166,8 +205,8 @@ class StreamedReply(httpx.AsyncByteStream):
         self.closed_early = False
 
     async def __aiter__(self):
-        yield b": OPENROUTER PROCESSING\n\n"
         reasoned = 0
+        reasoning = False
         for item in self.chunks:
             if isinstance(item, asyncio.Event):
                 await item.wait()
@@ -183,13 +222,26 @@ class StreamedReply(httpx.AsyncByteStream):
             elif item == "cut":
                 self.finished = True
                 return
+            elif item == ":":
+                yield b": OPENROUTER PROCESSING\n\n"
             elif isinstance(item, tuple):
                 reasoned += len(item[1].split())
-                yield sse(chunk(self.model, {"content": "", "reasoning": item[1]}))
+                reasoning = True
+                details = [
+                    {"type": "reasoning.text", "text": item[1], "format": "unknown", "index": 0}
+                ]
+                delta = {"content": "", "reasoning": item[1], "reasoning_details": details}
+                yield sse(chunk(self.model, delta))
             else:
-                yield sse(chunk(self.model, {"content": item}))
+                delta = {"content": item}
+                if reasoning:
+                    delta["reasoning"] = None
+                    reasoning = False
+                yield sse(chunk(self.model, delta))
         yield sse(chunk(self.model, {"content": ""}, "stop"))
-        yield sse(chunk(self.model, {"content": ""}, "stop", usage=usage(reasoned)))
+        yield sse(
+            chunk(self.model, {"content": ""}, "stop", service_tier=None, usage=usage(reasoned))
+        )
         if self.done:
             yield sse("[DONE]")
         self.finished = True
@@ -208,18 +260,15 @@ class FakeOpenRouter:
 
     Every request is recorded in ``requests`` (method, path, whether it carried the
     key, and the body); one without the right key is refused as OpenRouter refuses
-    it. A chat request whose ``reasoning`` is in ``refuse_reasoning`` is refused as
-    a model refuses a reasoning setting it does not take, and with ``refuse_prefill``
-    one that ends with an assistant message, as a model without prefill does; neither
-    takes a reply."""
+    it. A chat request that turns off reasoning on a model whose reasoning is
+    mandatory is refused as OpenRouter refuses it, without taking a reply. Any other
+    reasoning setting is taken, as OpenRouter takes a level a model does not list."""
 
     def __init__(self, replies: list | None = None, models: dict | None = None) -> None:
         self.replies = list(replies or [])
         self.models = OPENROUTER_MODELS if models is None else models
         self.requests: list[dict] = []
         self.streams: list[StreamedReply] = []
-        self.refuse_reasoning: list[dict] = []
-        self.refuse_prefill = False
         self.key = OPENROUTER_KEY
         self.key_data = {
             "label": "sk-or-v1-012...own",
@@ -236,6 +285,12 @@ class FakeOpenRouter:
         self.credits: dict | None = {"total_credits": 25.0, "total_usage": 7.5}
         self.down = False
 
+    def mandatory(self, model: str) -> bool:
+        for entry in self.models.get("data", []):
+            if entry.get("id") == model:
+                return bool((entry.get("reasoning") or {}).get("mandatory"))
+        return False
+
     @property
     def chats(self) -> list[dict]:
         return [r["body"] for r in self.requests if r["path"].endswith("/chat/completions")]
@@ -251,8 +306,10 @@ class FakeOpenRouter:
             raise httpx.ConnectError("connection refused", request=request)
         if path.endswith("/models"):
             return httpx.Response(200, json=self.models)
+        if not request.headers.get("authorization"):
+            return or_error(401, NO_KEY)
         if not authorised:
-            return or_error(401, "No auth credentials found")
+            return or_error(401, WRONG_KEY)
         if path.endswith("/key"):
             return httpx.Response(200, json={"data": self.key_data})
         if path.endswith("/credits"):
@@ -261,19 +318,11 @@ class FakeOpenRouter:
             return httpx.Response(200, json={"data": self.credits})
         if not path.endswith("/chat/completions"):
             return or_error(404, "Not Found")
-        if body.get("reasoning") in self.refuse_reasoning:
-            return or_error(
-                400,
-                "Reasoning is mandatory for this endpoint and cannot be disabled.",
-                error_type="invalid_request",
-            )
-        if self.refuse_prefill and body["messages"][-1]["role"] == "assistant":
-            return or_error(
-                400,
-                "This model does not support assistant message prefill. The conversation "
-                "must end with a user message.",
-                error_type="invalid_prompt",
-            )
+        if self.mandatory(body["model"]) and body.get("reasoning") in (
+            {"enabled": False},
+            {"effort": "none"},
+        ):
+            return or_error(400, MANDATORY_REASONING, provider_name=None)
         reply = self.replies.pop(0)
         if isinstance(reply, httpx.Response):
             return reply
@@ -294,7 +343,12 @@ class FakeOpenRouter:
                             "index": 0,
                             "finish_reason": "stop",
                             "native_finish_reason": "stop",
-                            "message": {"role": "assistant", "content": text, "reasoning": None},
+                            "message": {
+                                "role": "assistant",
+                                "content": text,
+                                "refusal": None,
+                                "reasoning": None,
+                            },
                         }
                     ],
                     "usage": usage(),
