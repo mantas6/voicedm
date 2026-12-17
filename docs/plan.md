@@ -655,7 +655,10 @@ what it built.
    design changed on the way: the key is no longer given in the environment (see The
    key); the server `openrouter` comes and goes with the key; the facts of real calls
    replaced the guesses (see Facts checked).
-3. **Page** (to do): the model screen and the catalogue view, the Model tab.
+3. **Page** (done): the key's dialog, the model screen with the saved OpenRouter
+   models, the catalogue view, the Model tab, the cost of a call (see Page). On the
+   way the catalogue was narrowed to models that write text alone (see Facts
+   checked).
 4. **Nix and checks** (to do): the NixOS module options, an OpenRouter imitation in
    `nix/upstream_stub.py` and a VM test with it, the README, and an end-to-end check
    by hand with a real key (recorded in the pull request).
@@ -1158,11 +1161,112 @@ High, Medium, Low, Minimal (`config.REASONING_LABELS`).
 
 ### Page
 
-The Model tab builds the Reasoning choices from the current model, shows "Prefer the
-fastest provider" only for OpenRouter models, hides keep-alive and the loaded state
-for them, and tells the user, in a short line, that the conversation is sent to
-OpenRouter (and to the provider it picks). The Reasoning hint is as above. The
-settings summary names the server "OpenRouter".
+Built in phase 3. What the page shows for a server is decided by the `kind` and `can`
+of its entry in `/api/models`; the name `openrouter` is used only for a session whose
+model is on OpenRouter while no key is stored, when `/api/models` does not list that
+server. Nothing on the page asks OpenRouter anything by itself: page load, the health
+polling and the model screen read only voicedm's own state (`/api/models`,
+`/api/openrouter/saved`, `GET /api/openrouter/key` without `check`); the catalogue is
+asked for when its view opens, and the key is checked when its dialog opens or Check
+again is pressed.
+
+- **The key** has a small dialog of its own, "OpenRouter key", over whatever opened it
+  (a centred dialog; a sheet from the bottom on a phone). It is a setting of the whole
+  app, not of a session, so it is not on a Settings tab (the row of six has no room
+  for a seventh on a desktop-width dialog either); instead it opens from every place
+  that needs a key: the model screen's foot ("OpenRouter key", or "Add a key" while
+  saved models wait for one), the catalogue's top line ("Key and credit" / "Add a
+  key"), "Use now" in the catalogue while no key is stored, the Model tab's line under
+  an OpenRouter model ("OpenRouter key" / "Add an OpenRouter key"), and the notice of
+  a session on an OpenRouter model without a key, which has an "Add a key" button. It
+  says what OpenRouter is, with a link to openrouter.ai/settings/keys; whether a key
+  is stored ("A key ending in …7e2d is stored." or "No key is stored."); on opening,
+  "Checking it with OpenRouter…" and then the check: "It works. Credit left: $17.50 of
+  $20.00, renewed monthly. Spent with it so far: $2.50. It expires on <date and
+  time>." (the expiry, sent in UTC, as a date and time in the reader's own zone; "The key has no
+  spending limit." when it has none), or the server's message in red. Check again and
+  Remove key (after a confirmation: "Remove the OpenRouter key? Sessions on OpenRouter
+  models cannot answer until a key is added again.") are there while a key is stored.
+  The field is a password field, "Paste a key" or "Replace it with another key", with
+  Store / Replace; it never shows a stored key (the server never sends one) and is
+  cleared when the key is stored or the dialog closes. The server's messages show
+  under it as they come. Under everything, once: "The key is kept on the voicedm
+  server, not in this browser, and is never shown again. Anyone who can open this page
+  can use it, replace it or remove it." Opened from "Use now", it first says "To use
+  “Model”, add an OpenRouter key first. The model is used as soon as the key is
+  stored.", and storing a key then uses that model and closes back to Settings.
+- **The model screen** lists the saved OpenRouter models under the server filter's
+  own entry, "OpenRouter", after the Ollama servers, while a key is stored. Such a row
+  shows the model's display name ("Vendor: Model"), its context and its price per
+  million tokens ("1M context · $0.034 in, $0.46 out per 1M tokens"; "Free"), and
+  "reasoning" or "always reasons" where an Ollama row shows size and "loaded"; "no
+  longer offered" when the catalogue last read does not list it, and "details not
+  read yet" for one saved by id only. The session's own OpenRouter model is listed
+  even when it is not saved, marked "not saved". With the key stored but nothing
+  saved, the OpenRouter entry says "No OpenRouter models are saved yet. Browse
+  OpenRouter models and save the ones you want here." Without a key the saved models
+  are not listed and the foot says "4 saved OpenRouter models are not listed, as no
+  OpenRouter key is stored. Add a key to use them." The foot has "Browse OpenRouter
+  models" always (the one way in for an Ollama-only setup, which sees nothing else of
+  OpenRouter), the key's button once there is a key or a saved model, and "Edit saved"
+  while models are saved: it turns the list into the saved models, each with a Remove
+  button ("Remove Vendor: Model from the saved models" for screen readers; no
+  confirmation, as a model is saved again with one press), with "Done editing" to go
+  back. The list box of models cannot hold buttons, hence the separate mode.
+- **The catalogue view**, "OpenRouter models", is a larger dialog of its own over the
+  model screen (the full sheet on a phone). From the top: the key's line; a search
+  field ("Search by name or provider"; every word typed must be in the name, the id
+  or the provider; applied 120 ms after typing pauses); "Filters and order", a
+  disclosure open on a wider screen and closed on a phone, saying how many filters are
+  on: Free only, Can reason, Can turn reasoning off, Saved only, "Output price at
+  most" ($0.50 to $30 per million tokens), "Context at least" (16k to 1M tokens) and
+  Order (price, lowest first, by output then input price, unknown prices last;
+  context, largest first; newest first; name); a line with the count ("12 of 364
+  models · list read 8 min ago"), the outcome of the last action, or for a stale copy
+  "… This list is old, as OpenRouter could not be asked again: Cannot reach
+  OpenRouter.", with Refresh (`?refresh=true`). Each row: the display name, the id,
+  provider · context · input and output price, a reasoning badge ("Reasoning Low to
+  Max", "Reasoning High", "Reasoning on / off", "Reasoning always on", "…, always on"
+  for a model that must reason at its levels), "current" for the session's model, a
+  star (a toggle button, `aria-pressed`, "Save Vendor: Model" for screen readers) and
+  "Use now". The rows are made once per reading of the catalogue and only picked and
+  ordered by the filters, so typing stays smooth with a few hundred. Loading says
+  "Loading the models from OpenRouter…"; a failed first read says "Cannot load the
+  models: …" with Try again; no match says "No model matches the search and filters."
+  with "Clear search and filters". Use now saves the session's model at once (as
+  picking it in the model screen does, with a note if Reasoning was reset) and closes
+  the catalogue and the model screen, back to the Model tab. Free models that the
+  no-data-collection rule refuses cannot be told apart in advance; the call says so.
+- **The Model tab**, for an OpenRouter model: under the model's row, "While this model
+  is chosen, the conversation is sent to OpenRouter and to the provider it picks."
+  with the key's button; "No OpenRouter key is stored, so this model cannot answer."
+  in the warning colour without a key. Context sizes above the model's are not
+  offered (the session's own stays, marked "(more than the model takes)"), and the
+  hint says "How much of the conversation is sent with each reply; this model takes
+  at most 1M tokens. More costs more per reply." where a server that loads models
+  (`loaded_context`) keeps the old one. Keep-alive is shown only where the server can
+  `unload`. The Reasoning choices are the model's `reasoning_choices`, the first as
+  "Model default (high)" from `reasoning_default` (lower case, nothing in brackets when
+  null), the rest by their names; a value the session has that the model does not
+  offer stays listed, "(not offered by this model)". The hint: "Higher effort starts
+  the answer later and costs more. OpenRouter bills the reasoning although it is never
+  spoken." ("Reasoning starts …" for a model without levels; "This model does not
+  reason." for one that does not; "This model always reasons, so Off is not offered."
+  added for one that must). "Prefer the fastest provider" (a checkbox, "Replies start
+  sooner, but may cost more.") is shown for OpenRouter models only. A model change
+  that resets Reasoning adds the `notice` of the PATCH answer to the note under the
+  tabs: "Saved. The model “…” does not take Reasoning “Max”, so Reasoning is back to
+  Model default." The settings summary names the server "OpenRouter".
+- **During a call**, each `usage` message adds its cost to a running total shown
+  quietly after the state ("Listening · $0.000038"; on a phone on a small line under
+  the state), only once an OpenRouter reply has reported one, so never for Ollama.
+  Amounts have two decimals from a dollar up, four from a cent, and two significant
+  digits below ($0.0000052), so a call's cost is never "$0.00". Its tooltip and the
+  text screen readers get say "What this call has cost on OpenRouter so far (2
+  replies)"; after the call "What the last call cost on OpenRouter". A new call or
+  another session clears it. The reasoning indicator works for OpenRouter replies as
+  for Ollama, and the call's messages (no key, a refused model, other errors) come as
+  the page's usual notices.
 
 ### Configuration and Nix
 
@@ -1457,14 +1561,14 @@ The summary prompt is a config value; the budget follows each session's context 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/` | Page (static files; the browser re-checks them on every load, so an update shows up at once) |
-| `GET` | `/api/models` | Installed models of each Ollama server: `[{"server": name, "models": [{"name", "size", "parameter_size", "quantization_level", "family", "capabilities", "loaded", "reasoned"}], "error": null or reason}]` (`size` in bytes, null when unknown, as are the three texts; `capabilities` a list, empty when unknown; see "Settings and mid-call changes") |
+| `GET` | `/api/models` | Models of each LLM server: `[{"server": name, "kind", "can", "models": [{"name", "size", "parameter_size", "quantization_level", "family", "capabilities", "loaded", "reasoned", "reasoning_choices", "reasoning_default"}], "error": null or reason}]` (`size` in bytes, null when unknown, as are the three texts; `capabilities` a list, empty when unknown; see "Settings and mid-call changes"; OpenRouter's saved models while a key is stored, with more fields: see OpenRouter, Endpoints) |
 | `GET` | `/api/voices` | Chatterbox voices |
 | `GET` | `/api/sessions` | List sessions |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `llm_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default` |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `llm_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, `fast_provider`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default` |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -1497,7 +1601,8 @@ fields (422 for unknown fields, nulls, an empty model or voice, a `context_size`
 is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is not
 one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 400,
 600, 800 and 1000, a `silence_timeout` that is not one of 0, 15, 30, 60, 120 and 300,
-a `reasoning` that is not one of `default`, `on` and `off`,
+a `reasoning` that is not one of `default`, `on`, `off` and the effort levels, or
+that the session's model does not take (see OpenRouter, Endpoints),
 an `stt_engine` that the server does not offer, an `llm_server` that is
 not configured, and a model or voice that the server or Chatterbox does not list; a
 model sent without a server is looked for on all of them, and one sent alone moves the
@@ -1533,7 +1638,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   loads and can be used during a call. Its controls are in six tabs under the
   heading: Prompt (the system prompt and the saved prompts), Model (the model, context
   size, keep-alive, reasoning), Speech (voice, speech recognition, the pause that ends
-  what you said), Sounds ("voice actions as sounds", "ask the model for sound tags"
+  what you said; for OpenRouter models "Prefer the fastest provider", see OpenRouter,
+  Page), Sounds ("voice actions as sounds", "ask the model for sound tags"
   with its instruction in a text field under it), Silence ("When you say nothing",
   and under it "Said to the model for you", the message a silence sends) and Memory
   (the unload button and the memory in use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
@@ -1590,7 +1696,9 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   order. Enter, Space, a click or a tap choose the model: it is saved at once with the
   same `PATCH` as any setting (so the model left is unloaded, and the note under the
   tabs says "Saved." or why not), and the screen closes with the focus back on Change.
-  Rows are at least 44 pixels tall, 52 on a phone.
+  Rows are at least 44 pixels tall, 52 on a phone. The saved OpenRouter models, the
+  screen's foot (the catalogue, the key, "Edit saved") and the catalogue view are
+  described in OpenRouter, Page.
 - The context size is a select (4k to 128k) under the model, with a hint that larger sizes need
   more memory and are slower and that a change reloads the model; on a wider screen
   the hint sits beside the select. Under it, "Keep the model loaded" (5 minutes, 30

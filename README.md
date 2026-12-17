@@ -43,8 +43,10 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   host and port), and each session uses its model on the server it was picked from.
 - A session can also use a model from [OpenRouter](https://openrouter.ai), a paid
   service; the conversation is then sent to OpenRouter and to the provider it picks.
-  It is off until an OpenRouter API key is pasted into Settings. voicedm checks the
-  key with OpenRouter, keeps it in a file of its own, `openrouter-key` in
+  It is off until an OpenRouter API key is pasted into the page: Settings, Model tab,
+  **Change**, then **OpenRouter key** (or **Use now** on a model in the catalogue,
+  which asks for a key first). The key's dialog shows whether the key works, the
+  credit left and when the key expires. voicedm checks the key with OpenRouter, keeps it in a file of its own, `openrouter-key` in
   `VOICEDM_DATA_DIR` (readable only by the user voicedm runs as; not in the
   database), and never shows it again, only its last four characters. Removing it
   there turns OpenRouter off. **voicedm has no login: anyone who can open the page
@@ -53,7 +55,15 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
 - The model is chosen on its own screen: Settings, Model tab, **Change**. It lists the
   models of the server picked at the top (with several servers), each with its
   parameter size, quantisation and size on disk, and marked when the server has it
-  loaded now or when it reasons. Choosing one applies it at once.
+  loaded now or when it reasons. Choosing one applies it at once. With a key stored,
+  the OpenRouter models you saved are listed too, under "OpenRouter", with their
+  context length and price per million tokens. **Browse OpenRouter models** opens
+  OpenRouter's catalogue of chat models (models that write text alone), with a
+  search, filters (free only, a highest price, a smallest context, can reason, can
+  turn reasoning off, saved only) and an order (price, context, newest, name); each
+  model can be used at once or saved (the star) for the model screen. **Edit saved**
+  takes saved models off it. During a call on an OpenRouter model, the page shows
+  what the call has cost so far next to the call's state.
 - Each session picks the context size Ollama loads its model with (4k to 128k
   tokens) in Settings; older parts of a conversation are summarised to stay within
   it. Larger sizes need more memory on the Ollama host and are slower.
@@ -64,7 +74,11 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   Ollama server, also models other programs loaded.
 - Each session picks whether its model reasons before it answers (Settings, Model
   tab, "Reasoning"): Model default (the default; the model does as Ollama does for it),
-  On or Off. Reasoning is never spoken, but it makes the answer start later, often by
+  On or Off. For an OpenRouter model the choices come from the model: "Model default
+  (high)", its effort levels (such as Max, High, Low) and Off where the model allows
+  it; higher effort starts the answer later and costs more, and OpenRouter bills the
+  reasoning although it is never spoken. "Prefer the fastest provider" (on by default)
+  asks OpenRouter for the provider that answers first, which may cost more. Reasoning is never spoken, but it makes the answer start later, often by
   many seconds; Off gives the fastest spoken reply. Some models reason whatever is
   asked. Summaries are asked not to reason only when it is Off. When the server does
   not take the setting for a model, the request goes again without it and the model
