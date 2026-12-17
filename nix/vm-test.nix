@@ -245,11 +245,12 @@ pkgs.testers.runNixOSTest {
         client.succeed("curl -sf http://server:8780/app.js > /dev/null")
 
     with subtest("a call is heard, transcribed and answered, so is a typed message, and a silence"):
-        client.succeed(
+        heard = client.succeed(
             "${callClientPython} ${../scripts/call_client.py} --url http://server:8780 "
             f"--session {created['id']} --say ${question} --wait-reply --quiet 2 "
-            "--type 'And of Germany?' --duration 50 >&2"
+            "--type 'And of Germany?' --duration 50 2>&1"
         )
+        print(heard)
         messages = get(f"/api/sessions/{created['id']}")["messages"]
         print(messages)
         user = [m["content"] for m in messages if m["role"] == "user" and not m["kind"]]
@@ -265,6 +266,12 @@ pkgs.testers.runNixOSTest {
         assert messages[4]["kind"] == "silence", messages
         assert {m["content"] for m in silent} == {"Go on with the story."}, messages
         assert set(bot) == {"Paris is the capital of France."}, messages
+        # The model reasons by default (Reasoning "On" is refused): the page is sent
+        # how many words it reasoned, the first at once and the last before the
+        # answer, but never the reasoning, which is neither spoken nor stored.
+        assert "server-message: {'type': 'reasoning', 'words': 1}" in heard, heard
+        assert "server-message: {'type': 'reasoning', 'words': 11}" in heard, heard
+        assert "so I name it" not in heard, heard
         assert len(bot) >= 3, messages
         server.succeed("journalctl -u voicedm | grep -q 'a typed message of 15 characters'")
         server.succeed("journalctl -u voicedm | grep -q 'silence timer 15s'")

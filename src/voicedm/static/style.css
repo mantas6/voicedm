@@ -726,6 +726,52 @@ textarea {
   content: "…";
 }
 
+/* How many words the model reasoned for a reply: counting while it reasons (which
+   stands for the dots above), then quiet, above the reply's text. */
+.message .reasoning {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-size: 0.7rem;
+  color: var(--muted);
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.message .reasoning.active {
+  font-size: 0.8rem;
+}
+
+.message .reasoning.active .reasoning-count {
+  animation: reasoning-pulse 1.6s ease-in-out infinite;
+}
+
+/* Gentler than the state dot's, so the count stays readable. */
+@keyframes reasoning-pulse {
+  50% {
+    opacity: 0.6;
+  }
+}
+
+.message .reasoning.active ~ .body:empty + .pending:empty::before {
+  content: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message .reasoning.active .reasoning-count {
+    animation: none;
+  }
+}
+
+/* Read by screen readers, not shown. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .message .meta {
   display: block;
   margin-top: 0.25rem;

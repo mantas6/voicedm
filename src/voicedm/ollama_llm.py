@@ -22,7 +22,8 @@ It is neither spoken nor kept, as with the OpenAI-compatible endpoint before; it
 ends the time to first byte, which therefore counts until the first reasoning.
 Reasoning a model writes into the answer text itself, between reasoning markers
 (``<think>`` tags, or a model's own) or before a lone closing one, is taken out as
-well (``InlineThinking``).
+well (``InlineThinking``). The words of both are counted, and the page is sent the
+count as it grows (``ReasoningCount``), never the reasoning itself.
 
 A setting must never make a call fail: a ``think`` value Ollama refuses for a model
 is sent once more without it and then left out for that model (``ThinkOption``).
@@ -30,6 +31,8 @@ is sent once more without it and then left out for that model (``ThinkOption``).
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -45,6 +48,7 @@ from pipecat.frames.frames import (
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from pipecat.services.llm_service import LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.utils.errors import ErrorCategory, classify_http_status_code
@@ -283,6 +287,58 @@ class InlineThinking:
         return held
 
 
+# The shortest time between two counts of reasoned words sent to the page.
+REASONING_REPORT_INTERVAL = 0.5
+
+
+class ReasoningCount:
+    """Counts the words a reply reasons, from pieces that may cut a word in two, and
+    says when the page is due a new count.
+
+    A word is a run of characters without white space that holds at least one
+    letter or digit, so the bullets and dashes reasoning is often laid out with do
+    not count. The first count goes at once, so the page shows the reasoning start;
+    later ones at most every ``interval`` seconds, unless asked for at once (when the
+    answer starts, and at the end of the reply).
+    """
+
+    def __init__(
+        self,
+        interval: float = REASONING_REPORT_INTERVAL,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.interval = interval
+        self.clock = clock
+        self.words = 0
+        self.started = False  # any reasoning came, if only white space or bullets
+        self._counted = False  # the word being read is counted already
+        self._sent: int | None = None
+        self._sent_at = 0.0
+
+    def add(self, text: str) -> None:
+        """The next piece of reasoning."""
+        if not text:
+            return
+        self.started = True
+        for char in text:
+            if char.isspace():
+                self._counted = False
+            elif not self._counted and char.isalnum():
+                self.words += 1
+                self._counted = True
+
+    def due(self, now: bool = False) -> int | None:
+        """The count to send the page, if one is due; ``now`` sends any new count
+        without waiting for the interval."""
+        if not self.started or self.words == self._sent:
+            return None
+        at = self.clock()
+        if not now and self._sent is not None and at - self._sent_at < self.interval:
+            return None
+        self._sent, self._sent_at = self.words, at
+        return self.words
+
+
 def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Chat messages as Ollama's native API takes them: a role and text content."""
     result = []
@@ -400,15 +456,16 @@ class OllamaChatLLMService(LLMService):
         size: int,
         think: bool | None,
     ) -> dict | None:
-        """Stream one reply, pushing its text; the last piece, with the token counts."""
+        """Stream one reply, pushing its text and the count of its reasoned words;
+        the last piece, with the token counts."""
         done: dict | None = None
-        reasoned = False
+        count = ReasoningCount()
 
         def reasoning(text: str) -> None:
+            had_words = count.words
+            count.add(text)
             # The page is told as soon as the model shows that it reasons.
-            nonlocal reasoned
-            if not reasoned and text.strip():
-                reasoned = True
+            if not had_words and count.words:
                 self.think.saw_reasoning(model, server)
 
         inline = InlineThinking(reasoning)
@@ -420,24 +477,43 @@ class OllamaChatLLMService(LLMService):
             keep_alive=self._settings.keep_alive,
             think=think,
         )
-        async with aclosing(stream) as pieces:
-            async for piece in pieces:
-                # Reasoning counts as the first byte, as on the OpenAI-compatible API.
-                await self.stop_ttfb_metrics()
-                message = piece.get("message") or {}
-                if message.get("thinking"):
-                    reasoning(message["thinking"])
-                text = inline.feed(message.get("content") or "")
-                if text:
-                    await self._push_llm_text(text)
-                if piece.get("done"):
-                    done = piece
-        text = inline.flush()
+        try:
+            async with aclosing(stream) as pieces:
+                async for piece in pieces:
+                    # Reasoning counts as the first byte, as on the OpenAI-compatible API.
+                    await self.stop_ttfb_metrics()
+                    message = piece.get("message") or {}
+                    reasoning(message.get("thinking") or "")
+                    text = inline.feed(message.get("content") or "")
+                    # The count settles when the answer starts: send the last one first.
+                    await self._report_reasoning(count.due(now=bool(text)))
+                    if text:
+                        await self._push_llm_text(text)
+                    if piece.get("done"):
+                        done = piece
+            text = inline.flush()
+        finally:
+            # Also when the reply failed; not when it was interrupted (cancelled),
+            # as nothing more of it goes to the page then.
+            if not self._interrupted():
+                await self._report_reasoning(count.due(now=True))
         if text:
             await self._push_llm_text(text)
         if think is False and inline.unopened:
             self.think.ignored(model, server)
         return done
+
+    @staticmethod
+    def _interrupted() -> bool:
+        task = asyncio.current_task()
+        return task is not None and task.cancelling() > 0
+
+    async def _report_reasoning(self, words: int | None) -> None:
+        """Send the page the count of words the reply has reasoned, if one is due. It
+        goes down the pipeline, so it comes in order with the reply's text."""
+        if words is not None:
+            data = {"type": "reasoning", "words": words}
+            await self.push_frame(RTVIServerMessageFrame(data=data))
 
     async def _report_usage(self, done: dict, model: str, window: int) -> None:
         prompt, reply = done.get("prompt_eval_count") or 0, done.get("eval_count") or 0

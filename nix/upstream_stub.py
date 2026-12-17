@@ -12,8 +12,10 @@ its list of loaded models (``/api/ps``) then says, holding ``SIZE`` bytes of mem
 ``VRAM`` of them on a graphics card, until ``keep_alive`` runs out. A generate
 request without a prompt and with ``keep_alive`` 0 unloads the model, as on a real
 Ollama. Like a real Ollama for a model it does not list as able to reason, it
-refuses a request with ``think: true``. Each request is logged with its context
-size, ``keep_alive`` and ``think``, and a chat request also with its last message.
+refuses a request with ``think: true``; like one whose template reasons by default,
+a streamed chat without ``think`` reasons first (``message.thinking``). Each request
+is logged with its context size, ``keep_alive`` and ``think``, and a chat request
+also with its last message.
 """
 
 import io
@@ -28,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MODEL = "stub-model:latest"
 VOICE = "stub-voice.wav"
 REPLY = "Paris is the capital of France."
+REASONING = "The user asks for a capital city, so I name it."  # 11 words
 SIZE, VRAM = 2_500_000_000, 1_000_000_000
 
 
@@ -46,9 +49,12 @@ def tone_wav(seconds: float = 1.0, rate: int = 24000) -> bytes:
     return buffer.getvalue()
 
 
-def piece(model: str, content: str, done: bool = False) -> bytes:
+def piece(model: str, content: str, done: bool = False, thinking: str = "") -> bytes:
     """One line of a streamed native chat answer."""
-    body = {"model": model, "message": {"role": "assistant", "content": content}, "done": done}
+    message = {"role": "assistant", "content": content}
+    if thinking:
+        message["thinking"] = thinking
+    body = {"model": model, "message": message, "done": done}
     if done:
         body.update(prompt_eval_count=30, eval_count=8, load_duration=1000)
     return json.dumps(body).encode() + b"\n"
@@ -155,6 +161,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.end_headers()
+            if "think" not in request:
+                for i, word in enumerate(REASONING.split(" ")):
+                    self.wfile.write(piece(self.model, "", thinking=f" {word}" if i else word))
             words = REPLY.split(" ")
             for i, word in enumerate(words):
                 self.wfile.write(piece(self.model, word if i == len(words) - 1 else f"{word} "))

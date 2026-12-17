@@ -25,7 +25,7 @@ from voicedm.app import ActiveCall, create_app
 from voicedm.bot import Bot
 from voicedm.config import Config
 from voicedm.memory import MemoryLLMService, clean_summary, ollama_summariser
-from voicedm.ollama_llm import InlineThinking, ThinkOption
+from voicedm.ollama_llm import InlineThinking, ReasoningCount, ThinkOption
 from voicedm.storage import MIGRATIONS, Storage, migrate
 from voicedm.upstream import UpstreamError, Upstreams, ollama_body, think_option, think_refused
 
@@ -302,6 +302,67 @@ def test_the_reasoning_dropped_is_handed_on_without_its_markers():
     pieces = ["Well <thi", "nk>hm, h", "m</think>Hi", " there. <think>more"]
     assert feed_all(pieces) == ("Well Hi there. ", False, "hm, hmmore")
     assert feed_all(["I greet.\n</think>\nHello."]) == ("\nHello.", True, "I greet.\n")
+
+
+# -- counting reasoned words --
+
+
+def counted(pieces: list[str]) -> int:
+    count = ReasoningCount()
+    for piece in pieces:
+        count.add(piece)
+    return count.words
+
+
+def test_words_are_counted_however_the_pieces_cut_them():
+    whole = "The user asks: what's 2+2? Answer — four, kindly."
+    assert counted([whole]) == 8
+    for cut in range(1, len(whole)):
+        assert counted([whole[:cut], whole[cut:]]) == 8, cut
+    assert counted(list(whole)) == 8
+
+
+def test_bullets_and_dashes_are_no_words():
+    assert counted(["*   Role: helper.\n    *   ", "- Tone: kind --"]) == 4
+    assert counted(["  \n", "*"]) == 0
+
+
+def test_the_words_dropped_from_the_text_are_counted_across_a_cut_tag():
+    """A tag cut between pieces, and a word cut by it being held back."""
+    whole = "Hi <think>Let me count th</think>ere."
+    for cut in range(1, len(whole)):
+        count = ReasoningCount()
+        inline = InlineThinking(count.add)
+        text = inline.feed(whole[:cut]) + inline.feed(whole[cut:]) + inline.flush()
+        assert (text, count.words) == ("Hi ere.", 4), cut
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_counts_go_to_the_page_now_and_then():
+    clock = Clock()
+    count = ReasoningCount(interval=0.5, clock=clock)
+    assert count.due() is None  # nothing reasoned yet
+    count.add("*")
+    assert count.due() == 0  # reasoning started: told at once, with no words yet
+    count.add(" One two")
+    clock.now = 0.3
+    assert count.due() is None  # too soon
+    clock.now = 0.6
+    assert count.due() == 2
+    count.add(" three")
+    clock.now = 0.7
+    assert count.due() is None
+    assert count.due(now=True) == 3  # the answer starts: the last count at once
+    assert count.due(now=True) is None  # nothing new
+    clock.now = 5
+    assert count.due() is None
 
 
 def test_summaries_lose_reasoning_written_into_them():

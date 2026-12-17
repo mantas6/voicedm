@@ -1568,7 +1568,16 @@ function botReply() {
     const node = messageNode("assistant", "");
     const pending = el("span", "pending");
     node.querySelector(".body").after(pending);
-    live.bot = { node, generated: "", spoken: "", llmActive: false };
+    // `reasoned`: the words the model has reasoned for this reply (null: none so
+    // far); `settled`: the answer has started or the reply has ended.
+    live.bot = {
+      node,
+      generated: "",
+      spoken: "",
+      llmActive: false,
+      reasoned: null,
+      settled: false,
+    };
     live.user = null;
     els.transcript.append(node);
   }
@@ -1600,6 +1609,47 @@ function renderBotReply(reply) {
   scrollTranscript();
 }
 
+// The reasoning indicator of a reply: how many words the model has reasoned, counting
+// up while it reasons, then settled ("Reasoned 212 words") once the answer starts or
+// the reply ends, and kept with the reply for the rest of the call. Only the count
+// comes to the page, never the reasoning. Screen readers hear it start and the final
+// count, not every change in between: the transcript is a live region.
+
+function wordCount(count) {
+  return `${count} ${count === 1 ? "word" : "words"}`;
+}
+
+function renderReasoning(reply, { announce = false } = {}) {
+  let node = reply.node.querySelector(".reasoning");
+  if (reply.reasoned === null || (reply.settled && !reply.reasoned)) {
+    node?.remove(); // no reasoning, or none worth a word: nothing is shown
+    return;
+  }
+  if (!node) {
+    node = el("span", "reasoning");
+    const shown = el("span", "reasoning-count");
+    shown.setAttribute("aria-hidden", "true");
+    node.append(shown, el("span", "visually-hidden", "Reasoning"));
+    reply.node.prepend(node);
+  }
+  const active = !reply.settled;
+  node.classList.toggle("active", active);
+  node.querySelector(".reasoning-count").textContent = active
+    ? `Reasoning…${reply.reasoned ? ` ${wordCount(reply.reasoned)}` : ""}`
+    : `Reasoned ${wordCount(reply.reasoned)}`;
+  if (announce) {
+    node.querySelector(".visually-hidden").textContent = `Reasoned ${wordCount(reply.reasoned)}`;
+  }
+}
+
+// The answer of the reply has started, or the reply has ended: the count stops
+// counting. Later reasoning still adds to it.
+function settleReasoning(reply) {
+  if (reply.settled) return;
+  reply.settled = true;
+  renderReasoning(reply, { announce: true });
+}
+
 function replyInProgress() {
   const reply = state.live?.bot;
   if (!reply) return false;
@@ -1610,6 +1660,7 @@ function finishBotReply(interrupted) {
   const reply = state.live?.bot;
   if (!reply) return;
   state.live.bot = null;
+  settleReasoning(reply);
   reply.node.querySelector(".pending").remove();
   if (!reply.spoken.trim()) {
     reply.node.remove();
@@ -1664,24 +1715,36 @@ function onServerMessage(call, event) {
     case "user-transcription":
       if (data.final) addUserText(data.text ?? "");
       break;
-    case "bot-llm-started":
-      botReply().llmActive = true;
+    case "bot-llm-started": {
+      const reply = botReply();
+      reply.llmActive = true;
+      // A count left from a request that never got to answer is not this one's.
+      if (!reply.generated) {
+        reply.reasoned = null;
+        reply.settled = false;
+        renderReasoning(reply);
+      }
       // The first request after the switch to a new summary.
       if (state.rereadNext) {
         state.rereadNext = false;
         setRereading(true);
       }
       break;
+    }
     case "bot-llm-text": {
       const reply = botReply();
       reply.generated += data.text ?? "";
+      if (reply.generated.trim()) settleReasoning(reply);
       renderBotReply(reply);
       // The conversation has been read: the reply is under way.
       if (reply.generated) setRereading(false);
       break;
     }
     case "bot-llm-stopped":
-      if (state.live.bot) state.live.bot.llmActive = false;
+      if (state.live.bot) {
+        state.live.bot.llmActive = false;
+        settleReasoning(state.live.bot);
+      }
       setRereading(false);
       if (state.callState === "speaking" && !replyInProgress()) scheduleListening();
       break;
@@ -1790,6 +1853,15 @@ function onAppMessage(call, data) {
       scrollTranscript();
       setCallState("thinking");
       break;
+    case "reasoning": {
+      // How many words the reply being written has reasoned so far. One for a reply
+      // already finished (an interrupted one) is dropped.
+      const reply = state.live.bot;
+      if (!reply) break;
+      reply.reasoned = data.words ?? 0;
+      renderReasoning(reply);
+      break;
+    }
     case "notice":
       // Something about the call worth knowing, such as a model that got less
       // context than asked for; a notice without a message is withdrawn.

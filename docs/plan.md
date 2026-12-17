@@ -425,6 +425,19 @@ A call must never fail because of the setting:
   (`reasoned` in `/api/models`). Should an Ollama ever leave those markers in the
   text, `InlineThinking` drops them as it does `<think>` tags.
 
+The page shows how much a reply reasoned, never the reasoning itself. The LLM
+service counts the words of each reply's reasoning, from `message.thinking` and from
+what `InlineThinking` drops (`ReasoningCount` in `ollama_llm.py`; a word is a run
+without white space that has a letter or digit, so bullets and dashes do not count,
+and a word cut between pieces counts once). It sends the count as a server message
+`{"type": "reasoning", "words": n}`, pushed down the pipeline so it comes in order with
+the reply's text: the first as soon as reasoning starts (it may be 0), then at most
+every half second while the count grows, the last one just before the answer's first
+text, and one more at the end of the reply if it grew since (also when the reply
+fails). An interrupted reply sends nothing more. A reply without reasoning sends
+none. The count is shown only during the call: it is not stored (no migration), and
+the history loaded after the call has no counts.
+
 ### Memory in use
 
 `GET /api/memory` is read-only and stores nothing. For each configured Ollama server,
@@ -918,6 +931,18 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
 - Live transcript, plus history loaded from the API. The bot's reply shows as the LLM
   generates it (`bot-llm-text`), muted until each sentence is reported spoken
   (`bot-tts-text`); after a call the page reloads the stored messages.
+- Reasoning indicator: while the model reasons for a reply, the reply's bubble shows
+  "Reasoning…" and then "Reasoning… 42 words", counting up (from the `reasoning`
+  server messages, see Reasoning), in place of the dots, pulsing gently (not with
+  reduced motion). When the answer's first text comes, or the request ends, it
+  settles to "Reasoned 212 words" ("1 word" for one) in small muted type above the
+  reply's text, and stays there for the rest of the call. A reply without reasoning,
+  or with none that has a word, shows nothing. An interrupted reply settles to the
+  count it had, or goes with its bubble if nothing of it was spoken; a count for a
+  reply already finished is dropped, and a new request starts from none. The
+  transcript is a polite live region, so the changing count is hidden from screen
+  readers; a hidden text says "Reasoning" when it starts and "Reasoned 212 words" when
+  it settles. The counts are not kept after the call.
 - The state stays "speaking" while a reply still has unspoken text, and "listening"
   follows "bot stopped speaking" only after a short delay, because Pipecat reports a
   stop between sentences whenever synthesis is slower than playback.
@@ -1078,7 +1103,8 @@ docs/
   module, its firewall on and `openFirewall`, fake Ollama and Chatterbox
   (`nix/upstream_stub.py`; two Ollama servers with a model each, which refuse any
   other model and any chat or warm-up request without a context size or `keep_alive`,
-  refuse `think: true` as for a model not listed as able to reason,
+  refuse `think: true` as for a model not listed as able to reason and reason first
+  in a streamed chat without `think`, as one whose template reasons by default,
   unload their model for a generate request with `keep_alive` 0, the second of
   which loads its model with at most 8192 tokens, and a third configured one that is
   down), and a pinned `faster-whisper-tiny.en` model (about 75 MB,
@@ -1091,7 +1117,8 @@ docs/
   the session's `keep_alive` (8 hours, picked before the call), and the server must
   log that the model got only 8192. The call runs with reasoning on: the first reply's
   request must be refused for `think: true` and sent again without it, and no later
-  request may ask again. Moving the session off the first server's model
+  request may ask again; the call client must get the counts of reasoned words (the
+  first at once, the full count before the answer) and never the reasoning. Moving the session off the first server's model
   must unload it there, a refused keep-alive time is checked, `/api/memory` after
   the call must list the second server's model with its size, 8192 tokens and about
   8 hours left, the third server as unreachable, and the machine's total RAM and the

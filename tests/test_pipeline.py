@@ -16,12 +16,14 @@ import wave
 import httpx
 import pytest
 from pipecat.frames.frames import (
+    LLMTextFrame,
     OutputAudioRawFrame,
     StartFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
+from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -29,6 +31,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
+from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
 from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
@@ -149,6 +152,28 @@ class FakeOllama:
         return httpx.Response(200, stream=stream)
 
 
+class PageWatch(BaseObserver):
+    """What the LLM service sends the page in order with its text: each server
+    message's data, and ``("text", ...)`` for each piece of the reply's text."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list = []
+
+    async def on_push_frame(self, data: FramePushed) -> None:
+        if not data.first_push or not isinstance(data.source, MemoryLLMService):
+            return
+        if isinstance(data.frame, RTVIServerMessageFrame):
+            self.seen.append(data.frame.data)
+        elif isinstance(data.frame, LLMTextFrame):
+            self.seen.append(("text", data.frame.text))
+
+    @property
+    def counts(self) -> list[int]:
+        """The counts of reasoned words, in the order they were sent."""
+        return [m["words"] for m in self.seen if isinstance(m, dict) and m["type"] == "reasoning"]
+
+
 class PlaybackOutput(BaseOutputTransport):
     """Output transport that "plays" audio in real time to nowhere.
 
@@ -266,12 +291,13 @@ class Call:
             [self.typed, aggregators.user(), self.llm, self.tts, output, aggregators.assistant()]
         )
         self.timing = TurnTimingObserver({"llm": self.llm, "tts": self.tts}, output)
+        self.page = PageWatch()
         self.worker = PipelineWorker(
             pipeline,
             params=PipelineParams(audio_out_sample_rate=24000, enable_metrics=True),
             enable_rtvi=False,
             idle_timeout_secs=None,
-            observers=[self.timing],
+            observers=[self.timing, self.page],
         )
         self.reports: list[tuple[str, str]] = []
         self.gave_up: list[str] = []
@@ -989,6 +1015,76 @@ async def test_a_model_that_reasons_when_asked_not_to_is_no_longer_asked(store):
         "The model “model-a” reasons even when asked not to, so the Reasoning setting is "
         "left out and its reasoning is kept apart, unspoken."
     ]
+
+
+async def test_reasoned_words_are_counted_and_sent_to_the_page_not_the_reasoning(store):
+    session = await store.create_session("model-a", "Alpha.wav", "", reasoning="on")
+    # A word cut in two between pieces counts once.
+    reply = [("think", "The user greets"), ("think", " me. Answer kin"), ("think", "dly."), "Hi."]
+    async with Call(store, session, [], [reply, ["Plain."]]) as call:
+        await call.say("Hi")
+        await call.wait_for_messages(2)
+        await call.say("Again")
+        await call.wait_for_messages(4)
+    # The first count at once, the next ones at most every half second, and the
+    # last one before the answer's first text. A reply without reasoning sends none.
+    assert call.page.seen == [
+        {"type": "reasoning", "words": 3},
+        {"type": "reasoning", "words": 6},
+        ("text", "Hi."),
+        ("text", "Plain."),
+    ]
+
+
+async def test_reasoning_written_into_the_answer_is_counted_too(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    # Tags and a word cut between pieces.
+    reply = ["<thi", "nk>The user gre", "ets me.</th", "ink>Hello", " there."]
+    async with Call(store, session, [], [reply]) as call:
+        await call.say("Hi")
+        messages = await call.wait_for_messages(2)
+    assert messages[1]["content"] == "Hello there."
+    assert call.page.counts == [3, 4]
+    assert call.page.seen.index({"type": "reasoning", "words": 4}) < call.page.seen.index(
+        ("text", "Hello")
+    )
+
+
+async def test_an_interrupted_reasoning_reply_sends_nothing_more(store):
+    """The user speaks while the model still reasons: the request stops, no count of
+    it comes after, and the next reply counts from nothing."""
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    hold = asyncio.Event()  # never set: the model reasons on until stopped
+    first = [("think", "Let me think about"), ("think", " this"), hold, "Never."]
+    async with Call(store, session, [], [first, [("think", "Short."), "Okay."]]) as call:
+        await call.say("Tell me")
+
+        async def reasoning() -> bool:
+            return bool(call.page.counts)
+
+        await eventually(reasoning)
+        await call.say("Stop")
+        messages = await call.wait_for_messages(3)
+    assert [m["content"] for m in messages] == ["Tell me", "Stop", "Okay."]
+    assert call.ollama.streams[0].closed_early
+    assert call.page.seen == [
+        {"type": "reasoning", "words": 4},
+        {"type": "reasoning", "words": 1},
+        ("text", "Okay."),
+    ]
+
+
+async def test_a_failed_reasoning_reply_sends_its_last_count(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    reply = [("think", "Let me"), ("think", " see"), RuntimeError("out of memory")]
+    async with Call(store, session, [], [reply]) as call:
+        await call.say("Hello?")
+
+        async def reported() -> bool:
+            return bool(call.reports)
+
+        await eventually(reported)
+    assert call.page.counts == [2, 3]
 
 
 # -- summary memory --

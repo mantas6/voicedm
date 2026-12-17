@@ -61,7 +61,9 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   not take the setting for a model, the request goes again without it and the model
   does what it does by default, and the page says so; some such models reason by
   default, and once a reply shows that, the page says that too. A change applies
-  from the next reply.
+  from the next reply. During a call, a reply the model reasons for shows how many
+  words it has reasoned, counting up, then "Reasoned 212 words" above the reply (only
+  for that call; the count is not stored).
 - Settings is a dialog with six tabs: Prompt, Model, Speech, Sounds, Silence and
   Memory; it opens on the tab used last. On a phone the row of tabs scrolls sideways.
 - The Memory tab of Settings shows the memory in use: each Ollama server's loaded
