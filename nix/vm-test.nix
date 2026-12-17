@@ -98,6 +98,11 @@ pkgs.testers.runNixOSTest {
             "ollama_servers": {
                 "127.0.0.1:11434": True, "127.0.0.1:11435": True, "127.0.0.1:11439": False
             },
+            # Every LLM server offered: no OpenRouter, as no key is stored.
+            "llm_servers": {
+                "127.0.0.1:11434": True, "127.0.0.1:11435": True, "127.0.0.1:11439": False
+            },
+            "openrouter_key": False,
             "call": None,
             # Parakeet is offered (as by default), though nothing of it is loaded yet.
             "stt_engines": ["whisper", "parakeet"],
