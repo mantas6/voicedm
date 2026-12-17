@@ -125,6 +125,40 @@
             assert parakeet { parakeet.variant = "int8"; } == "int8";
             assert parakeet { parakeet.enable = false; } == "off";
             pkgs.runCommand "voicedm-module-parakeet" { } "touch $out";
+          # The OpenRouter options become the service's environment, and an empty
+          # list of Ollama servers configures none ("off").
+          module-openrouter =
+            let
+              environment =
+                settings:
+                (pkgs.nixos {
+                  imports = [ self.nixosModules.default ];
+                  services.voicedm = {
+                    enable = true;
+                  }
+                  // settings;
+                  boot.isContainer = true;
+                  system.stateVersion = "25.11";
+                }).config.systemd.services.voicedm.environment;
+              defaults = environment { };
+              set = environment {
+                ollamaUrls = [ ];
+                openrouter = {
+                  models = [
+                    "vendor/model-a"
+                    "vendor/model-b:free"
+                  ];
+                  allowDataCollection = true;
+                };
+              };
+            in
+            assert defaults.VOICEDM_OLLAMA_URL == "http://localhost:11434";
+            assert defaults.VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION == "false";
+            assert !(defaults ? VOICEDM_OPENROUTER_MODELS);
+            assert set.VOICEDM_OLLAMA_URL == "off";
+            assert set.VOICEDM_OPENROUTER_MODELS == "vendor/model-a,vendor/model-b:free";
+            assert set.VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION == "true";
+            pkgs.runCommand "voicedm-module-openrouter" { } "touch $out";
           vm-test = import ./nix/vm-test.nix {
             inherit pkgs;
             module = self.nixosModules.default;

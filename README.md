@@ -223,6 +223,7 @@ Add the flake as an input of your system flake and import the module:
             ollamaUrls = [ "http://ollama.example.lan:11434" ]; # one or more
             chatterboxUrl = "http://tts.example.lan:8004";
             openFirewall = true;
+            # openrouter.models = [ "vendor/model" ]; # saved on the first start
             # whisperModel = "small.en";
             # sessionMaxAgeDays = 30;
             # environment.VOICEDM_SUMMARY_TIMEOUT = 600;
@@ -245,6 +246,14 @@ Parakeet calls fall back to Whisper unless its model is already there. All optio
 are in
 [nix/module.nix](nix/module.nix).
 
+- **OpenRouter:** there is no option for the key. It is pasted into the page and kept
+  in `/var/lib/voicedm/openrouter-key`, readable only by the service's own user, and
+  it stays there across restarts and upgrades. `openrouter.models` saves OpenRouter
+  models for the model screen on the first start (later changes are made in the
+  page). Requests ask for providers that do not keep the conversation; many free
+  models have none, so they cannot be used unless `openrouter.allowDataCollection`
+  is set. With `ollamaUrls = [ ]` there is no Ollama server at all, and models come
+  from OpenRouter alone once a key is stored.
 - **Microphone and HTTPS:** browsers only allow the microphone on a secure origin, so
   for use from a phone or another computer put an HTTPS reverse proxy in front of the
   HTTP port (see "HTTPS and the microphone" in the [plan](docs/plan.md)). v1 has no

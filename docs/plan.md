@@ -659,7 +659,7 @@ what it built.
    models, the catalogue view, the Model tab, the cost of a call (see Page). On the
    way the catalogue was narrowed to models that write text alone (see Facts
    checked).
-4. **Nix and checks** (to do): the NixOS module options, an OpenRouter imitation in
+4. **Nix and checks** (in progress: the module, the VM test and the README are done): the NixOS module options, an OpenRouter imitation in
    `nix/upstream_stub.py` and a VM test with it, the README, and an end-to-end check
    by hand with a real key (recorded in the pull request).
 
@@ -1278,14 +1278,14 @@ again is pressed.
 
 There is no variable for the key: it is pasted into the page (see The key).
 
-NixOS module: `openrouter.models` (the starting list) and
-`openrouter.allowDataCollection`; no option for the key, which is kept in the state
-directory as above (the module's `StateDirectory` must stay private to the service
-user, as it is). The VM
-test gets an OpenRouter imitation in `nix/upstream_stub.py` (`/api/v1/models`,
-`/api/v1/key`, `/api/v1/chat/completions` streamed as server-sent events, which
-checks the key header and `provider.data_collection`) and moves a call onto one of
-its models.
+NixOS module (phase 4): `openrouter.models` (the starting list; default `[ ]`) and
+`openrouter.allowDataCollection` (default false); `ollamaUrls = [ ]` for no Ollama
+server (`VOICEDM_OLLAMA_URL=off`). No option for the key, which is kept in the state
+directory as above (the module's `StateDirectory` stays private to the service user,
+0700, and the file is 0600; the VM test checks both, and that the key survives a
+restart). No option for the address either: the VM test sets
+`VOICEDM_OPENROUTER_URL` through `environment`. The VM test's OpenRouter imitation
+and what it covers are described under Packaging and deployment.
 
 ### Facts checked
 
@@ -1868,7 +1868,7 @@ flake.nix                  package, NixOS module, checks, dev shell
 nix/package.nix            uv2nix build
 nix/module.nix             services.voicedm
 nix/vm-test.nix            NixOS VM test
-nix/upstream_stub.py       fake Ollama and Chatterbox for the VM test (OpenRouter: phase 4)
+nix/upstream_stub.py       fake Ollama, OpenRouter and Chatterbox for the VM test
 pyproject.toml, uv.lock
 src/voicedm/
   __main__.py              entry point (uvicorn)
@@ -1913,7 +1913,18 @@ docs/
 - **NixOS module** `services.voicedm` (`nix/module.nix`):
   - `enable`, `package`, `host`, `port`, `openFirewall`
   - `ollamaUrls` (a list; the old single `ollamaUrl` still works through
-    `mkChangedOptionModule`, with a warning), `chatterboxUrl`, `whisperModel`, `stunUrl`
+    `mkChangedOptionModule`, with a warning; an empty list is `VOICEDM_OLLAMA_URL=off`,
+    no Ollama server, for OpenRouter alone), `chatterboxUrl`, `whisperModel`, `stunUrl`
+  - `openrouter.models` (default `[ ]`, as `VOICEDM_OPENROUTER_MODELS`; set only when
+    not empty) and `openrouter.allowDataCollection` (default false, as
+    `VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION`). No option for the key: it is pasted
+    into the page and kept in `/var/lib/voicedm/openrouter-key` (the state directory,
+    0700, of the `DynamicUser`; the file 0600). On disk systemd keeps that state
+    directory and all in it owned by `nobody` and maps it to the service's own user
+    inside the service, so the key file has the database's owner, and what keeps
+    other users out is `/var/lib/private`, which only root may enter. The VM test checks the mode, the owner and that the
+    key is still there after a restart. `VOICEDM_OPENROUTER_URL` has no option; the
+    VM test sets it through `environment`.
   - `whisperModelPath`: a local CTranslate2 Whisper model directory used instead of
     `whisperModel`, with `HF_HUB_OFFLINE=1`, for hosts without Hugging Face access
     (and the VM test). `VOICEDM_WHISPER_MODEL` takes a model name or such a directory.
@@ -1922,7 +1933,7 @@ docs/
     the state directory, so the sandbox needs nothing more (the unit can already
     reach the network, and onnxruntime already runs there for Silero).
   - `environment` for extra variables (the summary settings, default model and voice,
-    TTS timeout, log level)
+    TTS timeout, log level, and the OpenRouter address for a stand-in in tests)
   - systemd service with `DynamicUser`, `StateDirectory=voicedm` (database plus the
     Whisper model under `models/`), `CacheDirectory=voicedm` for any other library
     cache (`HF_HOME`, `XDG_CACHE_HOME`), `Restart=on-failure`, and hardening
@@ -1962,9 +1973,37 @@ docs/
   8 hours left, the third server as unreachable, and the machine's total RAM and the
   service's own memory as `/proc` shows them from outside the sandbox, and "unload
   all" must then report the second server's model unloaded, its `/api/ps` empty, and
-  the third server as unreachable. Other checks:
-  the package, `pytest` and `ruff` from the locked environment, and
-  `module-ollama-url`, which evaluates a configuration that sets the old `ollamaUrl`.
+  the third server as unreachable.
+
+  OpenRouter, against a fake one in the same stub (`openrouter`, under `/api/v1`)
+  that speaks the real wire format (the model list with a model that does not reason,
+  one with levels that can be turned off, one that must reason, a free one that no
+  provider serves under the data policy and a batch-only one; `/key`; streamed chat
+  with a comment line, reasoning in `delta.reasoning`, the two closing chunks with the
+  usage and its cost in the second, and `[DONE]`; the 401s, the data policy's 404, the
+  mandatory reasoning's 400, an unknown model's 400), and which logs each request with
+  whether it had the key, never the key. The module starts with
+  `openrouter.models` set, so the configured model is saved (by id) on the first
+  start; nothing reaches OpenRouter while no one asks (start, health, model list).
+  A key OpenRouter refuses (422) and one with a space (422) are not stored; the good
+  one is (with the credit and expiry of the check), in a file 0600 with the
+  database's owner, under `/var/lib/private` (0700, root). The catalogue leaves out the batch-only
+  model; a model is saved (and the batch-only one refused), and `/api/models` lists
+  the `openrouter` server. A second call, of typed messages, starts on the model
+  with levels, moves mid-call to the first Ollama server's model and then to the
+  model that does not reason: each reply is stored with its model, the client gets
+  the reasoning count (never the text) and a `usage` message with the cost for each
+  OpenRouter reply only, and each request to OpenRouter carries the key,
+  `provider: {"data_collection": "deny", "sort": "latency"}` and no `reasoning`
+  (Model default). Removing the key takes the `openrouter` server away and refuses a
+  move to its models (422); a key stored again is still stored after a restart, the
+  file still 0600, and the key is in no unit's journal and in no other file of the
+  state directory (the database included).
+
+  Other checks: the package, `pytest` and `ruff` from the locked environment,
+  `module-ollama-url`, which evaluates a configuration that sets the old `ollamaUrl`,
+  `module-parakeet`, and `module-openrouter`, which checks the environment the
+  OpenRouter options and an empty `ollamaUrls` make.
 - **Wiring:** the NixOS configuration that hosts the app adds this flake as an input,
   imports `nixosModules.default`, enables the service and sets the upstream URLs.
   The repository is public, so the input is `github:mantas6/voicedm`.

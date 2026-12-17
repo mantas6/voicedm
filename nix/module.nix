@@ -21,12 +21,15 @@ let
     VOICEDM_HOST = cfg.host;
     VOICEDM_PORT = toString cfg.port;
     VOICEDM_DATA_DIR = "/var/lib/voicedm";
-    VOICEDM_OLLAMA_URL = lib.concatStringsSep "," cfg.ollamaUrls;
+    # No Ollama server at all is "off": models then come from OpenRouter alone.
+    VOICEDM_OLLAMA_URL =
+      if cfg.ollamaUrls == [ ] then "off" else lib.concatStringsSep "," cfg.ollamaUrls;
     VOICEDM_CHATTERBOX_URL = cfg.chatterboxUrl;
     VOICEDM_SESSION_MAX_AGE_DAYS = toString cfg.sessionMaxAgeDays;
     VOICEDM_WHISPER_MODEL =
       if cfg.whisperModelPath != null then "${cfg.whisperModelPath}" else cfg.whisperModel;
     VOICEDM_PARAKEET = if cfg.parakeet.enable then cfg.parakeet.variant else "off";
+    VOICEDM_OPENROUTER_ALLOW_DATA_COLLECTION = lib.boolToString cfg.openrouter.allowDataCollection;
     # DynamicUser has no writable home: anything the libraries cache goes to the
     # cache directory (the Whisper and Parakeet models themselves live in
     # VOICEDM_DATA_DIR/models).
@@ -37,6 +40,9 @@ let
   }
   // lib.optionalAttrs (cfg.stunUrl != null) { VOICEDM_STUN_URL = cfg.stunUrl; }
   // lib.optionalAttrs (cfg.whisperModelPath != null) { HF_HUB_OFFLINE = "1"; }
+  // lib.optionalAttrs (cfg.openrouter.models != [ ]) {
+    VOICEDM_OPENROUTER_MODELS = lib.concatStringsSep "," cfg.openrouter.models;
+  }
   // lib.mapAttrs (_: toString) cfg.environment;
 in
 {
@@ -92,7 +98,7 @@ in
     };
 
     ollamaUrls = mkOption {
-      type = types.nonEmptyListOf (types.strMatching "[^,]+");
+      type = types.listOf (types.strMatching "[^,]+");
       default = [ "http://localhost:11434" ];
       example = [
         "http://gpu.example.lan:11434"
@@ -103,6 +109,10 @@ in
         of them, grouped by server, and a session uses its model on the server it was
         picked from. A server is named by the host and port of its URL, so each needs
         its own. A first session prefers the first server.
+
+        An empty list configures no Ollama server: models then come only from
+        OpenRouter, once an OpenRouter key is pasted into the page (see
+        `openrouter`). Until then there is no model to talk to.
       '';
     };
 
@@ -170,6 +180,42 @@ in
       };
     };
 
+    openrouter = {
+      models = mkOption {
+        type = types.listOf (types.strMatching "[^,]+");
+        default = [ ];
+        example = [
+          "deepseek/deepseek-chat"
+          "mistralai/mistral-small"
+        ];
+        description = ''
+          OpenRouter model ids to put on the list of saved models (the ones the model
+          screen offers) on the first start of a new database; later changes are
+          made in the page. Their details are read from OpenRouter's model list when
+          the page first asks for it.
+
+          OpenRouter is off until someone pastes an OpenRouter API key into the page
+          (Settings, Model tab, Change, OpenRouter key). There is no option for the
+          key: the service checks it with OpenRouter and keeps it in
+          `/var/lib/voicedm/openrouter-key`, readable only by the service's user.
+          voicedm has no login, so anyone who can open the page can set, replace or
+          remove the key and spend its credit.
+        '';
+      };
+
+      allowDataCollection = mkOption {
+        type = types.bool;
+        default = false;
+        example = true;
+        description = ''
+          Let OpenRouter pass requests to providers that may keep or train on them.
+          Off (the default), every request asks for providers that keep nothing
+          (`provider.data_collection: "deny"`), and models only such providers serve
+          (many free ones) cannot be used: the call says so.
+        '';
+      };
+    };
+
     sessionMaxAgeDays = mkOption {
       type = types.ints.unsigned;
       default = 14;
@@ -209,8 +255,8 @@ in
         Extra environment variables for the service, for the `VOICEDM_*` settings
         without an option of their own: `VOICEDM_DEFAULT_MODEL`,
         `VOICEDM_DEFAULT_VOICE`, `VOICEDM_TTS_TIMEOUT`, `VOICEDM_SUMMARY_PROMPT`,
-        `VOICEDM_SUMMARY_TIMEOUT`, `VOICEDM_LOG_LEVEL`.
-        They override the values set from the other options. The values end up in the
+        `VOICEDM_SUMMARY_TIMEOUT`, `VOICEDM_LOG_LEVEL`, and `VOICEDM_OPENROUTER_URL`
+        (only for a stand-in for OpenRouter in tests). They override the values set from the other options. The values end up in the
         Nix store, so do not put secrets here.
       '';
     };
