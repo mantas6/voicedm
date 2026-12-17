@@ -40,6 +40,7 @@ from voicedm import __version__
 from voicedm.config import (
     CONTEXT_SIZES,
     DEFAULT_CONTEXT_SIZE,
+    DEFAULT_FAST_PROVIDER,
     DEFAULT_KEEP_ALIVE,
     DEFAULT_REASONING,
     DEFAULT_SILENCE_TIMEOUT,
@@ -391,6 +392,9 @@ class SessionPatch(BaseModel):
     # Whether the model is asked to reason before it answers: "default" (not asked
     # either way), "on" or "off"; one of ``REASONINGS``.
     reasoning: Reasoning = Field(default=None)
+    # Whether a server that picks among providers (OpenRouter) is asked for the one
+    # that answers first (``provider.sort: "latency"``).
+    fast_provider: StrictBool = Field(default=None)
     # Whether the model is asked for Chatterbox's sound tags: the instruction for them
     # goes at the end of the system prompt, and the tags it writes are cleaned for the
     # voice. Separate from ``expressions``.
@@ -570,6 +574,7 @@ def create_app(
         stt_engine, silence_timeout = DEFAULT_STT_ENGINE, DEFAULT_SILENCE_TIMEOUT
         silence_message = None
         reasoning, sound_tags, sound_tag_text = DEFAULT_REASONING, False, None
+        fast_provider = DEFAULT_FAST_PROVIDER
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
             server, expressions = source["llm_server"], source["expressions"]
@@ -577,7 +582,7 @@ def create_app(
             keep_alive, vad_stop_ms = source["keep_alive"], source["vad_stop_ms"]
             silence_timeout, reasoning = source["silence_timeout"], source["reasoning"]
             sound_tags, sound_tag_text = source["sound_tags"], source["sound_tag_prompt"]
-            silence_message = source["silence_message"]
+            silence_message, fast_provider = source["silence_message"], source["fast_provider"]
             # A recogniser this server no longer runs is not passed on.
             if source["stt_engine"] in config.stt_engines:
                 stt_engine = source["stt_engine"]
@@ -605,6 +610,7 @@ def create_app(
             silence_timeout=silence_timeout,
             silence_message=silence_message,
             reasoning=reasoning,
+            fast_provider=fast_provider,
             sound_tags=sound_tags,
             sound_tag_prompt=sound_tag_text,
             prompt_id=prompt_id,

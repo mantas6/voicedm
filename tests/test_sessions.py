@@ -339,3 +339,16 @@ def test_a_typed_message_needs_a_call():
         assert response.status_code == 409
         assert client.post("/api/sessions/999/messages", json={"text": "Hi"}).status_code == 404
         assert client.get(f"/api/sessions/{sid}").json()["messages"] == []
+
+
+def test_the_fastest_provider_is_preferred_until_turned_off_and_copied():
+    with client_for() as client:
+        first = client.post("/api/sessions").json()
+        assert first["fast_provider"] is True
+        sid = first["id"]
+        response = client.patch(f"/api/sessions/{sid}", json={"fast_provider": False})
+        assert response.status_code == 200 and response.json()["fast_provider"] is False
+        assert client.post("/api/sessions").json()["fast_provider"] is False
+        for wrong in (None, "no", 0):
+            response = client.patch(f"/api/sessions/{sid}", json={"fast_provider": wrong})
+            assert response.status_code == 422, wrong
