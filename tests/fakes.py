@@ -101,6 +101,7 @@ MANDATORY_NO_LEVELS = "~recursive/flint-latest:free"
 FREE = "scaledown/toolcall-fast:free"
 BATCH = "deepseek/deepseek-v4.1-flash-1214:batch"
 ROUTER = "openrouter/auto"
+MUSIC = "google/lyria-4"  # free, and writes audio as well as text
 PROMPT_TOKENS_OR = 120
 COST = 0.00042
 

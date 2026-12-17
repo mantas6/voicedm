@@ -12,6 +12,7 @@ from fakes import (
     FREE,
     LEVELS,
     MANDATORY,
+    MUSIC,
     OPENROUTER_KEY,
     OPENROUTER_MODELS,
     PLAIN,
@@ -340,6 +341,12 @@ def test_models_are_saved_and_removed_key_or_not(tmp_path):
         assert response.json()["detail"] == (
             f"OpenRouter does not list the model “{BATCH}” as one that can chat."
         )
+        # A model that writes audio too (music) is not one to talk with.
+        response = client.put(f"/api/openrouter/saved/{MUSIC}")
+        assert response.status_code == 404
+        assert MUSIC not in [
+            m["id"] for m in client.get("/api/openrouter/catalogue").json()["models"]
+        ]
         assert client.delete(f"/api/openrouter/saved/{FREE}").status_code == 204
         response = client.delete(f"/api/openrouter/saved/{FREE}")
         assert (

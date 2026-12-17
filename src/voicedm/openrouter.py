@@ -227,7 +227,9 @@ class ModelInfo:
     @classmethod
     def from_listing(cls, entry: Any) -> ModelInfo | None:
         """A model of the public model list, or None for one that cannot be used for
-        a chat (batch only) or writes no text, and for an entry without an id."""
+        a chat (batch only) or writes anything but text (images, audio, video: a
+        music or picture model, or a router that may pick one), and for an entry
+        without an id."""
         if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
             return None
         endpoints = entry.get("endpoints")
@@ -235,7 +237,7 @@ class ModelInfo:
             return None
         architecture = entry.get("architecture")
         outputs = architecture.get("output_modalities") if isinstance(architecture, dict) else None
-        if not isinstance(outputs, list) or "text" not in outputs:
+        if outputs != ["text"]:
             return None
         pricing = entry.get("pricing") if isinstance(entry.get("pricing"), dict) else {}
         reasoning = entry.get("reasoning")

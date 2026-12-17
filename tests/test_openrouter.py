@@ -17,6 +17,7 @@ from fakes import (
     MANDATORY,
     MANDATORY_NO_LEVELS,
     MANDATORY_REASONING,
+    MUSIC,
     OFF_BY_DEFAULT,
     ON_ONLY,
     OPENROUTER_KEY,
@@ -93,16 +94,23 @@ def stream(
 # -- the catalogue --
 
 
-def test_the_catalogue_keeps_the_models_that_can_chat_and_write_text():
+def test_the_catalogue_keeps_the_models_that_can_chat_and_write_text_alone():
     assert BATCH not in CATALOGUE  # batch only
-    assert ROUTER in CATALOGUE and FREE in CATALOGUE and MANDATORY_NO_LEVELS in CATALOGUE
-    assert len(CATALOGUE) == len(OPENROUTER_MODELS["data"]) - 1
-    images = {
-        "id": "vendor/images-only",
-        "endpoints": ["/api/v1/chat/completions"],
-        "architecture": {"output_modalities": ["image"]},
-    }
-    assert ModelInfo.from_listing(images) is None
+    assert MUSIC not in CATALOGUE  # writes text and audio: a music model
+    assert ROUTER not in CATALOGUE  # writes text and images: it may pick a picture model
+    assert FREE in CATALOGUE and MANDATORY_NO_LEVELS in CATALOGUE
+    assert len(CATALOGUE) == len(OPENROUTER_MODELS["data"]) - 3
+
+    def listing(outputs):
+        return {
+            "id": "vendor/model",
+            "endpoints": ["/api/v1/chat/completions"],
+            "architecture": {"output_modalities": outputs},
+        }
+
+    assert ModelInfo.from_listing(listing(["text"])) is not None
+    for outputs in (["image"], ["image", "text"], ["text", "audio"], ["text", "video"], []):
+        assert ModelInfo.from_listing(listing(outputs)) is None
     assert ModelInfo.from_listing({"endpoints": ["/api/v1/chat/completions"]}) is None
 
 
@@ -135,7 +143,11 @@ def test_what_the_page_is_told_of_a_model():
     assert (free["free"], free["prompt_price"], free["completion_price"]) == (True, 0.0, 0.0)
     alias = CATALOGUE[MANDATORY_NO_LEVELS].describe()
     assert alias["provider"] == "recursive"  # the ~ of an alias is not part of it
-    router = CATALOGUE[ROUTER].describe()
+    # A router's price is "-1": not known in advance. (The routers OpenRouter lists
+    # write images too, so this one is made to write text alone.)
+    entry = next(e for e in OPENROUTER_MODELS["data"] if e["id"] == ROUTER)
+    text_only = {**entry, "architecture": {**entry["architecture"], "output_modalities": ["text"]}}
+    router = ModelInfo.from_listing(text_only).describe()
     assert (router["prompt_price"], router["completion_price"], router["free"]) == (
         None,
         None,

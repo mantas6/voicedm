@@ -1070,7 +1070,7 @@ which providers that cache on their own benefit from.
    plus the saved OpenRouter models under the `openrouter` server, which show their
    context length and their price per million tokens (input and output) where Ollama
    models show their size, and a reasoning mark. A button opens the catalogue view.
-2. **The OpenRouter catalogue view**: every model that writes text and can be used
+2. **The OpenRouter catalogue view**: every model that writes text alone and can be used
    for a chat (see the model list below), with a search by name or provider; filters
    for free only, a maximum price (per million tokens of output), a minimum context
    length, "can reason" and "can turn reasoning off"; sorting by price, context,
@@ -1107,7 +1107,8 @@ means for it: a level, `"on"`, `"off"`, or null when the model does not say.
 
 - `GET /api/openrouter/catalogue[?refresh=true]` → 200 `{"models": [model + "saved":
   bool, ...], "fetched_at": "2026-12-17T10:00:00+00:00", "stale": bool, "error":
-  string | null}`, in OpenRouter's order, only models that can chat and write text.
+  string | null}`, in OpenRouter's order, only models that can chat and write text
+  alone (see Facts checked).
   Needs no key. Read from OpenRouter when there is no copy or the copy is an hour
   old, or with `refresh=true` (a button); after a failed read, not again for a
   minute unless refreshed. A failed read with a copy in hand gives the copy with
@@ -1196,8 +1197,13 @@ Checked in phase 1 (December 2026) against OpenRouter's public model list
   `endpoints` and `expiration_date`; some have `reasoning` and `alias_target`.
 - Not every model can chat: 89 are batch-only (`endpoints` is
   `["/api/v1/batches"]`, ids ending `:batch`). The catalogue keeps a model only when
-  `endpoints` includes `/api/v1/chat/completions` and `output_modalities` includes
-  `text` (383 when read). Ids starting with `~` are aliases that follow the newest
+  `endpoints` includes `/api/v1/chat/completions` and `output_modalities` is exactly
+  `["text"]` (364 when read). A first version kept every model whose outputs
+  included text (383), and a real run showed 19 that are not for talking: music
+  models (`["text", "audio"]`, one of them free, so it sorted first by price), audio
+  and picture models (`["image", "text"]`, `["text", "video"]`) and OpenRouter's
+  routers (`openrouter/auto` and two more, `["text", "image"]`, which may pick a
+  picture model). Saving one of them is refused (404) as for a batch-only model. Ids starting with `~` are aliases that follow the newest
   model of a line (`alias_target` names it); they are kept. 17 such models cost
   nothing (`prompt` and `completion` both `"0"`), 13 of them with ids ending `:free`.
 - The `reasoning` object: `mandatory` (always there), `supported_efforts`,
@@ -1469,7 +1475,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/api/openrouter/key` | Whether a key is stored and its hint; with `?check=true` also whether it works and its credit |
 | `PUT` | `/api/openrouter/key` | Store a key pasted into the page, after one check with OpenRouter |
 | `DELETE` | `/api/openrouter/key` | Remove the stored key |
-| `GET` | `/api/openrouter/models` | OpenRouter's catalogue of chat models (no key needed) |
+| `GET` | `/api/openrouter/catalogue` | OpenRouter's catalogue of chat models that write text alone (no key needed; `?refresh=true` reads it again) |
 | `GET` | `/api/openrouter/saved` | The saved OpenRouter models, key or not |
 | `PUT` | `/api/openrouter/saved/{id}` | Save an OpenRouter model for the model screen |
 | `DELETE` | `/api/openrouter/saved/{id}` | Remove a saved model |
