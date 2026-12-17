@@ -659,7 +659,7 @@ what it built.
    models, the catalogue view, the Model tab, the cost of a call (see Page). On the
    way the catalogue was narrowed to models that write text alone (see Facts
    checked).
-4. **Nix and checks** (in progress: the module, the VM test and the README are done): the NixOS module options, an OpenRouter imitation in
+4. **Nix and checks** (done): the NixOS module options, an OpenRouter imitation in
    `nix/upstream_stub.py` and a VM test with it, the README, and an end-to-end check
    by hand with a real key (recorded in the pull request).
 
@@ -985,7 +985,7 @@ the stream ends. Each becomes a plain message (`explain_openrouter` in
 | 403 with `metadata.limit_source` (documented) | The OpenRouter key has reached its spending limit. |
 | 403 moderation or refusal (documented) | The provider refused the request: its message. |
 | 403, anything else | OpenRouter refused the request: its message. |
-| 429 (documented) | OpenRouter is limiting requests; try again in a moment. Free models allow only a few requests a minute and a day. |
+| 429 (seen from a `:free` model: "Provider returned error", with `metadata.raw` saying the model is "temporarily rate-limited upstream" and `metadata.limit_source` "upstream_provider_shared_pool") | OpenRouter is limiting requests; try again in a moment. Free models allow only a few requests a minute and a day. |
 | 404 with `metadata.failed_routing_step` "Filter by Data Policy", or "data policy" in the message (seen: "No endpoints found matching your data policy (Free model training). Configure: …") | No provider of “model” takes requests without keeping them, so it cannot be used here. Pick another model in Settings. |
 | 404, any other (seen: "No allowed providers are available for the selected model. …") | OpenRouter has no provider for “model” now: its message |
 | 400 "… is not a valid model ID" (seen) | OpenRouter does not know the model “model”. Pick another in Settings. |
@@ -996,7 +996,9 @@ the stream ends. Each becomes a plain message (`explain_openrouter` in
 | an answer that cannot be read | OpenRouter sent an answer that could not be used. |
 
 Two of three `:free` models tried were refused for the data policy, and the same
-model answered with `data_collection` left out.
+model answered with `data_collection` left out. In phase 4's check two more `:free`
+models were refused the same way, two others answered under `"deny"`, and one gave
+the 429 above.
 
 ### Continuing a cut-off reply
 
@@ -1039,6 +1041,14 @@ was, logged only, without an error for the user.
 No cache management for OpenRouter in this work (no `cache_control` breakpoints).
 Requests keep their stable beginning (system prompt, summary, history; see Memory),
 which providers that cache on their own benefit from.
+
+Seen in phase 4's check, over 10 and more turns on one model: every request began
+with exactly the messages of the one before (checked message by message). Whether
+the provider used its cache (`usage.prompt_tokens_details.cached_tokens`) depended
+on the provider OpenRouter picked, not on voicedm: one provider cached about 80% of
+the prompt on most requests, others cached nothing or now and then, and OpenRouter
+moved one model's requests between two or three providers, with or without
+"Prefer the fastest provider". `cache_write_tokens` was always 0.
 
 ### Storage
 
@@ -1335,20 +1345,29 @@ Checked in phase 1 (December 2026) against OpenRouter's public model list
   the data policy's 404, other routing 404s, an unknown model's 400), the answer of
   `GET /api/v1/key` and going on with a cut-off reply. These are written into the
   sections above, and the fake OpenRouter in the tests speaks exactly this.
-- Not seen, built from the documentation: 402, 403, 429 and errors inside a stream.
-  Still to check with a real call (phase 4's end-to-end check, with a key):
-  - an error inside a stream: a request that fails after the first chunk, to see the
-    chunk (documented as a chunk with `error` and `finish_reason: "error"`);
-  - 402: `POST /api/v1/chat/completions` with a key that has no credit left;
-  - 429: many requests in a row to a `:free` model;
-  - 403: a key with a spending limit that is used up, and a prompt a moderated model
-    refuses;
-  - `GET /api/v1/key` with an answer other than 200 or 401 (seen only as documented);
-  - whether the usage chunk comes on every stream, also one stopped by `max_tokens`
-    or cut by the provider (without it the call sends no `usage` message, which is
-    fine);
-  - whether any provider refuses an assistant message at the end that ends in white
-    space (voicedm strips it anyway, so this only matters if it changes the answer).
+- Checked in phase 4 (December 2026) with voicedm itself, driven through the page
+  with a real key and cheap models (a model without reasoning, one with levels that
+  can be turned off, one that always reasons, and a few `:free` ones):
+  - the stream as written above, on every provider met: a comment line now and then,
+    the text in `delta.content`, the reasoning in `delta.reasoning`, then two closing
+    chunks with the usage (and its `cost`) in the second. Every stream that ran to
+    its end carried the usage; the only ones without it were stopped by voicedm when
+    the user spoke;
+  - `effort` levels, `effort: "none"` and leaving `reasoning` out do what is written
+    in Reasoning levels; a model that always reasons answers with `reasoning` left
+    out; `reasoning_tokens` grows with the reasoning words the page counts;
+  - the cheapest reasoning for a summary (`effort: "low"` on a model whose lowest
+    level is low) gives a summary for well under a tenth of a cent;
+  - going on with a cut-off reply (an assistant message at the end) works on every
+    provider met, with or without a space at the start of the rest;
+  - `GET /api/v1/key` answers with more fields than voicedm reads (`budgets`,
+    `effective_budget`, `is_provisioning_key`, `include_byok_in_limit`); the ones it
+    reads are unchanged;
+  - 401, the data policy's 404 and a `:free` model's 429 (see Errors).
+- Still not seen, built from the documentation: 402, 403, an error inside a stream,
+  a `GET /api/v1/key` answer other than 200 or 401, a stream stopped by `max_tokens`
+  or cut by the provider, and a provider that refuses an assistant message at the end.
+  None of them turned up on their own, and the check did not try to force them.
 
 ## Storage
 
@@ -1811,7 +1830,9 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   (the check does not ask the voice server: see the voice server under Architecture);
   it warns when the session's model or voice is not installed, when a call
   runs elsewhere (another tab or device), explains a missing or denied microphone, and
-  says when the model got less context than the session asks for.
+  says when the model got less context than the session asks for. A model's error
+  in a call (a refused model, a server that is down) stays until the model answers
+  again or the next call starts.
 - Screen kept on: while the page is visible it holds a screen wake lock
   (`navigator.wakeLock.request("screen")`), call or not, as it is used hands-free.
   The browser drops the lock when the page is hidden, so it is taken again on
