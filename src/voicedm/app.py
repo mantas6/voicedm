@@ -48,6 +48,7 @@ from voicedm.config import (
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_VAD_STOP_MS,
     KEEP_ALIVES,
+    REASONING_LABELS,
     REASONINGS,
     SILENCE_TIMEOUTS,
     STT_ENGINES,
@@ -571,19 +572,33 @@ def create_app(
 
     @app.get("/api/models")
     async def models(request: Request) -> list[dict]:
-        """The models of each Ollama server, in the configured order, each with what
+        """The models of each LLM server offered, in the configured order (Ollama
+        servers, then OpenRouter's saved models while a key is stored), each with what
         helps to choose one and whether it is loaded (see ``Upstreams.describe_models``).
+        Each server says its ``kind`` (``ollama``, ``openrouter``) and what it ``can``
+        (its capabilities, such as ``warm_up`` and ``unload``).
         ``reasoned`` says whether a call since the server started saw the model reason,
         which one that its server does not list as able to may do all the same. A
         server that cannot be asked is listed with no models and the reason, so the
         others stay usable."""
         upstreams = upstreams_of(request)
         listings = await upstreams.list_all_models(details=True)
+
+        def kind(name: str) -> dict:
+            backend = upstreams.backend(name)
+            return {"kind": backend.kind, "can": sorted(backend.capabilities)}
+
         return [
-            {"server": name, "models": [], "error": explain(listing, upstreams.service(name))}
+            {
+                "server": name,
+                **kind(name),
+                "models": [],
+                "error": explain(listing, upstreams.service(name)),
+            }
             if isinstance(listing, UpstreamError)
             else {
                 "server": name,
+                **kind(name),
                 "models": [
                     {**model, "reasoned": (name, model["name"]) in bot.reasoned}
                     for model in listing
@@ -710,6 +725,7 @@ def create_app(
             problem = await upstreams.check_voice(changes["voice"])
         if problem:
             raise HTTPException(status_code=422, detail=problem)
+        notice = await check_reasoning(upstreams, current, changes)
         switching = "model" in changes or "llm_server" in changes
         if switching:
             before = (
@@ -743,7 +759,35 @@ def create_app(
         if call and changes:
             await call.update_settings(changes)
         messages = await store.messages(session_id)
-        return {**with_call_state(session), "messages": messages}
+        return {**with_call_state(session), "messages": messages, "notice": notice}
+
+    async def check_reasoning(upstreams: Upstreams, current: dict, changes: dict) -> dict | None:
+        """Whether the session's model, as changed, offers its Reasoning setting, as
+        changed. A setting sent with the change that the model does not offer is
+        refused (422); one the session had, which a new model does not offer, goes
+        back to Model default, and the page gets a notice (key ``think``) saying so."""
+        if "reasoning" not in changes and not ({"model", "llm_server"} & changes.keys()):
+            return None
+        model = changes.get("model", current["model"])
+        stored = changes.get("llm_server", current["llm_server"])
+        wanted = changes.get("reasoning", current["reasoning"])
+        if wanted == DEFAULT_REASONING:
+            return None
+        server = await upstreams.resolve_server(model, stored)
+        choices = await upstreams.reasoning_choices(model, server)
+        if wanted in choices:
+            return None
+        label = REASONING_LABELS.get(wanted, wanted)
+        if "reasoning" in changes:
+            raise HTTPException(
+                status_code=422, detail=f"The model “{model}” does not take Reasoning “{label}”."
+            )
+        changes["reasoning"] = DEFAULT_REASONING
+        return {
+            "key": "think",
+            "message": f"The model “{model}” does not take Reasoning “{label}”, so "
+            "Reasoning is back to Model default.",
+        }
 
     async def release(request: Request, session_id: int, model: str, server: str) -> None:
         """Unload ``model`` from ``server``, which session ``session_id`` has just left,
@@ -801,6 +845,60 @@ def create_app(
         except UpstreamError as e:
             logger.warning(f"Checking the OpenRouter key failed: {e}")
             return {"checked": False, "valid": None, "error": explain_openrouter(e)}
+
+    @app.get("/api/openrouter/catalogue")
+    async def openrouter_catalogue(request: Request, refresh: bool = False) -> dict:
+        """OpenRouter's models that can chat and write text, with what the catalogue
+        view shows of each and whether it is saved. Read from OpenRouter when there
+        is no copy, the copy is an hour old, or with ``?refresh=true``; it needs no
+        key. A failed read keeps the old copy, marked ``stale`` with the reason in
+        ``error``; without a copy it is a 502 with the reason."""
+        backend = openrouter_of(request)
+        try:
+            catalogue = await backend.catalogue(fresh=refresh)
+        except UpstreamError as e:
+            raise HTTPException(status_code=502, detail=explain(e, OPENROUTER)) from None
+        saved = set(await backend.list_models())
+        return {
+            "models": [
+                {**info.describe(), "saved": info.id in saved} for info in catalogue.models.values()
+            ],
+            "fetched_at": catalogue.fetched,
+            "stale": catalogue.stale,
+            "error": catalogue.error,
+        }
+
+    @app.get("/api/openrouter/saved")
+    async def saved_openrouter_models(request: Request) -> list[dict]:
+        """The saved OpenRouter models, key or not, as ``/api/models`` lists them
+        while a key is stored. Nothing is asked of OpenRouter."""
+        return await openrouter_of(request).describe_models()
+
+    @app.put("/api/openrouter/saved/{model:path}")
+    async def save_openrouter_model(request: Request, model: str) -> dict:
+        """Save a model of the catalogue for the model screen (the catalogue is read
+        if there is no copy). Its details are kept, so the screen shows it without
+        the catalogue. Saving one saved already brings its details up to date."""
+        backend = openrouter_of(request)
+        try:
+            catalogue = await backend.catalogue()
+        except UpstreamError as e:
+            raise HTTPException(status_code=502, detail=explain(e, OPENROUTER)) from None
+        info = catalogue.models.get(model)
+        if info is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"OpenRouter does not list the model “{model}” as one that can chat.",
+            )
+        added = await store_of(request).save_model({**info.row(), "offered": True})
+        return {**info.describe(), "saved": True, "added": added}
+
+    @app.delete("/api/openrouter/saved/{model:path}", status_code=204)
+    async def remove_openrouter_model(request: Request, model: str) -> Response:
+        """Take a model off the saved list. Sessions using it keep it."""
+        if not await store_of(request).remove_model(model):
+            raise HTTPException(status_code=404, detail=f"“{model}” is not saved.")
+        return Response(status_code=204)
 
     @app.get("/api/openrouter/key")
     async def openrouter_key(request: Request, check: bool = False) -> dict:

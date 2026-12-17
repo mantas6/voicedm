@@ -462,6 +462,7 @@ async def test_describe_models_gives_the_details_and_the_loaded_mark():
                 "family": "somefamily",
                 "capabilities": ["completion", "tools", "thinking"],
                 "loaded": True,
+                **OLLAMA_REASONING,
             },
             {
                 "name": "registry.example/org/other-model:latest",
@@ -471,6 +472,7 @@ async def test_describe_models_gives_the_details_and_the_loaded_mark():
                 "family": None,
                 "capabilities": [],
                 "loaded": False,
+                **OLLAMA_REASONING,
             },
         ]
         # The names alone, for checking a model, need no /api/ps.
@@ -478,6 +480,10 @@ async def test_describe_models_gives_the_details_and_the_loaded_mark():
             "some-model:12b",
             "registry.example/org/other-model:latest",
         ]
+
+
+# What every Ollama model offers of the Reasoning setting.
+OLLAMA_REASONING = {"reasoning_choices": ["default", "on", "off"], "reasoning_default": None}
 
 
 async def test_describe_models_of_an_old_server_without_details():
@@ -492,6 +498,7 @@ async def test_describe_models_of_an_old_server_without_details():
                 "family": None,
                 "capabilities": [],
                 "loaded": False,
+                **OLLAMA_REASONING,
             }
             for name in ("first-model:latest", "second-model:7b")
         ]

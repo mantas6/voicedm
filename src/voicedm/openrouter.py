@@ -698,6 +698,8 @@ class OpenRouterBackend(LLMBackend):
     capabilities: there is nothing to load, unload or keep loaded, and its health is
     not polled (nothing goes to OpenRouter by itself)."""
 
+    kind = "openrouter"
+
     def __init__(
         self,
         client: httpx.AsyncClient,
@@ -925,6 +927,14 @@ class OpenRouterBackend(LLMBackend):
 
     def think_option(self, reasoning: str, *, side: bool = False) -> Think:
         return think_option(reasoning, side=side)
+
+    async def reasoning_choices(self, model: str) -> tuple[str, ...]:
+        """From what is known of the model (the catalogue read now if need be); all
+        of them when nothing is."""
+        info = await self.model_info(model, fetch=True)
+        if info is None:
+            return reasoning_choices(None, known=False)
+        return reasoning_choices(info.reasoning, known=info.known)
 
     async def body(
         self,

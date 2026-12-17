@@ -266,6 +266,9 @@ class ChatPiece:
 # backend lists the ones it has in ``capabilities``; callers ask ``Upstreams.can``
 # rather than checking which kind of server it is, and ``Upstreams`` does nothing for
 # a backend that lacks one.
+# The values of the Reasoning setting an Ollama model offers.
+OLLAMA_REASONINGS = ("default", "on", "off")
+
 HEALTH = "health"  # the health check the page polls may ask it
 WARM_UP = "warm_up"  # loads a model before the first request needs it
 UNLOAD = "unload"  # unloads a model, and lists the ones it has loaded for that
@@ -283,6 +286,8 @@ class LLMBackend(ABC):
     """
 
     capabilities: frozenset[str] = frozenset()
+    # What kind of server it is, for the page ("ollama", "openrouter").
+    kind: str = ""
 
     def __init__(self, name: str, client: httpx.AsyncClient) -> None:
         self.name = name
@@ -307,6 +312,11 @@ class LLMBackend(ABC):
         """The think value for a session's ``reasoning`` setting (Ollama's: see
         ``think_option``); ``side`` for a request whose answer is not spoken."""
         return think_option(reasoning, side=side)
+
+    async def reasoning_choices(self, model: str) -> tuple[str, ...]:
+        """The values of the Reasoning setting ``model`` offers (Ollama's: Model
+        default, On and Off for every model)."""
+        return OLLAMA_REASONINGS
 
     async def has_model(self, model: str) -> bool | None:
         """Whether it offers ``model``; None when it cannot tell now. Raises
@@ -385,6 +395,7 @@ class OllamaBackend(LLMBackend):
     """An Ollama server at ``url``, through its native API."""
 
     capabilities = frozenset({HEALTH, WARM_UP, UNLOAD, MEMORY, LOADED_CONTEXT})
+    kind = "ollama"
 
     def __init__(self, name: str, url: str, client: httpx.AsyncClient) -> None:
         super().__init__(name, client)
@@ -425,7 +436,15 @@ class OllamaBackend(LLMBackend):
                 return set()
 
         models, names = await asyncio.gather(self.installed_models(), loaded())
-        return [{**m, "loaded": m["name"] in names} for m in models]
+        return [
+            {
+                **m,
+                "loaded": m["name"] in names,
+                "reasoning_choices": list(OLLAMA_REASONINGS),
+                "reasoning_default": None,
+            }
+            for m in models
+        ]
 
     async def chat(
         self,
@@ -609,6 +628,10 @@ class Upstreams:
     def service(self, server: str | None = None) -> str:
         """How messages name an LLM server."""
         return self.backend(server).service(alone=len(self.backends) == 1)
+
+    async def reasoning_choices(self, model: str, server: str | None) -> tuple[str, ...]:
+        """The values of the Reasoning setting ``model`` on ``server`` offers."""
+        return await self.backend(server).reasoning_choices(model)
 
     def think_option(self, reasoning: str, server: str | None, *, side: bool = False) -> Think:
         """The think value LLM server ``server`` gets for a session's ``reasoning``

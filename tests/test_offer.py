@@ -25,6 +25,10 @@ def client_for(handler=fake_upstreams, config: Config = CONFIG, bot: FakeBot | N
     return TestClient(app), bot
 
 
+# What ``/api/models`` says of every Ollama server: its kind and what it can do.
+OLLAMA = {"kind": "ollama", "can": ["health", "loaded_context", "memory", "unload", "warm_up"]}
+
+
 def listed(name: str, **fields) -> dict:
     """A model as ``/api/models`` lists it: what the server did not say is empty."""
     empty = {"size": None, "parameter_size": None, "quantization_level": None, "family": None}
@@ -33,6 +37,8 @@ def listed(name: str, **fields) -> dict:
         **empty,
         "capabilities": [],
         "loaded": False,
+        "reasoning_choices": ["default", "on", "off"],
+        "reasoning_default": None,
         "reasoned": False,
         **fields,
     }
@@ -129,6 +135,7 @@ def test_models_and_voices_are_proxied():
         assert client.get("/api/models").json() == [
             {
                 "server": "ollama.test",
+                **OLLAMA,
                 "models": [listed("first-model:latest"), listed("second-model:7b")],
                 "error": None,
             }
@@ -145,6 +152,7 @@ def test_listing_when_upstream_down():
     assert models.json() == [
         {
             "server": "ollama.test",
+            **OLLAMA,
             "models": [],
             "error": "The language model server (Ollama) returned an error (HTTP 503)",
         }
@@ -183,6 +191,7 @@ def test_models_of_several_servers_with_one_down():
     assert response.json() == [
         {
             "server": "gpu.test:11434",
+            **OLLAMA,
             "models": [
                 listed(
                     "big:70b",
@@ -199,10 +208,11 @@ def test_models_of_several_servers_with_one_down():
         },
         {
             "server": "down.test:11434",
+            **OLLAMA,
             "models": [],
             "error": "Cannot reach the language model server (Ollama) at down.test:11434.",
         },
-        {"server": "cpu.test", "models": [listed("small:1b")], "error": None},
+        {"server": "cpu.test", **OLLAMA, "models": [listed("small:1b")], "error": None},
     ]
 
 

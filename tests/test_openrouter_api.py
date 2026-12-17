@@ -8,11 +8,17 @@ from pathlib import Path
 import httpx
 import pytest
 from fakes import (
+    BATCH,
+    FREE,
+    LEVELS,
+    MANDATORY,
     OPENROUTER_KEY,
+    OPENROUTER_MODELS,
     PLAIN,
     FakeBot,
     FakeOpenRouter,
     fake_upstreams,
+    make_offer,
     or_error,
 )
 from fastapi.testclient import TestClient
@@ -20,8 +26,15 @@ from loguru import logger
 
 from voicedm.app import create_app
 from voicedm.config import Config
+from voicedm.openrouter import parse_catalogue
 
 URL = "http://openrouter.test/api/v1"
+CATALOGUE = parse_catalogue(OPENROUTER_MODELS)
+
+
+@pytest.fixture(scope="module")
+def offer() -> dict:
+    return make_offer()
 
 
 def config_for(tmp_path: Path, **changes) -> Config:
@@ -269,3 +282,171 @@ def test_the_key_never_shows_in_answers_logs_or_the_database(tmp_path):
         assert OPENROUTER_KEY not in text
     for path in (tmp_path / "data").glob("voicedm.db*"):
         assert OPENROUTER_KEY.encode() not in path.read_bytes()
+
+
+# -- the catalogue and the saved models --
+
+
+def test_the_catalogue_needs_no_key_and_is_read_once_an_hour(tmp_path):
+    fake = FakeOpenRouter()
+    with client_for(tmp_path, fake) as client:
+        body = client.get("/api/openrouter/catalogue").json()
+        assert body["stale"] is False and body["error"] is None and body["fetched_at"]
+        models = {m["id"]: m for m in body["models"]}
+        assert BATCH not in models  # batch only: cannot chat
+        assert models[PLAIN]["saved"] is True  # saved on the first start
+        assert models[LEVELS]["saved"] is False
+        assert set(models[LEVELS]) == {
+            "id", "name", "provider", "context_length", "prompt_price", "completion_price",
+            "free", "created", "reasoning", "reasoning_choices", "reasoning_default", "saved",
+        }  # fmt: skip
+        assert models[LEVELS]["reasoning_choices"] == ["default", "max", "high", "low", "off"]
+        assert [r["key"] for r in fake.requests] == [False]  # no key sent
+        client.get("/api/openrouter/catalogue")
+        assert len(fake.requests) == 1  # kept
+        client.get("/api/openrouter/catalogue?refresh=true")
+        assert len(fake.requests) == 2
+
+
+def test_a_catalogue_that_cannot_be_read(tmp_path):
+    fake = FakeOpenRouter()
+    fake.down = True
+    with client_for(tmp_path, fake) as client:
+        response = client.get("/api/openrouter/catalogue")
+        assert response.status_code == 502
+        assert response.json()["detail"] == "Cannot reach OpenRouter."
+        fake.down = False
+        assert client.get("/api/openrouter/catalogue?refresh=true").status_code == 200
+        fake.down = True
+        body = client.get("/api/openrouter/catalogue?refresh=true").json()
+        assert body["stale"] is True and body["error"] == "Cannot reach OpenRouter."
+        assert body["models"]  # the copy read before
+
+
+def test_models_are_saved_and_removed_key_or_not(tmp_path):
+    fake = FakeOpenRouter()
+    with client_for(tmp_path, fake) as client:
+        response = client.put(f"/api/openrouter/saved/{LEVELS}")
+        assert response.status_code == 200
+        assert response.json()["saved"] is True and response.json()["added"] is True
+        assert client.put(f"/api/openrouter/saved/{LEVELS}").json()["added"] is False
+        assert client.put(f"/api/openrouter/saved/{FREE}").status_code == 200
+        saved = client.get("/api/openrouter/saved").json()
+        assert [m["name"] for m in saved] == [PLAIN, LEVELS, FREE]
+        assert saved[1]["title"] == CATALOGUE[LEVELS].name
+        assert saved[1]["context_length"] == CATALOGUE[LEVELS].context_length
+        response = client.put(f"/api/openrouter/saved/{BATCH}")
+        assert response.status_code == 404
+        assert response.json()["detail"] == (
+            f"OpenRouter does not list the model “{BATCH}” as one that can chat."
+        )
+        assert client.delete(f"/api/openrouter/saved/{FREE}").status_code == 204
+        response = client.delete(f"/api/openrouter/saved/{FREE}")
+        assert (
+            response.status_code == 404 and response.json()["detail"] == f"“{FREE}” is not saved."
+        )
+        # The saved models are the openrouter server's models once a key is stored.
+        assert "openrouter" not in servers(client)
+        client.put("/api/openrouter/key", json={"key": OPENROUTER_KEY})
+        entry = client.get("/api/models").json()[-1]
+        assert (entry["server"], entry["kind"], entry["can"], entry["error"]) == (
+            "openrouter",
+            "openrouter",
+            [],
+            None,
+        )
+        first = entry["models"][0]
+        assert (first["name"], first["loaded"], first["reasoned"], first["offered"]) == (
+            PLAIN,
+            False,
+            False,
+            True,
+        )
+        assert entry["models"][1]["reasoning_choices"][1] == "max"
+        assert client.get("/api/models").json()[0]["kind"] == "ollama"
+
+
+# -- the reasoning setting against the model --
+
+
+def on_openrouter(client: TestClient, model: str) -> int:
+    client.put("/api/openrouter/key", json={"key": OPENROUTER_KEY})
+    client.put(f"/api/openrouter/saved/{model}")
+    sid = client.post("/api/sessions").json()["id"]
+    response = client.patch(
+        f"/api/sessions/{sid}", json={"model": model, "llm_server": "openrouter"}
+    )
+    assert response.status_code == 200, response.text
+    return sid
+
+
+def test_a_level_is_taken_only_by_a_model_that_offers_it(tmp_path):
+    fake = FakeOpenRouter()
+    with client_for(tmp_path, fake) as client:
+        sid = client.post("/api/sessions").json()["id"]
+        response = client.patch(f"/api/sessions/{sid}", json={"reasoning": "high"})
+        assert response.status_code == 422
+        assert response.json()["detail"] == (
+            "The model “first-model:latest” does not take Reasoning “High”."
+        )
+        sid = on_openrouter(client, LEVELS)
+        response = client.patch(f"/api/sessions/{sid}", json={"reasoning": "high"})
+        assert response.status_code == 200
+        assert response.json()["reasoning"] == "high" and response.json()["notice"] is None
+        response = client.patch(f"/api/sessions/{sid}", json={"reasoning": "minimal"})
+        assert response.status_code == 422
+        assert "does not take Reasoning “Minimal”" in response.json()["detail"]
+
+
+def test_off_is_refused_for_a_model_that_always_reasons(tmp_path):
+    fake = FakeOpenRouter()
+    with client_for(tmp_path, fake) as client:
+        sid = on_openrouter(client, MANDATORY)
+        response = client.patch(f"/api/sessions/{sid}", json={"reasoning": "off"})
+        assert response.status_code == 422
+        assert (
+            response.json()["detail"] == f"The model “{MANDATORY}” does not take Reasoning “Off”."
+        )
+
+
+def test_a_new_model_without_the_session_s_level_goes_back_to_the_default(tmp_path):
+    fake = FakeOpenRouter()
+    with client_for(tmp_path, fake) as client:
+        sid = on_openrouter(client, LEVELS)
+        client.patch(f"/api/sessions/{sid}", json={"reasoning": "max"})
+        response = client.patch(
+            f"/api/sessions/{sid}",
+            json={"model": "first-model:latest", "llm_server": "ollama.test"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["reasoning"] == "default"
+        assert body["notice"] == {
+            "key": "think",
+            "message": "The model “first-model:latest” does not take Reasoning “Max”, so "
+            "Reasoning is back to Model default.",
+        }
+        # A setting the new model has too stays.
+        client.patch(f"/api/sessions/{sid}", json={"reasoning": "off"})
+        response = client.patch(
+            f"/api/sessions/{sid}", json={"model": LEVELS, "llm_server": "openrouter"}
+        )
+        assert response.json()["reasoning"] == "off" and response.json()["notice"] is None
+
+
+def test_a_reasoning_changed_with_the_model_goes_to_the_call(tmp_path, offer):
+    fake = FakeOpenRouter()
+    bot = FakeBot()
+    with client_for(tmp_path, fake, bot) as client:
+        sid = on_openrouter(client, LEVELS)
+        client.patch(f"/api/sessions/{sid}", json={"reasoning": "low"})
+        client.post("/api/offer", json={**offer, "session_id": sid})
+        client.patch(
+            f"/api/sessions/{sid}",
+            json={"model": "first-model:latest", "llm_server": "ollama.test"},
+        )
+    assert bot.settings_changes[-1] == {
+        "model": "first-model:latest",
+        "llm_server": "ollama.test",
+        "reasoning": "default",
+    }

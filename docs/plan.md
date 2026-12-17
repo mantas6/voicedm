@@ -1062,24 +1062,79 @@ which providers that cache on their own benefit from.
 
 ### Endpoints
 
-- `GET /api/openrouter/catalogue`: only the fields the view uses, from the cached
-  catalogue: `{"models": [{"id", "name", "provider", "context_length",
-  "prompt_price", "completion_price", "free", "created", "reasoning", "saved"}],
-  "fetched_at", "stale", "error"}`. Prices are numbers in USD per million tokens;
-  `provider` is the part of the id before the `/`; `reasoning` is null or
-  `{"efforts", "default_effort", "default_enabled", "mandatory"}`. 404 when no key is
-  configured.
-- `PUT /api/openrouter/saved/{model}` and `DELETE /api/openrouter/saved/{model}`
-  (FastAPI `{model:path}`: ids contain a slash, and may contain `:` and `~`). `PUT`
-  takes the model's details from the catalogue (fetched if not cached) and refuses an
-  id the catalogue does not list.
+Exact shapes, for the page (phase 3). Prices are numbers in US dollars per million
+tokens (null when OpenRouter gives none, or a negative one, as for its routers);
+`context_length` is tokens (null: not known yet); `created` is Unix seconds.
+
+**A model, as the catalogue describes it** (`ModelInfo.describe`):
+
+```json
+{"id": "vendor/model:free", "name": "Vendor: Model", "provider": "vendor",
+ "context_length": 131072, "prompt_price": 0.0, "completion_price": 0.0,
+ "free": true, "created": 1797000000,
+ "reasoning": {"efforts": ["high", "low"], "default_effort": "high",
+               "default_enabled": null, "mandatory": false},
+ "reasoning_choices": ["default", "high", "low", "off"],
+ "reasoning_default": "high"}
+```
+
+`provider` is the part of the id before the `/` (without a leading `~`); `reasoning`
+is null for a model that does not reason, else its levels without `none`
+(`efforts`: empty when it reasons without levels), `default_effort`,
+`default_enabled` and `mandatory`. `reasoning_choices` are the values the Reasoning
+setting offers for it, in order (see Reasoning levels; for a saved model whose
+details are not known yet, all nine). `reasoning_default` is what "Model default"
+means for it: a level, `"on"`, `"off"`, or null when the model does not say.
+
+- `GET /api/openrouter/catalogue[?refresh=true]` → 200 `{"models": [model + "saved":
+  bool, ...], "fetched_at": "2026-12-17T10:00:00+00:00", "stale": bool, "error":
+  string | null}`, in OpenRouter's order, only models that can chat and write text.
+  Needs no key. Read from OpenRouter when there is no copy or the copy is an hour
+  old, or with `refresh=true` (a button); after a failed read, not again for a
+  minute unless refreshed. A failed read with a copy in hand gives the copy with
+  `stale: true` and the reason in `error` (such as "Cannot reach OpenRouter."); with
+  none, 502 `{"detail": reason}`.
+- `GET /api/openrouter/saved` → 200, the saved models (as in `/api/models` below),
+  key or not; nothing is asked of OpenRouter.
+- `PUT /api/openrouter/saved/{id}` (the id as it is, slash and all: FastAPI's
+  `{model:path}`; ids may hold `:` and `~`, which the page should percent-encode
+  with `encodeURIComponent` except for the `/`) → 200 model + `{"saved": true,
+  "added": bool}` (`added` false when it was saved already; its details are then
+  brought up to date). Needs no key. 404 `"OpenRouter does not list the model
+  “id” as one that can chat."`; 502 with the reason when the catalogue cannot be read.
+- `DELETE /api/openrouter/saved/{id}` → 204; 404 `"“id” is not saved."`. Sessions
+  on it keep it.
 - `GET`, `PUT` and `DELETE /api/openrouter/key`: see The key.
-- `GET /api/models` lists the saved models under the `openrouter` server. Each server
-  entry gains `kind` (`ollama` or `openrouter`) and `can` (its capabilities), so the
-  page hides controls without checking names.
-- `PATCH /api/sessions/{id}` takes `fast_provider` (a boolean) and the new reasoning
-  values; a model sent with `llm_server: "openrouter"` is checked against the
-  catalogue.
+- `GET /api/models` → each server entry gains `kind` (`"ollama"` or `"openrouter"`)
+  and `can` (its capabilities, sorted: `health`, `loaded_context`, `memory`,
+  `unload`, `warm_up` for Ollama, `[]` for OpenRouter), so the page hides controls
+  without checking names. The `openrouter` entry is there only while a key is
+  stored, after the Ollama servers. Each Ollama model gains `"reasoning_choices":
+  ["default", "on", "off"]` and `"reasoning_default": null`. Each OpenRouter model is
+  the model above plus the fields an Ollama model has, so the page can treat both
+  alike: `"name"` is the id (what a session stores as `model`), `"title"` the display
+  name, `size`, `parameter_size`, `quantization_level` and `family` null,
+  `"capabilities": ["thinking"]` for one that reasons (else `[]`), `"loaded": false`,
+  `"reasoned"` as for Ollama, `"offered"` (false when the catalogue last read no
+  longer lists it, null before it was read since it was saved) and `"known"` (false
+  for a saved id whose details were not read yet). It is read from the database
+  alone: listing models never asks OpenRouter anything.
+- `PATCH /api/sessions/{id}` takes `fast_provider` (a boolean; every session has it,
+  `true` by default, copied to new sessions) and the level names in `reasoning`. A
+  model sent with `"llm_server": "openrouter"` is checked against the saved models,
+  then the catalogue. Without a key that is 422 "“id” is an OpenRouter model, and no
+  OpenRouter key is stored. Add one in Settings, or pick another model." `reasoning`
+  is checked against the session's model (the new one when both are sent): 422 "The
+  model “id” does not take Reasoning “High”." (for an Ollama model any level; Off
+  for one that always reasons). When only the model changes and the new one does not
+  offer the session's setting, the setting becomes `default`, and the answer's
+  `notice` is `{"key": "think", "message": "The model “id” does not take Reasoning
+  “Max”, so Reasoning is back to Model default."}`; otherwise `notice` is null. A
+  running call gets the new setting with the model. The answer of every `PATCH` has
+  `notice`.
+
+The names the page shows for the values: Model default, On, Off, Max, Extra high,
+High, Medium, Low, Minimal (`config.REASONING_LABELS`).
 
 ### Page
 

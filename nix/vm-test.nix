@@ -124,8 +124,13 @@ pkgs.testers.runNixOSTest {
             "family": "stub",
             "capabilities": ["completion"],
             "loaded": False,
+            "reasoning_choices": ["default", "on", "off"],
+            "reasoning_default": None,
             "reasoned": False,
         }, models
+        assert [(m["kind"], m["can"]) for m in models[:1]] == [
+            ("ollama", ["health", "loaded_context", "memory", "unload", "warm_up"])
+        ], models
         assert [m["error"] for m in models[:2]] == [None, None], models
         assert "Cannot reach" in models[2]["error"], models
         assert get("/api/voices") == ["stub-voice.wav"], get("/api/voices")
