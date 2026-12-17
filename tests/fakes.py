@@ -18,6 +18,7 @@ class FakeBot:
         self.ended: list[tuple[str, str | None, bool]] = []
         self.fail = fail  # raised when a call starts, as a broken pipeline would
         self.crash = asyncio.Event()  # set to make the running call fail
+        self.reasoned: set[tuple[str | None, str]] = set()  # models seen reasoning
 
     async def load(self) -> None:
         self.loaded = True

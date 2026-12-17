@@ -82,9 +82,9 @@ def think_option(reasoning: str, *, side: bool = False) -> bool | None:
 def think_refused(error: UpstreamError) -> bool:
     """Whether Ollama refused a request because of its ``think`` option.
 
-    Ollama answers ``think: true`` for a model that cannot reason with HTTP 400 and
-    "<model> does not support thinking"; other versions may refuse other values in
-    other words, which all name the option. A model's name, which the message
+    Ollama answers ``think: true`` for a model it does not list as able to reason
+    with HTTP 400 and "<model> does not support thinking"; other versions may refuse
+    other values in other words, which all name the option. A model's name, which the message
     quotes, does not count: it may have "think" in it.
     """
     if error.kind != "status" or error.status is None or not 400 <= error.status < 500:
@@ -443,7 +443,8 @@ class Upstreams:
         model already loaded with that size alone.
 
         It sends no ``think``: nothing is written, so it would change nothing, and
-        asking a model that cannot reason to would get the warm-up refused."""
+        asking a model Ollama does not list as able to reason to would get the
+        warm-up refused."""
         url = f"{self.ollama_url(server)}/api/generate"
         body = ollama_body(model, context_size, keep_alive, think=None, stream=False)
         started = time.monotonic()

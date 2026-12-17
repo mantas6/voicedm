@@ -60,7 +60,7 @@ from voicedm.memory import (
     build_context,
     ollama_summariser,
 )
-from voicedm.ollama_llm import Dropped, OllamaChatLLMService, ThinkOption
+from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOption
 from voicedm.silence import SilenceTimer, effective_silence_message
 from voicedm.sound_tags import spoken_system_prompt
 from voicedm.storage import SILENCE, Storage
@@ -482,6 +482,9 @@ class Bot:
         # The ``think`` values left out for a model, learnt in earlier calls (see
         # ``ThinkOption``); kept until the server stops.
         self.think_dropped: Dropped = {}
+        # The models (server, name) seen reasoning in calls; kept until the server
+        # stops. The model list marks them as reasoning.
+        self.reasoned: Reasoned = set()
 
     async def load(self) -> None:
         """Load Whisper once, at startup."""
@@ -607,7 +610,9 @@ class Bot:
 
         # What did not work of the reasoning setting for a model, shared by the
         # replies and the summaries and with later calls, so none sends it again.
-        think = ThinkOption(notify=think_left_out, dropped=self.think_dropped)
+        think = ThinkOption(
+            notify=think_left_out, dropped=self.think_dropped, reasoned=self.reasoned
+        )
 
         stt: SharedWhisperSTTService | ParakeetSTTService
         if engine == PARAKEET and self.parakeet is not None:

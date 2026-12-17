@@ -20,8 +20,9 @@ model reasons or not as it does by default), true or false (see ``think_option``
 A model that reasons sends its thinking apart from the answer (``message.thinking``).
 It is neither spoken nor kept, as with the OpenAI-compatible endpoint before; it only
 ends the time to first byte, which therefore counts until the first reasoning.
-Reasoning a model writes into the answer text itself, between ``<think>`` tags or
-before a lone ``</think>``, is taken out as well (``InlineThinking``).
+Reasoning a model writes into the answer text itself, between reasoning markers
+(``<think>`` tags, or a model's own) or before a lone closing one, is taken out as
+well (``InlineThinking``).
 
 A setting must never make a call fail: a ``think`` value Ollama refuses for a model
 is sent once more without it and then left out for that model (``ThinkOption``).
@@ -78,31 +79,59 @@ class OllamaChatSettings(LLMSettings):
 
 # (server, model, think value) -> why it is left out, as the page is told
 Dropped = dict[tuple[str | None, str, bool], str]
+# (server, model) of the models seen reasoning
+Reasoned = set[tuple[str | None, str]]
+
+
+def on_left_out(model: str) -> str:
+    """The notice for a model whose server refused ``think: true``. The server only
+    says that it does not take the option: such a model may still reason, through
+    its template, when nothing is asked."""
+    return (
+        f"The server does not take Reasoning “On” for the model “{model}”, so the "
+        "setting is left out and the model does what it does by default."
+    )
+
+
+def on_left_out_reasons(model: str) -> str:
+    """The notice once such a model was seen reasoning all the same."""
+    return (
+        f"The server does not take Reasoning “On” for the model “{model}”, so the "
+        "setting is left out; the model reasons anyway, as it does by default."
+    )
 
 
 class ThinkOption:
     """What a call sends as Ollama's ``think`` option for a model, given the
     session's reasoning setting, less what did not work for that model.
 
-    A value Ollama refuses for a model (``think: true`` for one that cannot reason)
-    is not sent to that model on that server again, so no reply needs two requests;
-    the refused request goes once more without it. So is ``think: false`` for a
-    model that reasoned in its answer text anyway: without the option, Ollama keeps
-    its reasoning apart, where it is not spoken.
+    A value Ollama refuses for a model (``think: true`` for one it does not list as
+    able to reason) is not sent to that model on that server again, so no reply
+    needs two requests; the refused request goes once more without it. Such a model
+    may still reason by default, through its template: once a reply shows that it
+    does, the page is told so. ``think: false`` is left out too for a model that
+    reasoned in its answer text anyway: without the option, Ollama keeps its
+    reasoning apart, where it is not spoken.
 
     The spoken replies and the side requests of a call share one, so they learn from
-    each other. What was learnt is kept in ``dropped``, which the bot shares between
-    the calls of a server run: a model that reasons when asked not to would
-    otherwise speak its reasoning in the first reply of every call. ``notify`` gets
-    a message for the page once per call for each value left out.
+    each other. What was learnt is kept in ``dropped`` and ``reasoned``, which the
+    bot shares between the calls of a server run: a model that reasons when asked
+    not to would otherwise speak its reasoning in the first reply of every call.
+    ``notify`` gets a message for the page once per call for each value left out,
+    and again when what is known of it changes.
     """
 
     def __init__(
-        self, notify: Callable[[str], None] | None = None, dropped: Dropped | None = None
+        self,
+        notify: Callable[[str], None] | None = None,
+        dropped: Dropped | None = None,
+        reasoned: Reasoned | None = None,
     ) -> None:
         self.notify = notify or (lambda message: None)
         self._dropped: Dropped = {} if dropped is None else dropped
-        self._told: set[tuple[str | None, str, bool]] = set()
+        self.reasoned: Reasoned = set() if reasoned is None else reasoned
+        # (server, model, think value) -> the message this call was told of it
+        self._told: dict[tuple[str | None, str, bool], str] = {}
 
     def value(
         self, reasoning: str, model: str, server: str | None, *, side: bool = False
@@ -121,15 +150,28 @@ class ThinkOption:
         if value is None or not isinstance(error, UpstreamError) or not think_refused(error):
             return False
         logger.warning(f"Ollama refused think={value} for {model} on {server}: {error.detail}")
-        if value:
-            message = f"The model “{model}” cannot reason, so the Reasoning setting is left out."
-        else:
+        if not value:
             message = (
-                f"The model “{model}” cannot be asked not to reason, so the Reasoning "
-                "setting is left out."
+                f"The server does not take Reasoning “Off” for the model “{model}”, so "
+                "the setting is left out and the model does what it does by default."
             )
+        elif (server, model) in self.reasoned:
+            message = on_left_out_reasons(model)
+        else:
+            message = on_left_out(model)
         self._drop((server, model, value), message)
         return True
+
+    def saw_reasoning(self, model: str, server: str | None) -> None:
+        """``model`` reasoned in a reply. If its server did not take ``think: true``
+        for it, the notice says from now on that it reasons all the same, and a call
+        that was told otherwise is told again."""
+        self.reasoned.add((server, model))
+        key = (server, model, True)
+        if key in self._dropped:
+            self._dropped[key] = on_left_out_reasons(model)
+            if key in self._told:
+                self._tell(key)
 
     def ignored(self, model: str, server: str | None) -> None:
         """``model`` reasoned in its answer text although asked not to."""
@@ -145,19 +187,26 @@ class ThinkOption:
         self._tell(key)
 
     def _tell(self, key: tuple[str | None, str, bool]) -> None:
-        if key not in self._told:
-            self._told.add(key)
-            self.notify(self._dropped[key])
+        message = self._dropped[key]
+        if self._told.get(key) != message:
+            self._told[key] = message
+            self.notify(message)
 
 
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
+# The markers reasoning written into the text is found between: ``<think>`` tags, and
+# those of a model whose template opens a "thought" channel. Ollama normally takes
+# the second kind out itself, into ``message.thinking``.
+REASONING_TAGS = ((THINK_OPEN, THINK_CLOSE), ("<|channel>thought", "<channel|>"))
+CLOSING_TAGS = tuple(close for _, close in REASONING_TAGS)
+ALL_TAGS = tuple(tag for pair in REASONING_TAGS for tag in pair)
 
 
-def _tag_start(text: str) -> int:
-    """How many characters at the end of ``text`` may begin a reasoning tag."""
-    for count in range(min(len(text), len(THINK_CLOSE) - 1), 0, -1):
+def _tag_start(text: str, tags: tuple[str, ...]) -> int:
+    """How many characters at the end of ``text`` may begin one of ``tags``."""
+    for count in range(min(len(text), max(map(len, tags)) - 1), 0, -1):
         tail = text[-count:]
-        if THINK_OPEN.startswith(tail) or THINK_CLOSE.startswith(tail):
+        if any(tag.startswith(tail) for tag in tags):
             return count
     return 0
 
@@ -167,47 +216,71 @@ class InlineThinking:
 
     Ollama keeps a model's reasoning apart from its text when it understands the
     model's way of reasoning. What it leaves in the text is dropped here: anything
-    between ``<think>`` and ``</think>``, and a ``</think>`` that was never opened,
-    with the text before it in the same piece. A model asked not to reason writes
-    such a lone tag when its template closes an empty reasoning block and it reasons
-    on regardless; what came before the tag in earlier pieces has gone on already,
-    and ``unopened`` says that this happened. Text that may be the start of a tag is
-    held back until the next piece shows whether it is one.
+    between an opening marker and its closing one (see ``REASONING_TAGS``), and a
+    closing marker that was never opened, with the text before it in the same piece.
+    A model asked not to reason writes such a lone marker when its template closes
+    an empty reasoning block and it reasons on regardless; what came before it in
+    earlier pieces has gone on already, and ``unopened`` says that this happened.
+    Text that may be the start of a marker is held back until the next piece shows
+    whether it is one. ``on_reasoning`` gets each part of the text that is dropped as
+    reasoning, without the markers.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, on_reasoning: Callable[[str], None] | None = None) -> None:
+        self.on_reasoning = on_reasoning or (lambda text: None)
         self._held = ""
-        self._inside = False
+        self._closing: str | None = None  # the marker that ends the reasoning inside
         self.unopened = False
+
+    def _reasoned(self, text: str) -> None:
+        if text:
+            self.on_reasoning(text)
 
     def feed(self, text: str) -> str:
         """The part of ``text`` (the next piece) that is answer."""
         text, self._held = self._held + text, ""
         kept: list[str] = []
         while text:
-            start, end = text.find(THINK_OPEN), text.find(THINK_CLOSE)
-            if self._inside:
+            if self._closing:
+                end = text.find(self._closing)
                 if end < 0:
-                    self._held = text[len(text) - _tag_start(text) :]
+                    cut = len(text) - _tag_start(text, (self._closing,))
+                    self._reasoned(text[:cut])
+                    self._held = text[cut:]
                     break
-                text, self._inside = text[end + len(THINK_CLOSE) :], False
-            elif end >= 0 and (start < 0 or end < start):
-                text, self.unopened = text[end + len(THINK_CLOSE) :], True
-            elif start >= 0:
-                kept.append(text[:start])
-                text, self._inside = text[start + len(THINK_OPEN) :], True
-            else:
-                cut = len(text) - _tag_start(text)
+                self._reasoned(text[:end])
+                text, self._closing = text[end + len(self._closing) :], None
+                continue
+            # The first marker in the text: (where, tag, the closing tag it opens)
+            found = [
+                (text.find(tag), tag, closing)
+                for opening, closing in REASONING_TAGS
+                for tag in (opening, closing)
+                if tag in text
+            ]
+            if not found:
+                cut = len(text) - _tag_start(text, ALL_TAGS)
                 kept.append(text[:cut])
                 self._held = text[cut:]
                 break
+            where, tag, closing = min(found, key=lambda hit: hit[0])
+            if tag == closing:  # closes what was never opened
+                self._reasoned(text[:where])
+                self.unopened = True
+            else:
+                kept.append(text[:where])
+                self._closing = closing
+            text = text[where + len(tag) :]
         return "".join(kept)
 
     def flush(self) -> str:
-        """What was held back at the end of the reply: text that was no tag after
+        """What was held back at the end of the reply: text that was no marker after
         all. Reasoning that was never closed is dropped."""
         held, self._held = self._held, ""
-        return "" if self._inside else held
+        if self._closing:
+            self._reasoned(held)
+            return ""
+        return held
 
 
 def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -329,7 +402,16 @@ class OllamaChatLLMService(LLMService):
     ) -> dict | None:
         """Stream one reply, pushing its text; the last piece, with the token counts."""
         done: dict | None = None
-        inline = InlineThinking()
+        reasoned = False
+
+        def reasoning(text: str) -> None:
+            # The page is told as soon as the model shows that it reasons.
+            nonlocal reasoned
+            if not reasoned and text.strip():
+                reasoned = True
+                self.think.saw_reasoning(model, server)
+
+        inline = InlineThinking(reasoning)
         stream = self.upstreams.stream_chat(
             model,
             messages,
@@ -342,7 +424,10 @@ class OllamaChatLLMService(LLMService):
             async for piece in pieces:
                 # Reasoning counts as the first byte, as on the OpenAI-compatible API.
                 await self.stop_ttfb_metrics()
-                text = inline.feed((piece.get("message") or {}).get("content") or "")
+                message = piece.get("message") or {}
+                if message.get("thinking"):
+                    reasoning(message["thinking"])
+                text = inline.feed(message.get("content") or "")
                 if text:
                     await self._push_llm_text(text)
                 if piece.get("done"):

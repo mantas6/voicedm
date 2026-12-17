@@ -11,9 +11,9 @@ with at most ``MAX_CONTEXT`` tokens of context (by default as many as asked for)
 its list of loaded models (``/api/ps``) then says, holding ``SIZE`` bytes of memory,
 ``VRAM`` of them on a graphics card, until ``keep_alive`` runs out. A generate
 request without a prompt and with ``keep_alive`` 0 unloads the model, as on a real
-Ollama. Like a real Ollama for a model that cannot reason, it refuses a request with
-``think: true``. Each request is logged with its context size, ``keep_alive`` and
-``think``, and a chat request also with its last message.
+Ollama. Like a real Ollama for a model it does not list as able to reason, it
+refuses a request with ``think: true``. Each request is logged with its context
+size, ``keep_alive`` and ``think``, and a chat request also with its last message.
 """
 
 import io

@@ -47,7 +47,13 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 
 from voicedm.config import DEFAULT_REASONING
-from voicedm.ollama_llm import THINK_CLOSE, OllamaChatLLMService, ThinkOption, reply_room
+from voicedm.ollama_llm import (
+    CLOSING_TAGS,
+    REASONING_TAGS,
+    OllamaChatLLMService,
+    ThinkOption,
+    reply_room,
+)
 
 if TYPE_CHECKING:
     from voicedm.storage import Storage
@@ -60,7 +66,11 @@ Summariser = Callable[[str, list[dict]], Awaitable[str]]
 # A server message for the page
 Notify = Callable[[dict], None]
 
-_THINKING = re.compile(r"<think>.*?</think>", re.DOTALL)
+_THINKING = re.compile(
+    "|".join(f"{re.escape(opening)}.*?{re.escape(closing)}" for opening, closing in REASONING_TAGS),
+    re.DOTALL,
+)
+_CLOSING = re.compile("|".join(map(re.escape, CLOSING_TAGS)))
 
 # A conservative guess of the characters in a token: English text averages about
 # four, names, numbers and other languages take fewer.
@@ -155,10 +165,11 @@ def summary_request(prompt: str, previous: str, messages: list[dict]) -> list[di
 
 def clean_summary(text: str) -> str:
     """The summary without any reasoning the model wrote inline, whitespace-tidied:
-    what is between ``<think>`` and ``</think>``, and what comes before a lone
-    ``</think>`` (from a model asked not to reason that reasoned anyway)."""
+    what is between reasoning markers such as ``<think>`` and ``</think>``, and what
+    comes before a lone closing one (from a model asked not to reason that reasoned
+    anyway)."""
     text = _THINKING.sub("", text)
-    return text.rpartition(THINK_CLOSE)[2].strip()
+    return _CLOSING.split(text)[-1].strip()
 
 
 def ollama_summariser(
@@ -205,7 +216,7 @@ def ollama_summariser(
             if not think.refused(e, value, name, where):
                 raise
             return await ask(None)
-        if value is False and THINK_CLOSE in _THINKING.sub("", text):
+        if value is False and _CLOSING.search(_THINKING.sub("", text)):
             think.ignored(name, where)  # ``clean_summary`` drops the reasoning
         return text
 

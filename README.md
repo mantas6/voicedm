@@ -44,7 +44,7 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
 - The model is chosen on its own screen: Settings, Model tab, **Change**. It lists the
   models of the server picked at the top (with several servers), each with its
   parameter size, quantisation and size on disk, and marked when the server has it
-  loaded now or when it can reason. Choosing one applies it at once.
+  loaded now or when it reasons. Choosing one applies it at once.
 - Each session picks the context size Ollama loads its model with (4k to 128k
   tokens) in Settings; older parts of a conversation are summarised to stay within
   it. Larger sizes need more memory on the Ollama host and are slower.
@@ -57,9 +57,11 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   tab, "Reasoning"): Model default (the default; the model does as Ollama does for it),
   On or Off. Reasoning is never spoken, but it makes the answer start later, often by
   many seconds; Off gives the fastest spoken reply. Some models reason whatever is
-  asked. Summaries are asked not to reason only when it is Off. A model that cannot
-  take the setting gets the request again without it, and the page says so. A change
-  applies from the next reply.
+  asked. Summaries are asked not to reason only when it is Off. When the server does
+  not take the setting for a model, the request goes again without it and the model
+  does what it does by default, and the page says so; some such models reason by
+  default, and once a reply shows that, the page says that too. A change applies
+  from the next reply.
 - Settings is a dialog with six tabs: Prompt, Model, Speech, Sounds, Silence and
   Memory; it opens on the tab used last. On a phone the row of tabs scrolls sideways.
 - The Memory tab of Settings shows the memory in use: each Ollama server's loaded

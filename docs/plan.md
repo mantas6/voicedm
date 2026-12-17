@@ -220,8 +220,9 @@ above). Both are proxied by the server so the browser only talks
 to voicedm. For each model the list has what `/api/tags` says that helps to choose
 one: its size on disk, its parameter size and quantisation (`details.parameter_size`,
 `details.quantization_level`), its family and its capabilities (a recent Ollama lists
-`thinking` for a model that can reason); a value Ollama does not send is null, and
-capabilities are empty from an Ollama too old to report them. It also marks each model
+`thinking` for a model it knows to reason); a value Ollama does not send is null, and
+capabilities are empty from an Ollama too old to report them. `reasoned` is true for a
+model a call has seen reason since the server started (see Reasoning). It also marks each model
 that is loaded right now, from the same server's `/api/ps`, asked at the same time
 (with a 3-second timeout). When `/api/ps` fails, no model is marked and the list still
 stands. Checking a model sent in a `PATCH` and finding a session's server use the
@@ -385,21 +386,25 @@ warm-up writes nothing and sends no `think`.
 
 A call must never fail because of the setting:
 
-- Ollama answers `think: true` for a model that cannot reason (one whose capabilities
-  lack `thinking`) with HTTP 400 and `"<model>" does not support thinking`; current
-  versions take `think: false` for every model, but other versions may refuse it. A request
+- Ollama answers `think: true` for a model whose capabilities lack `thinking` with
+  HTTP 400 and `"<model>" does not support thinking`; current versions take
+  `think: false` for every model, but other versions may refuse it. A request
   refused with a 4xx whose message names the option (the model's quoted name aside)
   is sent once more without it, and the value is then left out for that model on that
   server (`ThinkOption` in `ollama_llm.py`), for replies and summaries alike, so no
   reply needs two requests. What was learnt is kept until the server stops, for later
   calls too. The page gets a notice (key `think`) in each call where a value is left
-  out, as for other fallbacks: "The model “…” cannot reason, so the Reasoning setting
-  is left out."
+  out, as for other fallbacks. The refusal only says that the server does not take
+  the option, not that the model cannot reason (see the next points), so the notice
+  says just that: "The server does not take Reasoning “On” for the model “…”, so the
+  setting is left out and the model does what it does by default." (“Off” for a
+  refused `false`.)
 - A model can ignore `think: false`: its template closes an empty reasoning block,
   and it reasons on in the answer text and ends that with a lone `</think>` before
   the answer. The service drops reasoning in the answer text
-  as it streams (`InlineThinking`): text between `<think>` and `</think>`, and a lone
-  `</think>` with what came before it in the same piece; the earlier pieces of that
+  as it streams (`InlineThinking`): text between `<think>` and `</think>` (or the
+  "thought" channel markers below), and a lone closing marker with what came before
+  it in the same piece; the earlier pieces of that
   first reply have been spoken by then (and stored, as spoken). After such a reply
   `think: false` is left out for that model as above, with a notice: without the
   option Ollama keeps the model's reasoning apart, where it is not spoken. Keeping
@@ -407,7 +412,18 @@ A call must never fail because of the setting:
   (`clean_summary`).
 - A model can reason through its template although its capabilities do not list
   `thinking`: `think: true` is refused (and left out as above), while `think: false`
-  does stop the reasoning.
+  is taken and does stop the reasoning. Measured with such a model on Ollama 0.40:
+  with no `think` sent, Ollama turns the template's reasoning on, takes the model's
+  own markers out (a "thought" channel, `<|channel>thought` … `<channel|>`) and sends
+  the reasoning as `message.thinking`, as for a model listed as able to reason;
+  nothing of it is in `message.content`. So with Reasoning “On” it reasons all the
+  same. Once a reply of a call shows reasoning, `ThinkOption` keeps the model as one
+  seen reasoning (until the server stops), and the notice changes to "The server
+  does not take Reasoning “On” for the model “…”, so the setting is left out; the
+  model reasons anyway, as it does by default." (sent again in that call, and given
+  at once in later ones). The model list marks such a model "reasoning" too
+  (`reasoned` in `/api/models`). Should an Ollama ever leave those markers in the
+  text, `InlineThinking` drops them as it does `<think>` tags.
 
 ### Memory in use
 
@@ -724,7 +740,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/` | Page (static files; the browser re-checks them on every load, so an update shows up at once) |
-| `GET` | `/api/models` | Installed models of each Ollama server: `[{"server": name, "models": [{"name", "size", "parameter_size", "quantization_level", "family", "capabilities", "loaded"}], "error": null or reason}]` (`size` in bytes, null when unknown, as are the three texts; `capabilities` a list, empty when unknown; see "Settings and mid-call changes") |
+| `GET` | `/api/models` | Installed models of each Ollama server: `[{"server": name, "models": [{"name", "size", "parameter_size", "quantization_level", "family", "capabilities", "loaded", "reasoned"}], "error": null or reason}]` (`size` in bytes, null when unknown, as are the three texts; `capabilities` a list, empty when unknown; see "Settings and mid-call changes") |
 | `GET` | `/api/voices` | Chatterbox voices |
 | `GET` | `/api/sessions` | List sessions |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
@@ -832,7 +848,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   the server picked, sorted by name (without the registry part, numbers in number
   order). Each row has the model's name and, smaller, its server (with "All servers"
   only), parameter size, quantisation and size on disk, and marks for "current",
-  "loaded" and "reasoning" (the model can think, from its capabilities); what the
+  "loaded" and "reasoning" (the model can think, from its capabilities, or a call
+  saw it reason since the server started); what the
   server did not say is left out. The session's model is marked with a check and a
   tint and is scrolled into view when the screen opens. Above the list, a server
   that cannot be reached gives its reason in red, and one without models says so.
@@ -1061,7 +1078,7 @@ docs/
   module, its firewall on and `openFirewall`, fake Ollama and Chatterbox
   (`nix/upstream_stub.py`; two Ollama servers with a model each, which refuse any
   other model and any chat or warm-up request without a context size or `keep_alive`,
-  refuse `think: true` as for a model that cannot reason,
+  refuse `think: true` as for a model not listed as able to reason,
   unload their model for a generate request with `keep_alive` 0, the second of
   which loads its model with at most 8192 tokens, and a third configured one that is
   down), and a pinned `faster-whisper-tiny.en` model (about 75 MB,

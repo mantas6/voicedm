@@ -28,7 +28,14 @@ def client_for(handler=fake_upstreams, config: Config = CONFIG, bot: FakeBot | N
 def listed(name: str, **fields) -> dict:
     """A model as ``/api/models`` lists it: what the server did not say is empty."""
     empty = {"size": None, "parameter_size": None, "quantization_level": None, "family": None}
-    return {"name": name, **empty, "capabilities": [], "loaded": False, **fields}
+    return {
+        "name": name,
+        **empty,
+        "capabilities": [],
+        "loaded": False,
+        "reasoned": False,
+        **fields,
+    }
 
 
 def new_session(client: TestClient) -> int:
@@ -167,7 +174,9 @@ def test_models_of_several_servers_with_one_down():
         }
         return httpx.Response(200, json={"models": [big, {"name": "other:1b"}]})
 
-    client, _ = client_for(handler, config)
+    client, bot = client_for(handler, config)
+    # A call saw this one reason, which its server does not list it as able to do.
+    bot.reasoned.add(("gpu.test:11434", "other:1b"))
     with client:
         response = client.get("/api/models")
     assert response.status_code == 200
@@ -184,7 +193,7 @@ def test_models_of_several_servers_with_one_down():
                     capabilities=["completion", "thinking"],
                     loaded=True,
                 ),
-                listed("other:1b"),
+                listed("other:1b", reasoned=True),
             ],
             "error": None,
         },

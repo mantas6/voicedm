@@ -113,8 +113,8 @@ class FakeOllama:
     instruction and messages of every request.
 
     A request whose ``think`` value is in ``refuse_think`` is refused as a real
-    Ollama refuses ``think: true`` for a model that cannot reason, without taking a
-    reply."""
+    Ollama refuses ``think: true`` for a model it does not list as able to reason,
+    without taking a reply."""
 
     def __init__(self, replies: list) -> None:
         self.replies = list(replies)
@@ -873,7 +873,7 @@ async def test_a_refused_reasoning_setting_is_left_out_for_the_rest_of_the_call(
     session = await store.create_session("model-a", "Alpha.wav", "", reasoning="on")
     replies = [["One."], ["Two."], ["Three."]]
     async with Call(store, session, [], replies) as call:
-        call.ollama.refuse_think = {True}  # a model that cannot reason
+        call.ollama.refuse_think = {True}  # a model not listed as able to reason
         await call.say("First")
         await call.wait_for_messages(2)
         await call.say("Second")
@@ -897,9 +897,48 @@ async def test_a_refused_reasoning_setting_is_left_out_for_the_rest_of_the_call(
         "Three.",
     ]
     assert call.reports == []  # no error: the call went on as if nothing happened
+    # The server only said it does not take the option, not that the model cannot
+    # reason.
     assert call.notices == [
-        "The model “model-a” cannot reason, so the Reasoning setting is left out."
+        "The server does not take Reasoning “On” for the model “model-a”, so the setting "
+        "is left out and the model does what it does by default."
     ]
+
+
+async def test_a_model_refused_on_that_reasons_by_default_is_said_to(store):
+    """A model whose template reasons although its server does not list it as able
+    to: "On" is refused, and without it the model reasons all the same. Off is taken
+    and stops it."""
+    session = await store.create_session("model-a", "Alpha.wav", "", reasoning="on")
+    replies = [
+        [("think", "The user greets me."), "Hello."],
+        [("think", "Again."), "Hi."],
+        ["Hey."],
+    ]
+    async with Call(store, session, [], replies) as call:
+        call.ollama.refuse_think = {True}
+        await call.say("First")
+        await call.wait_for_messages(2)
+        await call.say("Second")
+        await call.wait_for_messages(4)
+        await call.worker.queue_frames(settings_frames({"reasoning": "off"}))
+        await call.say("Third")
+        messages = await call.wait_for_messages(6)
+    assert [r["think"] for r in call.ollama.requests] == [True, None, None, False]
+    assert [m["content"] for m in messages if m["role"] == "assistant"] == [
+        "Hello.",
+        "Hi.",
+        "Hey.",
+    ]
+    # Told first what the server said, then, once the reply showed it, that the
+    # model reasons anyway; not again after the second reply.
+    assert call.notices == [
+        "The server does not take Reasoning “On” for the model “model-a”, so the setting "
+        "is left out and the model does what it does by default.",
+        "The server does not take Reasoning “On” for the model “model-a”, so the setting "
+        "is left out; the model reasons anyway, as it does by default.",
+    ]
+    assert call.llm.think.reasoned == {("ollama.test", "model-a")}
 
 
 async def test_a_refused_off_is_left_out_too(store):
@@ -913,7 +952,8 @@ async def test_a_refused_off_is_left_out_too(store):
     assert [r["think"] for r in call.ollama.requests] == [False, None, None]
     assert call.reports == []
     assert call.notices == [
-        "The model “model-a” cannot be asked not to reason, so the Reasoning setting is left out."
+        "The server does not take Reasoning “Off” for the model “model-a”, so the setting "
+        "is left out and the model does what it does by default."
     ]
 
 

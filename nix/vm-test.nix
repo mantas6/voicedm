@@ -119,6 +119,7 @@ pkgs.testers.runNixOSTest {
             "family": "stub",
             "capabilities": ["completion"],
             "loaded": False,
+            "reasoned": False,
         }, models
         assert [m["error"] for m in models[:2]] == [None, None], models
         assert "Cannot reach" in models[2]["error"], models
@@ -213,7 +214,7 @@ pkgs.testers.runNixOSTest {
     with subtest("a reasoning setting is picked"):
         assert created["reasoning"] == "default", created
         # The fake Ollama refuses to let its model reason, as a real one does for a
-        # model that cannot: the call below must answer all the same.
+        # model it does not list as able to: the call below must answer all the same.
         asked = send("PATCH", f"/api/sessions/{created['id']}", {"reasoning": "on"})
         assert asked["reasoning"] == "on", asked
         client.fail(

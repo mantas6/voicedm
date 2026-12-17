@@ -191,13 +191,74 @@ def test_a_value_is_dropped_once_per_model_and_server():
     assert len(told) == 1  # the page is told once
 
 
+ON_LEFT_OUT = (
+    "The server does not take Reasoning “On” for the model “m”, so the setting is left "
+    "out and the model does what it does by default."
+)
+REASONS_ANYWAY = (
+    "The server does not take Reasoning “On” for the model “m”, so the setting is left "
+    "out; the model reasons anyway, as it does by default."
+)
+
+
+def test_a_refused_on_never_says_the_model_cannot_reason():
+    told: list[str] = []
+    think = ThinkOption(notify=told.append)
+    think.refused(refusal(400, '"m" does not support thinking'), True, "m", "a")
+    assert told == [ON_LEFT_OUT]
+    # A model that does not reason by default changes nothing.
+    think.value("on", "m", "a")
+    assert told == [ON_LEFT_OUT]
+    # One that does is said to, once.
+    think.saw_reasoning("m", "a")
+    think.saw_reasoning("m", "a")
+    assert told == [ON_LEFT_OUT, REASONS_ANYWAY]
+    assert think.reasoned == {("a", "m")}
+
+
+def test_a_model_seen_reasoning_is_said_to_in_later_calls_and_at_once():
+    dropped, reasoned = {}, set()
+    first = ThinkOption(dropped=dropped, reasoned=reasoned)
+    first.refused(refusal(400, '"m" does not support thinking'), True, "m", "a")
+    first.saw_reasoning("m", "a")
+    told: list[str] = []
+    later = ThinkOption(notify=told.append, dropped=dropped, reasoned=reasoned)
+    assert later.value("on", "m", "a") is None
+    assert told == [REASONS_ANYWAY]
+    # Seen reasoning before the refusal: the first notice says so already.
+    told.clear()
+    seen = ThinkOption(notify=told.append)
+    seen.saw_reasoning("m", "a")
+    assert told == []  # nothing was left out
+    seen.refused(refusal(400, '"m" does not support thinking'), True, "m", "a")
+    assert told == [REASONS_ANYWAY]
+
+
+def test_a_call_with_reasoning_not_on_is_not_told_of_a_refused_on():
+    dropped = {}
+    ThinkOption(dropped=dropped).refused(
+        refusal(400, '"m" does not support thinking'), True, "m", "a"
+    )
+    told: list[str] = []
+    think = ThinkOption(notify=told.append, dropped=dropped)
+    assert think.value("default", "m", "a") is None
+    think.saw_reasoning("m", "a")
+    assert told == []
+
+
 # -- reasoning in the answer text --
 
 
 def feed(pieces: list[str]) -> tuple[str, bool]:
-    inline = InlineThinking()
+    return feed_all(pieces)[:2]
+
+
+def feed_all(pieces: list[str]) -> tuple[str, bool, str]:
+    """The answer, whether a closing marker came unopened, and the reasoning."""
+    dropped: list[str] = []
+    inline = InlineThinking(dropped.append)
     text = "".join(inline.feed(piece) for piece in pieces) + inline.flush()
-    return text, inline.unopened
+    return text, inline.unopened, "".join(dropped)
 
 
 def test_reasoning_between_tags_is_taken_out_however_the_pieces_split():
@@ -219,9 +280,36 @@ def test_text_that_only_looks_like_a_tag_is_kept():
     assert feed(["Hi. <think>Still thinking"]) == ("Hi. ", False)
 
 
+def test_reasoning_in_a_thought_channel_is_taken_out_however_the_pieces_split():
+    """The markers of a model whose template opens a "thought" channel, which Ollama
+    normally takes out itself."""
+    whole = "<|channel>thought\nCount the letters.<channel|>There are three."
+    for cut in range(1, len(whole)):
+        assert feed_all([whole[:cut], whole[cut:]]) == (
+            "There are three.",
+            False,
+            "\nCount the letters.",
+        ), cut
+    assert feed(list(whole)) == ("There are three.", False)
+    assert feed(["Hm, three.<chan", "nel|>Three."]) == ("Hm, three.Three.", True)
+    # Each kind ends only at its own closing marker.
+    assert feed(["<think>a <channel|> b</think>c"]) == ("c", False)
+    # Another channel is no reasoning, but its closing marker is never answer.
+    assert feed(["<|channel>other<channel|>Hi"]) == ("Hi", True)
+
+
+def test_the_reasoning_dropped_is_handed_on_without_its_markers():
+    pieces = ["Well <thi", "nk>hm, h", "m</think>Hi", " there. <think>more"]
+    assert feed_all(pieces) == ("Well Hi there. ", False, "hm, hmmore")
+    assert feed_all(["I greet.\n</think>\nHello."]) == ("\nHello.", True, "I greet.\n")
+
+
 def test_summaries_lose_reasoning_written_into_them():
     assert clean_summary("<think>Hm.</think> The user likes tea. ") == "The user likes tea."
     assert clean_summary("Let me sum up.\n</think>\n\nThe user likes tea.") == (
+        "The user likes tea."
+    )
+    assert clean_summary("<|channel>thought\nHm.<channel|>The user likes tea.") == (
         "The user likes tea."
     )
 
@@ -232,7 +320,7 @@ def test_summaries_lose_reasoning_written_into_them():
 class SideOllama:
     """Ollama answering summaries; records each request's ``think`` (None when not
     sent) and refuses the values in ``refuse``, as a real Ollama refuses
-    ``think: true`` for a model that cannot reason."""
+    ``think: true`` for a model it does not list as able to reason."""
 
     def __init__(self, content: str = "S") -> None:
         self.content = content
@@ -351,7 +439,8 @@ async def test_the_call_s_model_gets_the_session_s_reasoning_and_its_changes(sto
             {
                 "type": "notice",
                 "key": "think",
-                "message": "The model “m” cannot reason, so the Reasoning setting is left out.",
+                "message": "The server does not take Reasoning “On” for the model “m”, so "
+                "the setting is left out and the model does what it does by default.",
             }
         ]
     finally:

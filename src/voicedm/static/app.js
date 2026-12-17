@@ -97,7 +97,8 @@ const state = {
   sessions: [],
   // The models of each Ollama server: [{ server, models, error }], in the configured
   // order; a server that cannot be asked has no models and an `error`. Each model is
-  // { name, size, parameter_size, quantization_level, family, capabilities, loaded }.
+  // { name, size, parameter_size, quantization_level, family, capabilities, loaded,
+  // reasoned }.
   models: [],
   modelsRequest: 0, // the number of the latest /api/models request
   modelsLoading: false, // that request is on its way
@@ -585,7 +586,10 @@ function modelOption(server, model, current, withServer) {
   const marks = [];
   if (current) marks.push(["current", "current"]);
   if (model.loaded) marks.push(["loaded", "loaded"]);
-  if (model.capabilities.includes("thinking")) marks.push(["reasoning", "reasoning"]);
+  // Its server lists it as able to reason, or a call saw it reason all the same.
+  if (model.capabilities.includes("thinking") || model.reasoned) {
+    marks.push(["reasoning", "reasoning"]);
+  }
   const name = el("span", "model-name");
   name.append(...modelNameNodes(model.name));
   const text = el("span", "model-text");

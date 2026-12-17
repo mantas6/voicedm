@@ -232,6 +232,9 @@ class CallSlot:
 class CallRunner(Protocol):
     """What the app needs from the bot; tests substitute a fake."""
 
+    # The models (server, name) seen reasoning in calls since the server started.
+    reasoned: set[tuple[str | None, str]]
+
     async def load(self) -> None: ...
 
     async def run(
@@ -520,14 +523,23 @@ def create_app(
     async def models(request: Request) -> list[dict]:
         """The models of each Ollama server, in the configured order, each with what
         helps to choose one and whether it is loaded (see ``Upstreams.describe_models``).
-        A server that cannot be asked is listed with no models and the reason, so the
+        ``reasoned`` says whether a call since the server started saw the model reason,
+        which one that its server does not list as able to may do all the same. A
+        server that cannot be asked is listed with no models and the reason, so the
         others stay usable."""
         upstreams = upstreams_of(request)
         listings = await upstreams.list_all_models(details=True)
         return [
             {"server": name, "models": [], "error": explain(listing, upstreams.service(name))}
             if isinstance(listing, UpstreamError)
-            else {"server": name, "models": listing, "error": None}
+            else {
+                "server": name,
+                "models": [
+                    {**model, "reasoned": (name, model["name"]) in bot.reasoned}
+                    for model in listing
+                ],
+                "error": None,
+            }
             for name, listing in listings.items()
         ]
 
