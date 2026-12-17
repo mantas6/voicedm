@@ -52,14 +52,14 @@ from pipecat.utils.time import time_now_iso8601
 from pipecat.workers.runner import WorkerRunner
 
 from voicedm.config import PARAKEET, WHISPER, Config
+from voicedm.llm import ChatLLMService, Dropped, Reasoned, ThinkOption
 from voicedm.memory import (
     CallMemory,
+    LLMServerFrame,
     MemoryLLMService,
-    OllamaServerFrame,
     build_context,
-    ollama_summariser,
+    llm_summariser,
 )
-from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOption
 from voicedm.replies import context_aggregators, continued, resume_point
 from voicedm.silence import SilenceTimer, effective_silence_message
 from voicedm.sound_tags import spoken_system_prompt
@@ -433,7 +433,7 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     if "vad_stop_ms" in changes:
         frames.append(VADParamsUpdateFrame(params=vad_params(changes["vad_stop_ms"])))
     if changes.get("ollama_server"):
-        frames.append(OllamaServerFrame(server=changes["ollama_server"]))
+        frames.append(LLMServerFrame(server=changes["ollama_server"]))
     llm: dict[str, Any] = {}
     if "model" in changes:
         llm["model"] = changes["model"]
@@ -448,7 +448,7 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     if "reasoning" in changes:
         llm["reasoning"] = changes["reasoning"]
     if llm:
-        frames.append(LLMUpdateSettingsFrame(delta=OllamaChatLLMService.Settings(**llm)))
+        frames.append(LLMUpdateSettingsFrame(delta=ChatLLMService.Settings(**llm)))
     if "voice" in changes:
         delta = ChatterboxTTSService.Settings(voice=changes["voice"])
         frames.append(TTSUpdateSettingsFrame(delta=delta))
@@ -484,7 +484,7 @@ class ErrorReporter:
 
     def __init__(
         self,
-        llm: OllamaChatLLMService,
+        llm: ChatLLMService,
         tts: ChatterboxTTSService,
         report: Callable[[str, str], None],
         give_up: Callable[[str], None],
@@ -713,7 +713,7 @@ class Bot:
         # Summarises with the call's current model, server, context size and keep-alive
         # time, as the session has them, so no second model gets loaded and none is
         # reloaded; asked not to reason when the session's reasoning is off.
-        summarise = ollama_summariser(
+        summarise = llm_summariser(
             upstreams,
             lambda: model,
             config.summary_prompt,

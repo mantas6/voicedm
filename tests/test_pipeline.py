@@ -43,8 +43,8 @@ from voicedm.bot import (
     UserTextInput,
     settings_frames,
 )
+from voicedm.llm import ThinkOption
 from voicedm.memory import SUMMARY_HEADER, CallMemory, MemoryLLMService, build_context
-from voicedm.ollama_llm import ThinkOption
 from voicedm.replies import context_aggregators
 from voicedm.sound_tags import DEFAULT_SOUND_TAG_PROMPT, spoken_system_prompt
 from voicedm.storage import Storage
@@ -986,7 +986,7 @@ def test_settings_frames_only_for_changed_services():
     assert len(settings_frames({"model": "m", "voice": "v"})) == 2
     # A new server goes ahead of the model, so no request pairs one with the other's.
     frames = settings_frames({"model": "m", "ollama_server": "cpu.example.lan:11434"})
-    assert [type(f).__name__ for f in frames] == ["OllamaServerFrame", "LLMUpdateSettingsFrame"]
+    assert [type(f).__name__ for f in frames] == ["LLMServerFrame", "LLMUpdateSettingsFrame"]
     assert frames[0].server == "cpu.example.lan:11434"
     # The context size goes to the LLM service with its other settings.
     (frame,) = settings_frames({"context_size": 8192, "system_prompt": "p"})

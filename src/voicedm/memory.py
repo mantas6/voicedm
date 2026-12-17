@@ -5,16 +5,17 @@ Every LLM request of a call is laid out as
 
     [system prompt] [summary of older messages] [recent messages ...]
 
-so that its start stays byte-stable from turn to turn and Ollama can reuse its prompt
-cache. The summary is appended to the system instruction (the system prompt, a blank
-line, a header and the summary, all in the one system message). It changes only when
-a fold happens, and changing the system prompt mid-call keeps it. The recent messages
-are the session's messages after ``summary_upto``; Pipecat appends each turn to them.
+so that its start stays byte-stable from turn to turn and the server (Ollama) can
+reuse its prompt cache. The summary is appended to the system instruction (the system
+prompt, a blank line, a header and the summary, all in the one system message). It
+changes only when a fold happens, and changing the system prompt mid-call keeps it.
+The recent messages are the session's messages after ``summary_upto``; Pipecat
+appends each turn to them.
 
 When the recent messages grow over the budget (characters of message text, worked
 out from the context size the model is loaded with; see ``memory_budget``), the
-older half is folded into the summary: one separate request to Ollama turns the
-previous summary plus the messages being folded into a new summary, which is stored
+older half is folded into the summary: one separate request to the LLM server turns
+the previous summary plus the messages being folded into a new summary, which is stored
 with the id of the last folded message. Then the call switches to the new summary
 and drops the folded messages from its context. Folding never deletes stored messages.
 
@@ -47,10 +48,10 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 
 from voicedm.config import DEFAULT_REASONING
-from voicedm.ollama_llm import (
+from voicedm.llm import (
     CLOSING_TAGS,
     REASONING_TAGS,
-    OllamaChatLLMService,
+    ChatLLMService,
     ThinkOption,
     reply_room,
 )
@@ -172,7 +173,7 @@ def clean_summary(text: str) -> str:
     return _CLOSING.split(text)[-1].strip()
 
 
-def ollama_summariser(
+def llm_summariser(
     upstreams: Upstreams,
     model: Callable[[], str],
     prompt: str,
@@ -277,8 +278,8 @@ class SummaryFoldFrame(ControlFrame):
 
 
 @dataclass
-class OllamaServerFrame(ControlFrame):
-    """Points the call's LLM service at another Ollama server (``server``, its name),
+class LLMServerFrame(ControlFrame):
+    """Points the call's LLM service at another LLM server (``server``, its name),
     for a model picked on that server mid-call.
 
     Queued with the model change, ahead of it, and handled in order with the turns'
@@ -302,13 +303,13 @@ def apply_fold(frame: SummaryFoldFrame) -> bool:
     return True
 
 
-class MemoryLLMService(OllamaChatLLMService):
-    """The Ollama LLM service with the session summary after the system prompt.
+class MemoryLLMService(ChatLLMService):
+    """The call's LLM service with the session summary after the system prompt.
 
     The summary is kept as an appended system instruction, which Pipecat composes
     after the base system prompt and keeps when the prompt is changed mid-call.
 
-    It also moves to another Ollama server on an ``OllamaServerFrame``, which comes
+    It also moves to another LLM server on an ``LLMServerFrame``, which comes
     in order with the turns, so the next request goes there.
     """
 
@@ -339,7 +340,7 @@ class MemoryLLMService(OllamaChatLLMService):
                 logger.error(f"{self}: context changed under a fold; summary not switched")
             frame.done.set()
             return
-        if isinstance(frame, OllamaServerFrame):
+        if isinstance(frame, LLMServerFrame):
             self.server = frame.server
             logger.info(f"{self}: requests now go to {frame.server}")
             return

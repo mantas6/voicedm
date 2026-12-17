@@ -1,25 +1,28 @@
-"""The call's LLM service: Ollama's native streaming chat API (``/api/chat``).
+"""The call's LLM service: replies streamed from the session's LLM server.
 
-Pipecat's own Ollama service talks to Ollama's OpenAI-compatible endpoint, which
-ignores any context size. Ollama keeps one loaded copy of a model with one context
-size and reloads it (seconds to minutes) for a request that asks for another, so
-every request of a call has to send the session's size: only the native API takes
-it (``options.num_ctx``). Each request also says how long Ollama keeps the model
-loaded afterwards (``keep_alive``).
+The requests go through ``Upstreams.stream_chat`` to the backend of the call's
+server (for Ollama, its native ``/api/chat``; see ``upstream.py``), which gives every
+reply in the same pieces (``ChatPiece``). Pipecat's own Ollama service talks to
+Ollama's OpenAI-compatible endpoint, which ignores any context size. Ollama keeps one
+loaded copy of a model with one context size and reloads it (seconds to minutes) for
+a request that asks for another, so every request of a call has to send the
+session's size: only the native API takes it (``options.num_ctx``). Each request also
+says how long Ollama keeps the model loaded afterwards (``keep_alive``).
 
 The service is a plain Pipecat LLM service: it answers each context frame with the
 reply text between ``LLMFullResponseStartFrame`` and ``LLMFullResponseEndFrame``,
 takes the model, system instruction, context size, keep-alive time and reasoning
 setting from update-settings frames,
 reports time to first byte, processing time and token usage, and pushes an error
-frame when Ollama fails. An interruption cancels the request, which closes the
-connection and makes Ollama stop generating.
+frame when the server fails. An interruption cancels the request, which closes the
+connection and makes the server stop generating.
 
 The session's reasoning setting decides Ollama's ``think`` option: not sent (the
 model reasons or not as it does by default), true or false (see ``think_option``).
-A model that reasons sends its thinking apart from the answer (``message.thinking``).
-It is neither spoken nor kept, as with the OpenAI-compatible endpoint before; it only
-ends the time to first byte, which therefore counts until the first reasoning.
+A model that reasons sends its thinking apart from the answer (``ChatPiece.reasoning``,
+from Ollama's ``message.thinking``). It is neither spoken nor kept, as with the
+OpenAI-compatible endpoint before; it only ends the time to first byte, which
+therefore counts until the first reasoning.
 Reasoning a model writes into the answer text itself, between reasoning markers
 (``<think>`` tags, or a model's own) or before a lone closing one, is taken out as
 well (``InlineThinking``). The words of both are counted, and the page is sent the
@@ -55,7 +58,15 @@ from pipecat.utils.errors import ErrorCategory, classify_http_status_code
 from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 from voicedm.config import DEFAULT_CONTEXT_SIZE, DEFAULT_KEEP_ALIVE, DEFAULT_REASONING
-from voicedm.upstream import UpstreamError, Upstreams, think_option, think_refused, usage
+from voicedm.upstream import (
+    ChatPiece,
+    Think,
+    UpstreamError,
+    Upstreams,
+    Usage,
+    think_option,
+    think_refused,
+)
 
 
 def reply_room(window: int) -> int:
@@ -65,8 +76,8 @@ def reply_room(window: int) -> int:
 
 
 @dataclass
-class OllamaChatSettings(LLMSettings):
-    """Settings of ``OllamaChatLLMService``.
+class ChatSettings(LLMSettings):
+    """Settings of ``ChatLLMService``.
 
     Parameters:
         context_size: Tokens of context Ollama loads the model with (``num_ctx``).
@@ -137,9 +148,7 @@ class ThinkOption:
         # (server, model, think value) -> the message this call was told of it
         self._told: dict[tuple[str | None, str, bool], str] = {}
 
-    def value(
-        self, reasoning: str, model: str, server: str | None, *, side: bool = False
-    ) -> bool | None:
+    def value(self, reasoning: str, model: str, server: str | None, *, side: bool = False) -> Think:
         """The ``think`` value to send to ``model`` on ``server`` (None: none)."""
         value = think_option(reasoning, side=side)
         key = (server, model, value)
@@ -148,7 +157,7 @@ class ThinkOption:
         self._tell(key)
         return None
 
-    def refused(self, error: Exception, value: bool | None, model: str, server: str | None) -> bool:
+    def refused(self, error: Exception, value: Think, model: str, server: str | None) -> bool:
         """Whether ``error`` is Ollama refusing the ``value`` sent; if so, it is not
         sent to the model again and the request is to be made once more without it."""
         if value is None or not isinstance(error, UpstreamError) or not think_refused(error):
@@ -339,8 +348,8 @@ class ReasoningCount:
         return self.words
 
 
-def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """Chat messages as Ollama's native API takes them: a role and text content."""
+def chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Chat messages as the backends take them: a role and text content."""
     result = []
     for message in messages:
         content = message.get("content") or ""
@@ -352,9 +361,9 @@ def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
     return result
 
 
-class OllamaChatLLMService(LLMService):
-    """Streams replies from Ollama's native ``/api/chat`` on one of the configured
-    Ollama servers (``server``, a name from ``Upstreams``).
+class ChatLLMService(LLMService):
+    """Streams replies from one of the configured LLM servers (``server``, a name
+    from ``Upstreams``).
 
     The context size the model was really loaded with can be smaller than asked for;
     ``note_loaded_context`` records it, and ``window`` is what the current model and
@@ -363,8 +372,8 @@ class OllamaChatLLMService(LLMService):
     context can be smaller).
     """
 
-    Settings = OllamaChatSettings
-    _settings: OllamaChatSettings
+    Settings = ChatSettings
+    _settings: ChatSettings
 
     # Ollama ignores messages in the "developer" role; they are sent as the user's.
     supports_developer_role = False
@@ -374,11 +383,11 @@ class OllamaChatLLMService(LLMService):
         *,
         upstreams: Upstreams,
         server: str | None = None,
-        settings: OllamaChatSettings | None = None,
+        settings: ChatSettings | None = None,
         think: ThinkOption | None = None,
         **kwargs,
     ) -> None:
-        store = OllamaChatSettings(
+        store = ChatSettings(
             model=None,
             system_instruction=None,
             temperature=None,
@@ -432,7 +441,7 @@ class OllamaChatLLMService(LLMService):
             system_instruction=self._settings.system_instruction,
             convert_developer_to_user=not self.supports_developer_role,
         )
-        return ollama_messages(params["messages"])
+        return chat_messages(params["messages"])
 
     async def _process_context(self, context: LLMContext) -> None:
         self._log_llm_response(context)
@@ -448,8 +457,8 @@ class OllamaChatLLMService(LLMService):
             if not self.think.refused(e, think, model, server):
                 raise
             done = await self._stream_reply(messages, model, server, size, None)
-        if done:
-            await self._report_usage(done, model, window)
+        if done and done.usage:
+            await self._report_usage(done.usage, model, window)
 
     async def _stream_reply(
         self,
@@ -457,11 +466,11 @@ class OllamaChatLLMService(LLMService):
         model: str,
         server: str | None,
         size: int,
-        think: bool | None,
-    ) -> dict | None:
+        think: Think,
+    ) -> ChatPiece | None:
         """Stream one reply, pushing its text and the count of its reasoned words;
         the last piece, with the token counts."""
-        done: dict | None = None
+        done: ChatPiece | None = None
         count = ReasoningCount()
 
         def reasoning(text: str) -> None:
@@ -485,14 +494,13 @@ class OllamaChatLLMService(LLMService):
                 async for piece in pieces:
                     # Reasoning counts as the first byte, as on the OpenAI-compatible API.
                     await self.stop_ttfb_metrics()
-                    message = piece.get("message") or {}
-                    reasoning(message.get("thinking") or "")
-                    text = inline.feed(message.get("content") or "")
+                    reasoning(piece.reasoning)
+                    text = inline.feed(piece.text)
                     # The count settles when the answer starts: send the last one first.
                     await self._report_reasoning(count.due(now=bool(text)))
                     if text:
                         await self._push_llm_text(text)
-                    if piece.get("done"):
+                    if piece.done:
                         done = piece
             text = inline.flush()
         finally:
@@ -522,8 +530,8 @@ class OllamaChatLLMService(LLMService):
             data = {"type": "reasoning", "words": words}
             await self.push_frame(RTVIServerMessageFrame(data=data))
 
-    async def _report_usage(self, done: dict, model: str, window: int) -> None:
-        prompt, reply = done.get("prompt_eval_count") or 0, done.get("eval_count") or 0
+    async def _report_usage(self, usage: Usage, model: str, window: int) -> None:
+        prompt, reply = usage.prompt_tokens, usage.reply_tokens
         await self.start_llm_usage_metrics(
             LLMTokenUsage(
                 prompt_tokens=prompt, completion_tokens=reply, total_tokens=prompt + reply
@@ -531,14 +539,14 @@ class OllamaChatLLMService(LLMService):
         )
         logger.info(
             f"{self}: reply on {model} ({self.server or self.upstreams.first_server}), "
-            f"context {window}: {usage(done)}"
+            f"context {window}: {usage.detail}"
         )
         # The memory budget keeps the prompt below this; more means the estimate of
         # characters per token is off for this model or this conversation.
         if prompt > window - reply_room(window):
             logger.warning(
                 f"{self}: the prompt took {prompt} of {window} tokens of context, more "
-                "than the memory budget allows for; Ollama drops what does not fit"
+                "than the memory budget allows for; the server drops what does not fit"
             )
 
     def _classify_error(self, exception: Exception) -> ErrorCategory | None:

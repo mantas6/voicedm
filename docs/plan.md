@@ -89,10 +89,11 @@ transport.input()
   The default model is `base.en`; `small.en` is configurable if the CPU keeps up. The
   model is loaded once at startup. A session can pick Parakeet instead (see Speech
   recognition).
-- **LLM:** a small Pipecat LLM service of our own (`ollama_llm.py`) that streams from
-  the native `/api/chat` endpoint of the session's Ollama server, over the app's shared
-  `httpx` client. Pipecat's `OLLamaLLMService` uses the OpenAI-compatible endpoint,
-  which ignores a context size. Ollama keeps one loaded copy of a model with one
+- **LLM:** a small Pipecat LLM service of our own (`ChatLLMService` in `llm.py`) that
+  streams from the session's LLM server through its backend (see LLM backends under
+  OpenRouter); for an Ollama server, from the native `/api/chat` endpoint, over the
+  app's shared `httpx` client. Pipecat's `OLLamaLLMService` uses the OpenAI-compatible
+  endpoint, which ignores a context size. Ollama keeps one loaded copy of a model with one
   context size and reloads it (seconds to minutes) for a request that asks for another
   or for none, so every request of a call (turns, warm-up, summaries) sends the
   session's context size as `options.num_ctx`. Each of them also sends the session's
@@ -465,7 +466,7 @@ A call must never fail because of the setting:
   `think: false` for every model, but other versions may refuse it. A request
   refused with a 4xx whose message names the option (the model's quoted name aside)
   is sent once more without it, and the value is then left out for that model on that
-  server (`ThinkOption` in `ollama_llm.py`), for replies and summaries alike, so no
+  server (`ThinkOption` in `llm.py`), for replies and summaries alike, so no
   reply needs two requests. What was learnt is kept until the server stops, for later
   calls too. The page gets a notice (key `think`) in each call where a value is left
   out, as for other fallbacks. The refusal only says that the server does not take
@@ -501,7 +502,7 @@ A call must never fail because of the setting:
 
 The page shows how much a reply reasoned, never the reasoning itself. The LLM
 service counts the words of each reply's reasoning, from `message.thinking` and from
-what `InlineThinking` drops (`ReasoningCount` in `ollama_llm.py`; a word is a run
+what `InlineThinking` drops (`ReasoningCount` in `llm.py`; a word is a run
 without white space that has a letter or digit, so bullets and dashes do not count,
 and a word cut between pieces counts once). It sends the count as a server message
 `{"type": "reasoning", "words": n}`, pushed down the pipeline so it comes in order with
@@ -547,7 +548,7 @@ startup.
   error then explains.
 - A call's LLM requests, its warm-up and the summarising for memory all go to the
   session's server. Picking a model on another server mid-call moves the call there
-  from the next turn: an `OllamaServerFrame` queued ahead of the model change points
+  from the next turn: an `LLMServerFrame` queued ahead of the model change points
   the LLM service at the new server. Being a frame, it is applied in order with the
   turns, between two requests, like the model change itself.
 - Messages name the server ("the language model server (Ollama) at
@@ -679,41 +680,60 @@ model). Ollama servers are named by host and port, so an Ollama URL whose name w
   model, else the first server, whose "not available" message then explains).
 - Messages about OpenRouter name it "OpenRouter" (a constant beside `OLLAMA` and
   `CHATTERBOX` in `upstream.py`), whether or not other servers are configured.
-  `explain()` must say "model" for any LLM service, not only for Ollama.
 
 ### LLM backends
 
-`upstream.py` has a small backend interface, `LLMBackend`, with one backend object
-per server name. `Upstreams` keeps them in `backends` (name -> backend, in the
-configured order) and passes each call to the backend of the server named in it.
-The Ollama code is in `OllamaBackend`; phase 2 adds `OpenRouterBackend` beside it and
-hands it to `Upstreams(..., backends=[...])`. The voice server (Chatterbox) is not an
-LLM backend and stays in `Upstreams` as before.
+Built in phase 1. `upstream.py` has a small backend interface, `LLMBackend` (an
+abstract class), with one backend object per server name. `Upstreams` keeps them in
+`backends` (name -> backend, Ollama servers first, in the configured order) and
+passes each call to the backend of the server named in it: `Upstreams.backend(server)`
+(None is the first server; a name that is not configured is a `KeyError`, as before,
+since callers resolve a stored server first with `resolve_server`). The Ollama code
+is in `OllamaBackend`; phase 2 adds `OpenRouterBackend` beside it and hands it in with
+`Upstreams(ollama, chatterbox_url, client, tts_timeout, backends=[...])` (a name that
+is taken already is refused). The voice server (Chatterbox) is not an LLM backend and
+stays in `Upstreams` as before.
 
-- **Every backend has:** `list_models()` and `describe_models()` (the models the
-  model screen shows), `chat()` (a one-off request, for the summaries) and
-  `stream_chat()` (the call's replies), and `service(alone)`, how messages name it.
+- **Every backend has** `name` and `client` (the app's shared `httpx` client), and
+  implements `service(alone)` (how messages name it; `alone` when it is the only LLM
+  server), `list_models()` (names), `describe_models()` (what `/api/models` shows of
+  each), `chat(model, messages, limit, *, context_size, keep_alive, think)` (a one-off
+  request, for the summaries; the reply text without reasoning) and
+  `stream_chat(model, messages, *, context_size, keep_alive, think)` (the call's
+  replies, an async iterator of `ChatPiece`). A backend that has no use for
+  `context_size` or `keep_alive` ignores them.
 - **The reply stream** comes as `ChatPiece`s, the same from every backend: `text`
   (answer text), `reasoning` (reasoning text, only ever counted), `done` (the last
-  piece) and `usage` (on the last piece: `Usage` with `prompt_tokens`,
-  `reply_tokens` and `detail`, the backend's own text for the log). So the call's LLM
-  service (`ChatLLMService` in `llm.py`) and the summariser in `memory.py` are shared
-  by all backends. Leaving the iteration early closes the connection.
+  piece) and `usage` (on the last piece, when the server reports it: `Usage` with
+  `prompt_tokens`, `reply_tokens` and `detail`, the backend's own text for the log).
+  So the call's LLM service (`ChatLLMService` in `llm.py`) and the summariser
+  (`llm_summariser` in `memory.py`) are shared by all backends. Leaving the iteration
+  early closes the connection. Errors are `UpstreamError`s, as before.
 - **Capabilities** a backend may lack, each a constant in `upstream.py`: `HEALTH`
-  (the health check the page polls may ask it), `WARM_UP`, `UNLOAD`, `MEMORY` (which
-  models it has loaded, the memory they hold, and the "loaded" mark in the model
-  list) and `LOADED_CONTEXT` (the context size a model really got). A backend lists
-  the ones it has in `capabilities`; callers ask `Upstreams.can(server, capability)`
-  instead of checking a server's name. `Upstreams` does nothing for a backend that
-  lacks one: a warm-up succeeds at once, a release unloads nothing, the loaded
-  context is unknown, and the health check, `/api/memory` and "Unload all" leave the
-  server out. `OllamaBackend` has all five; `OpenRouterBackend` none.
+  (`ok()`: the health check the page polls may ask it), `WARM_UP` (`warm_up(model, *,
+  context_size, keep_alive)`), `UNLOAD` (`unload(model)` and `loaded_models()`),
+  `MEMORY` (`loaded_memory()`: the models it has loaded and the memory they hold, also
+  the "loaded" mark in its model list) and `LOADED_CONTEXT` (`loaded_context(model)`:
+  the context size a model really got). A backend lists the ones it has in its
+  `capabilities` (a frozenset); the base class's methods for them do nothing. Callers
+  ask `Upstreams.can(server, capability)` instead of checking a server's name, and
+  `Upstreams` itself does nothing for a backend that lacks one: `warm_up_model`
+  returns None (success) at once, `release` unloads nothing and returns True,
+  `loaded_context` gives None, and `ollama_health` (so `/api/health`), `memory_all`
+  (`/api/memory`) and `unload_all` ("Unload all") leave the server out.
+  `OllamaBackend` has all five; `OpenRouterBackend` none. The bot still sends the page
+  the warm-up messages under the key `ollama` for any LLM server, which then finish at
+  once; phase 2 decides whether to skip them (`Upstreams.can(server, WARM_UP)`).
 - **What a call learns about a model's reasoning option** (values a server refused,
   models seen reasoning) stays in `ThinkOption` (`llm.py`), kept per server and model,
-  so it covers OpenRouter models without change. The value sent is the backend's
-  business: `think` is None (nothing sent), a bool, and from phase 2 also an effort
-  level (a string). Whether an error is a refusal of the option is decided by
-  `think_refused()`; phase 2 extends it for OpenRouter's wording (check).
+  so it covers OpenRouter models without change. The value a backend gets is
+  `think`, of the type `Think` in `upstream.py` (None: nothing sent; a bool); phase 2
+  widens it to effort levels (strings), with `Dropped`'s key in `llm.py`, and
+  `think_option()` (the session's setting to the value) to the new settings. Whether
+  an error is a refusal of the option is decided by `think_refused()`, which knows
+  Ollama's wording; phase 2 extends it for OpenRouter's (check).
+- `explain()` says "model" for any service but the voice server, so it already
+  serves an OpenRouter service name.
 
 We keep our own client and do not use Pipecat's OpenRouter service: a call switches
 servers mid-call, and the summariser shares the client with the call.
@@ -1489,14 +1509,14 @@ src/voicedm/
   app.py                   FastAPI routes, static files
   bot.py                   Pipecat pipeline per call
   stt.py                   speech to text: shared Whisper, Parakeet loaded on first use
-  ollama_llm.py            the call's LLM service on Ollama's native streaming chat
+  llm.py                   the call's LLM service, streaming from the session's LLM server
   tts_chatterbox.py
   expressions.py           actions such as *laughs* to Chatterbox sound tags
   sound_tags.py            the instruction asking for sound tags, and their cleaning
   silence.py               the silence timer and the message it sends
   storage.py               SQLite access and migrations
   memory.py                prompt layout, summary folding
-  upstream.py              Ollama and Chatterbox listing, health, warm-up
+  upstream.py              LLM backends (Ollama) and Chatterbox: listing, health, warm-up
   host_memory.py           RAM of the machine and of voicedm, from /proc
   static/                  index.html, app.js, style.css
 scripts/call_client.py     headless test call against a running server

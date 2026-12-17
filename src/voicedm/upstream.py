@@ -1,4 +1,5 @@
-"""Access to the upstream services: Ollama and the Chatterbox TTS server."""
+"""Access to the upstream services: the LLM servers, each through a backend (Ollama's
+in ``OllamaBackend``), and the Chatterbox TTS server."""
 
 from __future__ import annotations
 
@@ -6,7 +7,9 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import AsyncIterator
+from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator, Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -133,20 +136,20 @@ def ollama_service(server: str) -> str:
 
 
 def explain(error: UpstreamError, service: str, what: str = "") -> str:
-    """A message for the page about a failed request to ``service`` (``OLLAMA``, an
-    ``ollama_service``, or ``CHATTERBOX``). ``what`` names the model or voice the
-    request was for."""
-    ollama = service.startswith(OLLAMA)
+    """A message for the page about a failed request to ``service`` (how a backend
+    names its LLM server, such as ``OLLAMA`` or an ``ollama_service``, or
+    ``CHATTERBOX``). ``what`` names the model or voice the request was for."""
+    llm = service != CHATTERBOX
     if error.kind == "unreachable":
         return f"Cannot reach {service}."
     if error.kind == "empty":
-        listed = "no models are installed" if ollama else "no voices are offered"
+        listed = "no models are installed" if llm else "no voices are offered"
         return f"On {service}, {listed}."
     if error.kind == "timeout":
         return f"{service[0].upper()}{service[1:]} did not answer in time."
     if error.kind == "status":
         if error.status == 404 and what:
-            kind = "model" if ollama else "voice"
+            kind = "model" if llm else "voice"
             return f"The {kind} “{what}” is not available on {service}. Pick another in Settings."
         detail = f": {error.detail}" if error.detail else ""
         return f"{service[0].upper()}{service[1:]} returned an error (HTTP {error.status}){detail}"
@@ -155,13 +158,341 @@ def explain(error: UpstreamError, service: str, what: str = "") -> str:
     return f"{service[0].upper()}{service[1:]} sent an answer that could not be used."
 
 
+def http_failure(method: str, url: str, e: httpx.HTTPError) -> UpstreamError:
+    """The ``UpstreamError`` for an ``httpx`` error of a request."""
+    if isinstance(e, httpx.HTTPStatusError):
+        status, detail = e.response.status_code, error_detail(e.response)
+        return UpstreamError(f"{method} {url}: HTTP {status}: {detail}", "status", status, detail)
+    if isinstance(e, httpx.TransportError):
+        kind = "timeout" if isinstance(e, httpx.TimeoutException) else "unreachable"
+        return UpstreamError(f"{method} {url}: {e!r}", kind)
+    return UpstreamError(f"{method} {url}: {e!r}")
+
+
+async def request_json(
+    client: httpx.AsyncClient, method: str, url: str, limit: float, **kwargs: Any
+) -> Any:
+    """Send a request and return its JSON body (None for another kind of body),
+    raising ``UpstreamError`` on failure. ``limit`` bounds the whole request, in
+    seconds."""
+    # httpx timeouts apply per phase; asyncio.timeout bounds the whole request.
+    try:
+        async with asyncio.timeout(limit):
+            response = await client.request(method, url, timeout=limit, **kwargs)
+            response.raise_for_status()
+    except TimeoutError as e:
+        raise UpstreamError(f"{method} {url}: timed out after {limit:g}s", "timeout") from e
+    except httpx.HTTPError as e:
+        raise http_failure(method, url, e) from e
+    if response.headers.get("content-type", "").startswith("application/json"):
+        try:
+            return response.json()
+        except ValueError as e:
+            raise UpstreamError(f"{method} {url}: invalid JSON: {e}") from e
+    return None
+
+
+async def reachable(client: httpx.AsyncClient, url: str, **kwargs: Any) -> bool:
+    """Whether a GET of ``url`` succeeds within ``HEALTH_TIMEOUT``."""
+    timeout = HEALTH_TIMEOUT
+    try:
+        async with asyncio.timeout(timeout):
+            response = await client.get(url, timeout=timeout, **kwargs)
+    except (httpx.HTTPError, TimeoutError):
+        return False
+    return response.is_success
+
+
+# The value sent for a session's reasoning setting: None (nothing sent, the model
+# does as it does by default) or whether to reason. See ``think_option``.
+Think = bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class Usage:
+    """The token counts of a finished request, as its backend reports them, and the
+    backend's own line about it for the log (``detail``)."""
+
+    prompt_tokens: int
+    reply_tokens: int
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChatPiece:
+    """One piece of a streamed reply, the same from every backend: answer ``text``,
+    ``reasoning`` text (never spoken or kept, only counted), and on the last piece
+    ``done`` with the ``usage``, when the backend reports it."""
+
+    text: str = ""
+    reasoning: str = ""
+    done: bool = False
+    usage: Usage | None = None
+
+
+# What an LLM backend may be able to do besides listing models and chatting. A
+# backend lists the ones it has in ``capabilities``; callers ask ``Upstreams.can``
+# rather than checking which kind of server it is, and ``Upstreams`` does nothing for
+# a backend that lacks one.
+HEALTH = "health"  # the health check the page polls may ask it
+WARM_UP = "warm_up"  # loads a model before the first request needs it
+UNLOAD = "unload"  # unloads a model, and lists the ones it has loaded for that
+MEMORY = "memory"  # tells which models it has loaded and the memory they hold
+LOADED_CONTEXT = "loaded_context"  # tells the context size a model really got
+
+
+class LLMBackend(ABC):
+    """One LLM server, under its ``name``: what ``Upstreams`` passes the calls for
+    that server to.
+
+    Every backend lists its models and chats; what else it can do is in
+    ``capabilities``. The methods for the others do nothing here, and ``Upstreams``
+    does not call them for a backend that lacks them.
+    """
+
+    capabilities: frozenset[str] = frozenset()
+
+    def __init__(self, name: str, client: httpx.AsyncClient) -> None:
+        self.name = name
+        self.client = client
+
+    @abstractmethod
+    def service(self, alone: bool) -> str:
+        """How messages name this server; ``alone`` when it is the only LLM server."""
+
+    async def ok(self) -> bool:
+        """Whether the server answers (``HEALTH``)."""
+        return True
+
+    @abstractmethod
+    async def list_models(self) -> list[str]:
+        """The names of the models it offers, in its order."""
+
+    @abstractmethod
+    async def describe_models(self) -> list[dict[str, Any]]:
+        """The models it offers, with what helps to choose one (for ``/api/models``)."""
+
+    @abstractmethod
+    async def chat(
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        limit: float,
+        *,
+        context_size: int,
+        keep_alive: int,
+        think: Think,
+    ) -> str:
+        """A one-off chat request, not streamed; the reply text without reasoning.
+        ``limit`` bounds the whole request, in seconds."""
+
+    @abstractmethod
+    def stream_chat(
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        *,
+        context_size: int,
+        keep_alive: int,
+        think: Think,
+    ) -> AsyncIterator[ChatPiece]:
+        """A streamed chat request, piece by piece. Raises ``UpstreamError`` on
+        failure, also for an error reported in the middle of the answer. Leaving the
+        iteration early closes the connection, which stops the generation."""
+
+    async def warm_up(self, model: str, *, context_size: int, keep_alive: int) -> None:
+        """Load ``model`` before the first request needs it (``WARM_UP``)."""
+        return None
+
+    async def unload(self, model: str) -> None:
+        """Unload ``model`` now (``UNLOAD``)."""
+        return None
+
+    async def loaded_models(self) -> list[str]:
+        """The models it has loaded (``UNLOAD``)."""
+        return []
+
+    async def loaded_memory(self) -> list[dict[str, Any]]:
+        """The models it has loaded and the memory they hold (``MEMORY``)."""
+        return []
+
+    async def loaded_context(self, model: str) -> int | None:
+        """The context size ``model`` was loaded with (``LOADED_CONTEXT``)."""
+        return None
+
+
+class OllamaBackend(LLMBackend):
+    """An Ollama server at ``url``, through its native API."""
+
+    capabilities = frozenset({HEALTH, WARM_UP, UNLOAD, MEMORY, LOADED_CONTEXT})
+
+    def __init__(self, name: str, url: str, client: httpx.AsyncClient) -> None:
+        super().__init__(name, client)
+        self.url = url.rstrip("/")
+
+    def service(self, alone: bool) -> str:
+        """Plain "Ollama" while it is the only server, so a single-server setup reads
+        as it always did."""
+        return OLLAMA if alone else ollama_service(self.name)
+
+    async def ok(self) -> bool:
+        return await reachable(self.client, f"{self.url}/api/tags")
+
+    async def installed_models(self) -> list[dict[str, Any]]:
+        """The models installed (``/api/tags``), in the order Ollama lists them, each
+        as ``_installed_model`` gives it."""
+        url = f"{self.url}/api/tags"
+        body = await request_json(self.client, "GET", url, LIST_TIMEOUT)
+        try:
+            return [_installed_model(m) for m in body["models"]]
+        except (TypeError, KeyError, AttributeError) as e:
+            raise UpstreamError(f"unexpected /api/tags response: {e!r}") from e
+
+    async def list_models(self) -> list[str]:
+        return [m["name"] for m in await self.installed_models()]
+
+    async def describe_models(self) -> list[dict[str, Any]]:
+        """The installed models (see ``_installed_model``), each with ``loaded``:
+        whether the server has it in memory now (``/api/ps``). Both lists are asked
+        for at the same time. When the loaded models cannot be had, none is marked;
+        the listing still stands."""
+
+        async def loaded() -> set[str]:
+            try:
+                return {m["name"] for m in await self.loaded_memory()}
+            except UpstreamError as e:
+                logger.info(f"Not marking the loaded models of {self.name}: {e}")
+                return set()
+
+        models, names = await asyncio.gather(self.installed_models(), loaded())
+        return [{**m, "loaded": m["name"] in names} for m in models]
+
+    async def chat(
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        limit: float,
+        *,
+        context_size: int,
+        keep_alive: int,
+        think: Think,
+    ) -> str:
+        """Any reasoning comes apart from the text (``message.thinking``) and is
+        dropped."""
+        url = f"{self.url}/api/chat"
+        body = ollama_body(
+            model, context_size, keep_alive, think=think, messages=messages, stream=False
+        )
+        reply = await request_json(self.client, "POST", url, limit, json=body)
+        try:
+            content = reply["message"]["content"]
+        except (TypeError, KeyError) as e:
+            raise UpstreamError(f"unexpected /api/chat response: {e!r}") from e
+        if not isinstance(content, str):
+            raise UpstreamError("unexpected /api/chat response: content is not text")
+        logger.info(f"Ollama chat on {model} ({self.name}): {usage(reply)}")
+        return content
+
+    async def stream_chat(
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        *,
+        context_size: int,
+        keep_alive: int,
+        think: Think,
+    ) -> AsyncIterator[ChatPiece]:
+        """Each line Ollama sends as a piece: ``message.content`` is the text,
+        ``message.thinking`` the reasoning, and the last line has ``done`` and the
+        token counts."""
+        url = f"{self.url}/api/chat"
+        body = ollama_body(
+            model, context_size, keep_alive, think=think, messages=messages, stream=True
+        )
+        try:
+            async with self.client.stream(
+                "POST", url, json=body, timeout=OLLAMA_CHAT_TIMEOUT
+            ) as response:
+                if response.is_error:
+                    await response.aread()
+                    response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if line.strip():
+                        yield _ollama_piece(_chat_piece(url, line))
+        except httpx.HTTPError as e:
+            raise http_failure("POST", url, e) from e
+
+    async def warm_up(self, model: str, *, context_size: int, keep_alive: int) -> None:
+        """A generate request without a prompt only loads the model, and leaves the
+        cache of a model already loaded with that size alone.
+
+        It sends no ``think``: nothing is written, so it would change nothing, and
+        asking a model Ollama does not list as able to reason to would get the
+        warm-up refused."""
+        url = f"{self.url}/api/generate"
+        body = ollama_body(model, context_size, keep_alive, think=None, stream=False)
+        started = time.monotonic()
+        await request_json(self.client, "POST", url, OLLAMA_WARMUP_TIMEOUT, json=body)
+        # Ollama reports no load time for a request without a prompt.
+        logger.info(
+            f"Ollama warm-up of {model} ({self.name}), context "
+            f"{context_size}: ready in {time.monotonic() - started:.1f}s"
+        )
+
+    async def loaded_context(self, model: str) -> int | None:
+        """From Ollama's list of loaded models (``/api/ps``); None if it is not loaded
+        or cannot be asked. It can be smaller than asked for: Ollama gives a model no
+        more than it was made for."""
+        url = f"{self.url}/api/ps"
+        try:
+            body = await request_json(self.client, "GET", url, LIST_TIMEOUT)
+            for entry in body["models"]:
+                if model in (entry.get("name"), entry.get("model")):
+                    size = entry.get("context_length")
+                    return size if isinstance(size, int) and size > 0 else None
+        except (UpstreamError, TypeError, KeyError) as e:
+            logger.info(f"Cannot tell the context size {model} was loaded with: {e!r}")
+        return None
+
+    async def loaded_models(self) -> list[str]:
+        """The models loaded (``/api/ps``)."""
+        url = f"{self.url}/api/ps"
+        body = await request_json(self.client, "GET", url, LIST_TIMEOUT)
+        try:
+            return [entry.get("name") or entry["model"] for entry in body["models"]]
+        except (TypeError, KeyError, AttributeError) as e:
+            raise UpstreamError(f"unexpected /api/ps response: {e!r}") from e
+
+    async def loaded_memory(self) -> list[dict[str, Any]]:
+        """What is loaded (``/api/ps``): each model's name, the memory it holds
+        (``size``, bytes) and how much of it is graphics memory (``vram``), its
+        context size and the seconds until it is unloaded (``expires_in``: -1 for no
+        limit). A value Ollama does not report is None."""
+        url = f"{self.url}/api/ps"
+        body = await request_json(self.client, "GET", url, HEALTH_TIMEOUT)
+        now = datetime.now(UTC)
+        try:
+            return [_loaded_model(entry, now) for entry in body["models"]]
+        except (TypeError, KeyError, AttributeError) as e:
+            raise UpstreamError(f"unexpected /api/ps response: {e!r}") from e
+
+    async def unload(self, model: str) -> None:
+        """A generate request without a prompt and with no time to keep the model
+        does only that; it loads nothing that is not loaded."""
+        url = f"{self.url}/api/generate"
+        body = {"model": model, "keep_alive": 0, "stream": False}
+        await request_json(self.client, "POST", url, OLLAMA_UNLOAD_TIMEOUT, json=body)
+        logger.info(f"Ollama unloaded {model} ({self.name})")
+
+
 class Upstreams:
-    """Thin client for the Ollama servers and Chatterbox over one shared
+    """Thin client for the LLM servers and Chatterbox over one shared
     ``httpx.AsyncClient``.
 
     ``ollama`` maps each Ollama server's name (see ``config.server_name``) to its base
-    URL, in the configured order. Methods for one Ollama server take its name; None
-    means the first one.
+    URL, in the configured order; ``backends`` are any other LLM servers, after them.
+    Each server has its backend in ``self.backends``, by name. Methods for one LLM
+    server take its name and pass the call to its backend; None means the first one.
     """
 
     def __init__(
@@ -170,79 +501,54 @@ class Upstreams:
         chatterbox_url: str,
         client: httpx.AsyncClient,
         tts_timeout: float = 120.0,
+        *,
+        backends: Iterable[LLMBackend] = (),
     ) -> None:
         if not ollama:
             raise ValueError("at least one Ollama server is needed")
-        self.ollama = {name: url.rstrip("/") for name, url in ollama.items()}
+        self.backends: dict[str, LLMBackend] = {
+            name: OllamaBackend(name, url, client) for name, url in ollama.items()
+        }
+        for backend in backends:
+            if backend.name in self.backends:
+                raise ValueError(f"two LLM servers are called {backend.name!r}")
+            self.backends[backend.name] = backend
         self.chatterbox_url = chatterbox_url.rstrip("/")
         self.client = client
         self.tts_timeout = tts_timeout
 
     @property
     def first_server(self) -> str:
-        return next(iter(self.ollama))
+        return next(iter(self.backends))
 
-    def ollama_url(self, server: str | None = None) -> str:
-        return self.ollama[server or self.first_server]
+    def backend(self, server: str | None = None) -> LLMBackend:
+        """The backend of LLM server ``server`` (None: the first one). A name that
+        is not configured is a ``KeyError``: callers resolve a stored server first
+        (see ``resolve_server``)."""
+        return self.backends[server or self.first_server]
+
+    def can(self, server: str | None, capability: str) -> bool:
+        """Whether LLM server ``server`` has ``capability`` (such as ``WARM_UP``)."""
+        return capability in self.backend(server).capabilities
+
+    def _with(self, capability: str) -> list[str]:
+        """The names of the LLM servers that have ``capability``, in order."""
+        return [name for name, b in self.backends.items() if capability in b.capabilities]
 
     def service(self, server: str | None = None) -> str:
-        """How messages name an Ollama server: as plain "Ollama" while there is only
-        one, so a single-server setup reads as it always did."""
-        if len(self.ollama) == 1:
-            return OLLAMA
-        return ollama_service(server or self.first_server)
-
-    @staticmethod
-    def _failed(method: str, url: str, e: httpx.HTTPError) -> UpstreamError:
-        """The ``UpstreamError`` for an ``httpx`` error of a request."""
-        if isinstance(e, httpx.HTTPStatusError):
-            status, detail = e.response.status_code, error_detail(e.response)
-            return UpstreamError(
-                f"{method} {url}: HTTP {status}: {detail}", "status", status, detail
-            )
-        if isinstance(e, httpx.TransportError):
-            kind = "timeout" if isinstance(e, httpx.TimeoutException) else "unreachable"
-            return UpstreamError(f"{method} {url}: {e!r}", kind)
-        return UpstreamError(f"{method} {url}: {e!r}")
-
-    async def _request(self, method: str, url: str, limit: float, **kwargs: Any) -> Any:
-        """Send a request and return its JSON body, raising ``UpstreamError`` on failure."""
-        # httpx timeouts apply per phase; asyncio.timeout bounds the whole request.
-        try:
-            async with asyncio.timeout(limit):
-                response = await self.client.request(method, url, timeout=limit, **kwargs)
-                response.raise_for_status()
-        except TimeoutError as e:
-            raise UpstreamError(f"{method} {url}: timed out after {limit:g}s", "timeout") from e
-        except httpx.HTTPError as e:
-            raise self._failed(method, url, e) from e
-        if response.headers.get("content-type", "").startswith("application/json"):
-            try:
-                return response.json()
-            except ValueError as e:
-                raise UpstreamError(f"{method} {url}: invalid JSON: {e}") from e
-        return None
-
-    async def _reachable(self, url: str, **kwargs: Any) -> bool:
-        timeout = HEALTH_TIMEOUT
-        try:
-            async with asyncio.timeout(timeout):
-                response = await self.client.get(url, timeout=timeout, **kwargs)
-        except (httpx.HTTPError, TimeoutError):
-            return False
-        return response.is_success
-
-    async def ollama_ok(self, server: str | None = None) -> bool:
-        return await self._reachable(f"{self.ollama_url(server)}/api/tags")
+        """How messages name an LLM server."""
+        return self.backend(server).service(alone=len(self.backends) == 1)
 
     async def chatterbox_ok(self) -> bool:
         url = f"{self.chatterbox_url}/v1/audio/voices"
-        return await self._reachable(url, headers=NO_KEEP_ALIVE)
+        return await reachable(self.client, url, headers=NO_KEEP_ALIVE)
 
     async def ollama_health(self) -> dict[str, bool]:
-        """Whether each Ollama server answers, by name."""
-        answers = await asyncio.gather(*(self.ollama_ok(name) for name in self.ollama))
-        return dict(zip(self.ollama, answers, strict=True))
+        """Whether each LLM server the health check may ask (``HEALTH``: the Ollama
+        servers) answers, by name."""
+        names = self._with(HEALTH)
+        answers = await asyncio.gather(*(self.backends[name].ok() for name in names))
+        return dict(zip(names, answers, strict=True))
 
     async def health(
         self, chatterbox: bool = False
@@ -262,41 +568,19 @@ class Upstreams:
         servers, voice = await asyncio.gather(self.ollama_health(), self.chatterbox_ok())
         return {"ollama": any(servers.values()), "chatterbox": voice}, servers
 
-    async def installed_models(self, server: str | None = None) -> list[dict[str, Any]]:
-        """The models installed on one Ollama server (``/api/tags``), in the order it
-        lists them, each as ``_installed_model`` gives it."""
-        url = f"{self.ollama_url(server)}/api/tags"
-        body = await self._request("GET", url, LIST_TIMEOUT)
-        try:
-            return [_installed_model(m) for m in body["models"]]
-        except (TypeError, KeyError, AttributeError) as e:
-            raise UpstreamError(f"unexpected /api/tags response: {e!r}") from e
-
     async def list_models(self, server: str | None = None) -> list[str]:
-        """The names of the models installed on one Ollama server, in the order it
-        lists them."""
-        return [m["name"] for m in await self.installed_models(server)]
+        """The names of the models one LLM server offers, in the order it lists them."""
+        return await self.backend(server).list_models()
 
     async def describe_models(self, server: str | None = None) -> list[dict[str, Any]]:
-        """The models installed on one Ollama server with what helps to choose one
-        (see ``_installed_model``), each with ``loaded``: whether the server has it in
-        memory now (``/api/ps``). Both lists are asked for at the same time. When the
-        loaded models cannot be had, none is marked; the listing still stands."""
-
-        async def loaded() -> set[str]:
-            try:
-                return {m["name"] for m in await self.loaded_memory(server)}
-            except UpstreamError as e:
-                logger.info(f"Not marking the loaded models of {server}: {e}")
-                return set()
-
-        models, names = await asyncio.gather(self.installed_models(server), loaded())
-        return [{**m, "loaded": m["name"] in names} for m in models]
+        """The models one LLM server offers with what helps to choose one; for an
+        Ollama server see ``OllamaBackend.describe_models``."""
+        return await self.backend(server).describe_models()
 
     async def list_all_models(
         self, *, details: bool = False
     ) -> dict[str, list[str] | list[dict[str, Any]] | UpstreamError]:
-        """Each Ollama server's models, by name in the configured order, or why they
+        """Each LLM server's models, by name in the configured order, or why they
         could not be listed. The servers are asked at the same time, and one that is
         down does not hide the others. Each model is its name, or with ``details`` as
         ``describe_models`` gives it."""
@@ -309,8 +593,8 @@ class Upstreams:
                 logger.warning(f"Listing the models of {name} failed: {e}")
                 return e
 
-        listings = await asyncio.gather(*(one(name) for name in self.ollama))
-        return dict(zip(self.ollama, listings, strict=True))
+        listings = await asyncio.gather(*(one(name) for name in self.backends))
+        return dict(zip(self.backends, listings, strict=True))
 
     async def resolve_server(self, model: str, stored: str | None) -> str:
         """The server a session's ``model`` runs on: the ``stored`` one while it is
@@ -320,9 +604,9 @@ class Upstreams:
         Sessions from before several servers could be configured have none stored,
         and a stored server can have been removed from the configuration since.
         """
-        if stored in self.ollama:
+        if stored in self.backends:
             return stored
-        if len(self.ollama) > 1:
+        if len(self.backends) > 1:
             for name, models in (await self.list_all_models()).items():
                 if isinstance(models, list) and model in models:
                     return name
@@ -331,7 +615,7 @@ class Upstreams:
     async def list_voices(self) -> list[str]:
         """Voices offered by the Chatterbox server."""
         url = f"{self.chatterbox_url}/v1/audio/voices"
-        body = await self._request("GET", url, LIST_TIMEOUT, headers=NO_KEEP_ALIVE)
+        body = await request_json(self.client, "GET", url, LIST_TIMEOUT, headers=NO_KEEP_ALIVE)
         try:
             voices = body["voices"]
             return [v if isinstance(v, str) else v["name"] for v in voices]
@@ -346,17 +630,17 @@ class Upstreams:
         found when the model is used. With a single server nothing needs asking.
         Without ``preferred``: the first model of the first server that answers.
         """
-        if preferred and len(self.ollama) == 1:
+        if preferred and len(self.backends) == 1:
             return preferred, self.first_server
         listings = await self.list_all_models()
-        reachable = {name: m for name, m in listings.items() if isinstance(m, list)}
+        answered = {name: m for name, m in listings.items() if isinstance(m, list)}
         if preferred:
-            found = (name for name, models in reachable.items() if preferred in models)
+            found = (name for name, models in answered.items() if preferred in models)
             return preferred, next(found, None)
-        for name, models in reachable.items():
+        for name, models in answered.items():
             if models:
                 return models[0], name
-        if reachable:
+        if answered:
             raise UpstreamError("Ollama has no models installed", "empty")
         raise next(iter(listings.values()))  # no server answered: why the first did not
 
@@ -378,29 +662,19 @@ class Upstreams:
         *,
         context_size: int,
         keep_alive: int,
-        think: bool | None,
+        think: Think,
     ) -> str:
-        """A one-off chat completion on Ollama's native API, not streamed; the reply text.
+        """A one-off chat request to LLM server ``server``, not streamed; the reply
+        text, without any reasoning.
 
         Used for side requests such as summarisation, apart from the call's own LLM.
-        ``limit`` bounds the whole request, in seconds. Any reasoning comes apart from
-        the text (``message.thinking``) and is dropped.
+        ``limit`` bounds the whole request, in seconds.
         """
-        url = f"{self.ollama_url(server)}/api/chat"
-        body = ollama_body(
-            model, context_size, keep_alive, think=think, messages=messages, stream=False
+        return await self.backend(server).chat(
+            model, messages, limit, context_size=context_size, keep_alive=keep_alive, think=think
         )
-        reply = await self._request("POST", url, limit, json=body)
-        try:
-            content = reply["message"]["content"]
-        except (TypeError, KeyError) as e:
-            raise UpstreamError(f"unexpected /api/chat response: {e!r}") from e
-        if not isinstance(content, str):
-            raise UpstreamError("unexpected /api/chat response: content is not text")
-        logger.info(f"Ollama chat on {model} ({server or self.first_server}): {usage(reply)}")
-        return content
 
-    async def stream_chat(
+    def stream_chat(
         self,
         model: str,
         messages: list[dict[str, str]],
@@ -408,67 +682,38 @@ class Upstreams:
         *,
         context_size: int,
         keep_alive: int,
-        think: bool | None,
-    ) -> AsyncIterator[dict]:
-        """A streamed chat completion on Ollama's native API: each piece of the answer
-        as Ollama sends it (``message.content``, ``message.thinking``; the last one has
-        ``done`` and the token counts). Raises ``UpstreamError`` on failure, also for
-        an error Ollama reports in the middle of the answer.
+        think: Think,
+    ) -> AsyncIterator[ChatPiece]:
+        """A streamed chat request to LLM server ``server``: the answer piece by piece
+        (see ``ChatPiece``). Raises ``UpstreamError`` on failure, also for an error
+        the server reports in the middle of the answer.
 
         Leaving the iteration early (an interruption) closes the connection, which
-        makes Ollama stop generating.
+        makes the server stop generating.
         """
-        url = f"{self.ollama_url(server)}/api/chat"
-        body = ollama_body(
-            model, context_size, keep_alive, think=think, messages=messages, stream=True
-        )
-        try:
-            async with self.client.stream(
-                "POST", url, json=body, timeout=OLLAMA_CHAT_TIMEOUT
-            ) as response:
-                if response.is_error:
-                    await response.aread()
-                    response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if line.strip():
-                        yield _chat_piece(url, line)
-        except httpx.HTTPError as e:
-            raise self._failed("POST", url, e) from e
-
-    async def warm_up_ollama(
-        self, model: str, server: str | None, *, context_size: int, keep_alive: int
-    ) -> None:
-        """Load ``model`` into memory with ``context_size`` for ``keep_alive``: a
-        generate request without a prompt does only that, and leaves the cache of a
-        model already loaded with that size alone.
-
-        It sends no ``think``: nothing is written, so it would change nothing, and
-        asking a model Ollama does not list as able to reason to would get the
-        warm-up refused."""
-        url = f"{self.ollama_url(server)}/api/generate"
-        body = ollama_body(model, context_size, keep_alive, think=None, stream=False)
-        started = time.monotonic()
-        await self._request("POST", url, OLLAMA_WARMUP_TIMEOUT, json=body)
-        # Ollama reports no load time for a request without a prompt.
-        logger.info(
-            f"Ollama warm-up of {model} ({server or self.first_server}), context "
-            f"{context_size}: ready in {time.monotonic() - started:.1f}s"
+        return self.backend(server).stream_chat(
+            model, messages, context_size=context_size, keep_alive=keep_alive, think=think
         )
 
     async def warm_up_chatterbox(self, voice: str) -> None:
         """Synthesize one word so a stopped TTS server starts and loads its model."""
         url = f"{self.chatterbox_url}/v1/audio/speech"
         body = {"model": "chatterbox", "input": WARMUP_TEXT, "voice": voice}
-        await self._request("POST", url, self.tts_timeout, json=body, headers=NO_KEEP_ALIVE)
+        await request_json(
+            self.client, "POST", url, self.tts_timeout, json=body, headers=NO_KEEP_ALIVE
+        )
 
     async def warm_up_model(
         self, model: str, server: str | None, *, context_size: int, keep_alive: int
     ) -> str | None:
-        """Load ``model`` on Ollama server ``server`` with ``context_size`` for
-        ``keep_alive``. None if it answered, else a message saying why not."""
+        """Load ``model`` on LLM server ``server`` with ``context_size`` for
+        ``keep_alive``. None if it answered (or there is nothing to load: a server
+        without ``WARM_UP``), else a message saying why not."""
+        if not self.can(server, WARM_UP):
+            return None
         try:
-            await self.warm_up_ollama(
-                model, server, context_size=context_size, keep_alive=keep_alive
+            await self.backend(server).warm_up(
+                model, context_size=context_size, keep_alive=keep_alive
             )
         except UpstreamError as e:
             logger.warning(f"Warm-up of {model} on {server or self.first_server} failed: {e}")
@@ -485,88 +730,52 @@ class Upstreams:
         return None
 
     async def loaded_context(self, model: str, server: str | None) -> int | None:
-        """The context size Ollama loaded ``model`` with, from its list of loaded
-        models (``/api/ps``); None if it is not loaded or cannot be asked.
-
-        It can be smaller than asked for: Ollama gives a model no more than it was
-        made for.
-        """
-        url = f"{self.ollama_url(server)}/api/ps"
-        try:
-            body = await self._request("GET", url, LIST_TIMEOUT)
-            for entry in body["models"]:
-                if model in (entry.get("name"), entry.get("model")):
-                    size = entry.get("context_length")
-                    return size if isinstance(size, int) and size > 0 else None
-        except (UpstreamError, TypeError, KeyError) as e:
-            logger.info(f"Cannot tell the context size {model} was loaded with: {e!r}")
-        return None
-
-    async def loaded_models(self, server: str | None) -> list[str]:
-        """The models Ollama server ``server`` has loaded (``/api/ps``)."""
-        url = f"{self.ollama_url(server)}/api/ps"
-        body = await self._request("GET", url, LIST_TIMEOUT)
-        try:
-            return [entry.get("name") or entry["model"] for entry in body["models"]]
-        except (TypeError, KeyError, AttributeError) as e:
-            raise UpstreamError(f"unexpected /api/ps response: {e!r}") from e
-
-    async def loaded_memory(self, server: str | None) -> list[dict[str, Any]]:
-        """What Ollama server ``server`` has loaded (``/api/ps``): each model's name,
-        the memory it holds (``size``, bytes) and how much of it is graphics memory
-        (``vram``), its context size and the seconds until it is unloaded
-        (``expires_in``: -1 for no limit). A value Ollama does not report is None."""
-        url = f"{self.ollama_url(server)}/api/ps"
-        body = await self._request("GET", url, HEALTH_TIMEOUT)
-        now = datetime.now(UTC)
-        try:
-            return [_loaded_model(entry, now) for entry in body["models"]]
-        except (TypeError, KeyError, AttributeError) as e:
-            raise UpstreamError(f"unexpected /api/ps response: {e!r}") from e
+        """The context size LLM server ``server`` loaded ``model`` with; None if it
+        is not loaded, cannot be asked or does not tell (no ``LOADED_CONTEXT``)."""
+        if not self.can(server, LOADED_CONTEXT):
+            return None
+        return await self.backend(server).loaded_context(model)
 
     async def memory_all(self) -> dict[str, list[dict[str, Any]] | UpstreamError]:
-        """Each Ollama server's loaded models (``loaded_memory``), by name in the
-        configured order, or why they could not be had. The servers are asked at the
-        same time, with a short timeout, and one that is down hides none of the others."""
+        """The loaded models of each LLM server that tells them (``MEMORY``; see
+        ``OllamaBackend.loaded_memory``), by name in the configured order, or why
+        they could not be had. The servers are asked at the same time, with a short
+        timeout, and one that is down hides none of the others."""
 
         async def one(name: str) -> list[dict[str, Any]] | UpstreamError:
             try:
-                return await self.loaded_memory(name)
+                return await self.backends[name].loaded_memory()
             except UpstreamError as e:
                 logger.info(f"Listing the loaded models of {name} failed: {e}")
                 return e
 
-        answers = await asyncio.gather(*(one(name) for name in self.ollama))
-        return dict(zip(self.ollama, answers, strict=True))
-
-    async def unload(self, model: str, server: str | None) -> None:
-        """Unload ``model`` from Ollama server ``server`` now. A generate request
-        without a prompt and with no time to keep the model does only that; it loads
-        nothing that is not loaded."""
-        url = f"{self.ollama_url(server)}/api/generate"
-        body = {"model": model, "keep_alive": 0, "stream": False}
-        await self._request("POST", url, OLLAMA_UNLOAD_TIMEOUT, json=body)
-        logger.info(f"Ollama unloaded {model} ({server or self.first_server})")
+        names = self._with(MEMORY)
+        answers = await asyncio.gather(*(one(name) for name in names))
+        return dict(zip(names, answers, strict=True))
 
     async def release(self, model: str, server: str | None) -> bool:
         """Unload ``model`` from ``server`` when a session leaves it; whether that
-        worked. A failure is only logged: it must not stop the switch."""
+        worked (a server without ``UNLOAD`` has nothing to unload). A failure is only
+        logged: it must not stop the switch."""
+        if not self.can(server, UNLOAD):
+            return True
         try:
-            await self.unload(model, server)
+            await self.backend(server).unload(model)
         except UpstreamError as e:
             logger.warning(f"Unloading {model} from {server or self.first_server} failed: {e}")
             return False
         return True
 
     async def unload_all(self) -> dict[str, tuple[list[str], UpstreamError | None]]:
-        """Unload every model each Ollama server has loaded, whoever loaded it. By
-        server name, in the configured order: the models unloaded, and why not all
-        of them could be (or the list could not be had), if so. The servers are asked
-        at the same time."""
+        """Unload every model each LLM server that can (``UNLOAD``) has loaded,
+        whoever loaded it. By server name, in the configured order: the models
+        unloaded, and why not all of them could be (or the list could not be had), if
+        so. The servers are asked at the same time."""
 
         async def one(name: str) -> tuple[list[str], UpstreamError | None]:
+            backend = self.backends[name]
             try:
-                loaded = await self.loaded_models(name)
+                loaded = await backend.loaded_models()
             except UpstreamError as e:
                 logger.warning(f"Listing the loaded models of {name} failed: {e}")
                 return [], e
@@ -574,24 +783,25 @@ class Upstreams:
             failed: UpstreamError | None = None
             for model in loaded:
                 try:
-                    await self.unload(model, name)
+                    await backend.unload(model)
                     unloaded.append(model)
                 except UpstreamError as e:
                     logger.warning(f"Unloading {model} from {name} failed: {e}")
                     failed = failed or e
             return unloaded, failed
 
-        results = await asyncio.gather(*(one(name) for name in self.ollama))
-        return dict(zip(self.ollama, results, strict=True))
+        names = self._with(UNLOAD)
+        results = await asyncio.gather(*(one(name) for name in names))
+        return dict(zip(names, results, strict=True))
 
     async def check_model(self, model: str, server: str | None) -> str | None:
-        """Whether ``model`` is installed on Ollama server ``server`` or, without one,
-        on any of them. A message saying it is not, or None.
+        """Whether ``model`` is offered on LLM server ``server`` or, without one, on
+        any of them. A message saying it is not, or None.
 
         A server that cannot be asked right now does not block the change: it is only
         checked when it answers.
         """
-        names = [server] if server else list(self.ollama)
+        names = [server] if server else list(self.backends)
         answered = True
         for name in names:
             try:
@@ -602,7 +812,7 @@ class Upstreams:
                 answered = False
         if not answered:
             return None
-        where = "Ollama" if len(self.ollama) == 1 else (server or "any Ollama server")
+        where = "Ollama" if len(self.backends) == 1 else (server or "any Ollama server")
         return f"The model “{model}” is not available on {where}."
 
     async def check_voice(self, voice: str) -> str | None:
@@ -679,6 +889,23 @@ def _loaded_model(entry: dict, now: datetime) -> dict[str, Any]:
         "context": _count(entry.get("context_length")),
         "expires_in": expires_in,
     }
+
+
+def _ollama_piece(piece: dict) -> ChatPiece:
+    """A line of a streamed ``/api/chat`` answer as a ``ChatPiece``; the last one
+    carries the token counts and times."""
+    message = piece.get("message") or {}
+    done = bool(piece.get("done"))
+    counts = None
+    if done:
+        prompt, reply = piece.get("prompt_eval_count") or 0, piece.get("eval_count") or 0
+        counts = Usage(prompt, reply, usage(piece))
+    return ChatPiece(
+        text=message.get("content") or "",
+        reasoning=message.get("thinking") or "",
+        done=done,
+        usage=counts,
+    )
 
 
 def _chat_piece(url: str, line: str) -> dict:

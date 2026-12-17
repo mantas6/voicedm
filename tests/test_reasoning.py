@@ -24,8 +24,8 @@ from voicedm import storage
 from voicedm.app import ActiveCall, create_app
 from voicedm.bot import Bot
 from voicedm.config import Config
-from voicedm.memory import MemoryLLMService, clean_summary, ollama_summariser
-from voicedm.ollama_llm import InlineThinking, ReasoningCount, ThinkOption
+from voicedm.llm import InlineThinking, ReasoningCount, ThinkOption
+from voicedm.memory import MemoryLLMService, clean_summary, llm_summariser
 from voicedm.storage import MIGRATIONS, Storage, migrate
 from voicedm.upstream import UpstreamError, Upstreams, ollama_body, think_option, think_refused
 
@@ -402,7 +402,7 @@ async def summaries(ollama: SideOllama, settings: list[str], think: ThinkOption)
     current = {"reasoning": settings[0]}
     async with httpx.AsyncClient(transport=httpx.MockTransport(ollama)) as client:
         upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", client)
-        summarise = ollama_summariser(
+        summarise = llm_summariser(
             upstreams,
             lambda: "m",
             "Summarise.",

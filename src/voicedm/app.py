@@ -634,7 +634,7 @@ def create_app(
         changes = body.model_dump(exclude_unset=True)
         upstreams = upstreams_of(request)
         server = changes.get("ollama_server")
-        if server is not None and server not in upstreams.ollama:
+        if server is not None and server not in upstreams.backends:
             raise HTTPException(status_code=422, detail=f"No Ollama server is called “{server}”.")
         engine = changes.get("stt_engine")
         if engine is not None and engine not in config.stt_engines:
