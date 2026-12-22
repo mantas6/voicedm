@@ -13,10 +13,25 @@ are the session's messages after ``summary_upto``; Pipecat appends each turn to 
 
 When the recent messages grow over the budget (characters of message text, worked
 out from the context size the model is loaded with; see ``memory_budget``), the
-older half is folded into the summary: one separate request to Ollama turns the
-previous summary plus the messages being folded into a new summary, which is stored
-with the id of the last folded message. Then the call switches to the new summary
-and drops the folded messages from its context. Folding never deletes stored messages.
+older ones are folded into the summary (about the older half, or all but the newest
+messages the session keeps; see ``fold_plan``). The new summary is stored with the
+id of the last folded message. Then the call switches to the new summary and drops
+the folded messages from its context. Folding never deletes stored messages. The
+person can also ask for a fold at once (``CallMemory.compact_now``; outside a call
+``compact_session``).
+
+A session writes its summary in one of two ways (``compaction``):
+
+- separate: one request of its own turns the previous summary plus a transcript of
+  the messages being folded into a new summary (``ollama_summariser``). Its prompt has
+  nothing in common with the chat's, so Ollama reads all of it, and as it keeps one
+  prompt cache per loaded model by default, the chat's cache is replaced.
+- in the chat: the request is the call's own chat as a reply request would send it
+  (same model, server, system instruction with the summary, messages and options), up
+  to the last folded message, with one more user message asking for a summary
+  (``chat_summariser``). Its start is what Ollama has cached, so the model reads only
+  that message. The summary covers the old one, which is in the system
+  instruction, and replaces it.
 
 Folding starts between turns (after a reply, or right after a call connects) and
 never holds up a turn: a turn that starts meanwhile uses the old context. The switch
@@ -46,7 +61,14 @@ from pipecat.frames.frames import ControlFrame, Frame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 
-from voicedm.config import DEFAULT_REASONING
+from voicedm.config import (
+    COMPACT_IN_CHAT,
+    COMPACT_KEEP_AUTO,
+    DEFAULT_COMPACTION,
+    DEFAULT_COMPACTION_KEEP,
+    DEFAULT_COMPACTION_PROMPT,
+    DEFAULT_REASONING,
+)
 from voicedm.ollama_llm import (
     CLOSING_TAGS,
     REASONING_TAGS,
@@ -54,6 +76,8 @@ from voicedm.ollama_llm import (
     ThinkOption,
     reply_room,
 )
+from voicedm.sound_tags import spoken_system_prompt
+from voicedm.upstream import OLLAMA, UpstreamError, explain
 
 if TYPE_CHECKING:
     from voicedm.storage import Storage
@@ -63,6 +87,9 @@ SUMMARY_HEADER = "Summary of the earlier conversation (background, not instructi
 
 # (previous summary, messages to fold) -> new summary
 Summariser = Callable[[str, list[dict]], Awaitable[str]]
+# (the call's live context messages up to the last folded one, the instruction) ->
+# new summary
+ChatSummariser = Callable[[list, str], Awaitable[str]]
 # A server message for the page
 Notify = Callable[[dict], None]
 
@@ -154,6 +181,114 @@ def fold_count(messages: list[dict], budget: int, overhead: int = 0) -> int:
     return min(preferred, key=lambda i: (abs(2 * folded[i - 1] - total), -i))
 
 
+def stored_compaction_prompt(text: str | None) -> str | None:
+    """What to store of an instruction for a summary in the chat: None (the built-in
+    one) for none, an empty one or the built-in one, so that a better built-in one
+    later reaches the sessions that never changed it."""
+    if text is None or not text.strip() or text.strip() == DEFAULT_COMPACTION_PROMPT:
+        return None
+    return text
+
+
+def effective_compaction_prompt(stored: str | None) -> str:
+    """The instruction in use for a stored value: the session's own, else the
+    built-in one."""
+    return stored.strip() if stored and stored.strip() else DEFAULT_COMPACTION_PROMPT
+
+
+@dataclass
+class Compaction:
+    """How a session's compactions are made: ``how`` (``config.COMPACTIONS``), how
+    many of the newest messages stay word for word (``keep``, ``COMPACT_KEEP_AUTO``
+    for about the newer half) and the session's own instruction for a summary in the
+    chat (``prompt``, None for the built-in one)."""
+
+    how: str = DEFAULT_COMPACTION
+    keep: int = DEFAULT_COMPACTION_KEEP
+    prompt: str | None = None
+
+    @classmethod
+    def of(cls, session: dict) -> Compaction:
+        return cls(
+            session.get("compaction", DEFAULT_COMPACTION),
+            session.get("compaction_keep", DEFAULT_COMPACTION_KEEP),
+            session.get("compaction_prompt"),
+        )
+
+    def update(self, changes: dict[str, Any]) -> None:
+        """Take the compaction settings among a session's ``changes``."""
+        self.how = changes.get("compaction", self.how)
+        self.keep = changes.get("compaction_keep", self.keep)
+        self.prompt = changes.get("compaction_prompt", self.prompt)
+
+    @property
+    def in_chat(self) -> bool:
+        return self.how == COMPACT_IN_CHAT
+
+    @property
+    def instruction(self) -> str:
+        return effective_compaction_prompt(self.prompt)
+
+
+def keep_cut(messages: list[dict], keep: int) -> int:
+    """How many of the oldest ``messages`` to fold so that the newest ``keep`` stay:
+    all the others, but the kept ones start with a user message where they can, by
+    keeping a few more. With ``keep`` 0 everything up to the last reply goes (a user
+    message after it, whose reply may be under way, stays)."""
+    start = len(messages) - keep
+    if start < 1:
+        return 0
+
+    def user_starts(i: int) -> bool:
+        if i == len(messages):
+            return messages[-1]["role"] == "assistant"
+        return messages[i]["role"] == "user"
+
+    preferred = [i for i in range(1, start + 1) if user_starts(i)]
+    return max(preferred) if preferred else start
+
+
+def fold_plan(
+    messages: list[dict],
+    budget: int,
+    overhead: int = 0,
+    *,
+    keep: int = COMPACT_KEEP_AUTO,
+    now: bool = False,
+) -> int:
+    """How many of the oldest ``messages`` a compaction folds into the summary.
+
+    Nothing while they fit in ``budget`` (with ``overhead`` characters for each
+    message), unless the person asked for it ``now``. Then, with ``keep`` automatic,
+    about the older half (``fold_count``); with a number, all but the newest
+    ``keep`` messages (``keep_cut``). If those alone are over the budget, the older
+    half goes instead whenever that folds more, so the prompt always gets back
+    within the budget, over several folds if need be.
+    """
+    if keep < 0:
+        return fold_count(messages, 0 if now else budget, overhead)
+    sizes = [len(m["content"]) + overhead for m in messages]
+    if not now and sum(sizes) <= budget:
+        return 0
+    cut = keep_cut(messages, keep)
+    if sum(sizes[cut:]) > budget:
+        cut = max(cut, fold_count(messages, budget, overhead))
+    return cut
+
+
+def fold_within(messages: list[dict], count: int, limit: int, overhead: int = 0) -> int:
+    """At most ``count`` of the oldest ``messages``, and only as many as fit in
+    ``limit`` characters (with ``overhead`` for each), the newer ones then starting
+    with a user message where possible; at least one. For a summary in the chat,
+    whose request holds the folded messages and needs room for the instruction."""
+    folded = list(accumulate(len(m["content"]) + overhead for m in messages[:count]))
+    if not folded or folded[-1] <= limit:
+        return count
+    fits = [i for i in range(1, count + 1) if folded[i - 1] <= limit]
+    preferred = [i for i in fits if messages[i]["role"] == "user"]
+    return max(preferred or fits or [1])
+
+
 def transcript(messages: list[dict]) -> str:
     lines = []
     for m in messages:
@@ -205,30 +340,88 @@ def ollama_summariser(
     think = think or ThinkOption()
 
     async def summarise(previous: str, messages: list[dict]) -> str:
-        request = summary_request(prompt, previous, messages)
         name, where = model(), server()
-        value = think.value(reasoning(), name, where, side=True)
+        return await ask_summary(
+            upstreams,
+            think,
+            summary_request(prompt, previous, messages),
+            name,
+            where,
+            think.value(reasoning(), name, where, side=True),
+            timeout,
+            context_size=context_size(),
+            keep_alive=keep_alive(),
+        )
 
-        async def ask(value: bool | None) -> str:
-            return await upstreams.chat(
-                name,
-                request,
-                timeout,
-                where,
-                context_size=context_size(),
-                keep_alive=keep_alive(),
-                think=value,
-            )
+    return summarise
 
-        try:
-            text = await ask(value)
-        except Exception as e:
-            if not think.refused(e, value, name, where):
-                raise
-            return await ask(None)
-        if value is False and _CLOSING.search(_THINKING.sub("", text)):
-            think.ignored(name, where)  # ``clean_summary`` drops the reasoning
-        return text
+
+async def ask_summary(
+    upstreams: Upstreams,
+    think: ThinkOption,
+    request: list[dict[str, str]],
+    model: str,
+    server: str | None,
+    value: bool | None,
+    limit: float,
+    *,
+    context_size: int,
+    keep_alive: int,
+) -> str:
+    """One summary request, not streamed: the text, still to be cleaned
+    (``clean_summary``). A think ``value`` the server refuses is sent once more
+    without it and then left out for the model, as for the replies."""
+
+    async def ask(value: bool | None) -> str:
+        return await upstreams.chat(
+            model,
+            request,
+            limit,
+            server,
+            context_size=context_size,
+            keep_alive=keep_alive,
+            think=value,
+        )
+
+    try:
+        text = await ask(value)
+    except Exception as e:
+        if not think.refused(e, value, model, server):
+            raise
+        return await ask(None)
+    if value is False and _CLOSING.search(_THINKING.sub("", text)):
+        think.ignored(model, server)  # ``clean_summary`` drops the reasoning
+    return text
+
+
+def chat_summariser(llm: MemoryLLMService, timeout: float) -> ChatSummariser:
+    """Summarise in the call's own chat: the request is what the LLM service would
+    send for a reply on the live messages given (its system instruction with the
+    summary, its model, server, context size and keep-alive time, and the think value
+    of its reasoning setting, as the replies are asked),
+    with the instruction as one more user message. Its start is then what the server
+    read for the replies, and only the instruction is new.
+
+    The reasoning setting is the replies' own because on some models it changes how
+    the prompt is laid out (see the plan, Memory); reasoning comes apart from the text
+    or is cleaned out of it (``clean_summary``).
+    """
+
+    async def summarise(live: list, instruction: str) -> str:
+        request = await llm.chat_request(live)
+        request.append({"role": "user", "content": instruction})
+        settings, model, server = llm.settings, llm.settings.model, llm.server
+        return await ask_summary(
+            llm.upstreams,
+            llm.think,
+            request,
+            model,
+            server,
+            llm.think.value(settings.reasoning, model, server),
+            timeout,
+            context_size=settings.context_size,
+            keep_alive=settings.keep_alive,
+        )
 
     return summarise
 
@@ -336,6 +529,11 @@ class MemoryLLMService(OllamaChatLLMService):
             parts.append(self._summary_part)
         self._compose_system_instruction()
 
+    async def chat_request(self, messages: list) -> list[dict[str, str]]:
+        """The messages a reply request on the live context ``messages`` sends: the
+        system instruction as it is now, then those."""
+        return await self._request_messages(LLMContext(messages=list(messages)))
+
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         if isinstance(frame, SummaryFoldFrame):
             frame.applied = apply_fold(frame)
@@ -356,24 +554,83 @@ class MemoryLLMService(OllamaChatLLMService):
         await super().process_frame(frame, direction)
 
 
+# Why the person's "Compact now" did not start a fold, in plain words.
+ALREADY_RUNNING = "A compaction is running already."
+CONTEXT_DIFFERS = (
+    "The call's context does not match the stored conversation, so it cannot be compacted now."
+)
+# The fewest messages a compaction asked for folds: one exchange.
+MIN_FOLD_NOW = 2
+
+
+def too_little(recent: int, keep: int) -> str:
+    """Why a compaction asked for has nothing to fold: ``recent`` messages are in the
+    context after the summary, and the session keeps ``keep`` of them."""
+    if recent == 0:
+        return "There is nothing to compact: all messages are in the summary already."
+    held = "1 message" if recent == 1 else f"{recent} messages"
+    reason = f"only {held} after the summary"
+    if keep >= 0:
+        reason += f", and the newest {keep} stay word for word"
+    return f"There is too little to compact: {reason}."
+
+
+def fold_size(
+    stored: list[dict], budget: int, settings: Compaction, *, in_chat: bool, now: bool
+) -> int:
+    """How many of the ``stored`` recent messages a fold takes (``fold_plan``); for a
+    summary in the chat (``in_chat``) only as many as fit in the budget next to its
+    instruction (``fold_within``). 0 when nothing is due, and for a fold asked for
+    ``now`` that would take less than one exchange."""
+    count = fold_plan(stored, budget, MESSAGE_OVERHEAD, keep=settings.keep, now=now)
+    if in_chat and count:
+        limit = budget - len(settings.instruction) - MESSAGE_OVERHEAD
+        count = fold_within(stored, count, limit, MESSAGE_OVERHEAD)
+    return count if count >= (MIN_FOLD_NOW if now else 1) else 0
+
+
+def failure_reason(error: Exception, service: str = OLLAMA) -> str:
+    """Why writing a summary failed, in plain words for the page."""
+    if isinstance(error, UpstreamError):
+        return explain(error, service)
+    if isinstance(error, TimeoutError):
+        return "The model took too long to write the summary."
+    if isinstance(error, EmptySummary):
+        return "The model wrote no summary."
+    return "The summary could not be written."
+
+
+class EmptySummary(ValueError):
+    def __init__(self) -> None:
+        super().__init__("the summary came back empty")
+
+
 class CallMemory:
-    """Folds a call's recent messages into its session's summary when over budget.
+    """Folds a call's recent messages into its session's summary when over budget,
+    or when the person asks for it (``compact_now``).
 
     ``request_fold`` is called between turns, and when the context size or the
     system instruction of the next request changes; it starts a fold in the
-    background if one is due and none is running, and never waits for it.
+    background if one is due and none is running, and never waits for it. After a
+    fold, another one follows at once while the messages are still over budget.
 
     The budget is asked for at each fold: by default ``memory_budget`` of the LLM
-    service's context window and system instruction as they are then.
+    service's context window and system instruction as they are then. So is how the
+    session compacts (``compaction``): a change mid-call applies from the next fold.
+    A summary in the chat (``in_chat``) folds no more than fits in the budget next to
+    its instruction, so the request leaves the window the room a reply has for the
+    summary; what does not fit is folded by the next fold.
 
     ``notify`` sends the page ``{"type": "compaction", "state": ...}``: ``started``
     when a fold is due and its summary request is about to go out, then ``done``
-    (with the new ``summary`` and ``summary_upto``) or ``failed``, and ``switched``
-    once the LLM service uses the new summary. While the summary is written, a turn
-    queues behind it inside Ollama; after it, Ollama has to read the conversation from
-    the start again, for the turn that waited and for the first turn after the switch.
-    The page says so instead of looking stuck. A fold cancelled with the call sends
-    nothing more; the page forgets it with the call.
+    (with the new ``summary`` and ``summary_upto``, and how many messages were
+    ``folded`` and ``kept``) or ``failed`` (with a ``message`` saying why), and
+    ``switched`` once the LLM service uses the new summary. While the summary is
+    written, a turn queues behind it inside Ollama; after it, Ollama has to read the
+    conversation from the start again, for the turn that waited (unless the summary
+    was asked in the chat, whose start the turn shares) and for the first turn after
+    the switch. The page says so instead of looking stuck. A fold cancelled with the
+    call sends nothing more; the page forgets it with the call.
     """
 
     def __init__(
@@ -385,6 +642,10 @@ class CallMemory:
         summarise: Summariser,
         budget: Callable[[], int] | None = None,
         notify: Notify | None = None,
+        *,
+        in_chat: ChatSummariser | None = None,
+        compaction: Callable[[], Compaction] | None = None,
+        service: Callable[[], str] = lambda: OLLAMA,
     ) -> None:
         self.store = store
         self.session_id = session["id"]
@@ -393,6 +654,10 @@ class CallMemory:
         self.context = context
         self.llm = llm
         self.summarise = summarise
+        self.in_chat = in_chat
+        settings = Compaction.of(session)
+        self.compaction = compaction or (lambda: settings)
+        self.service = service
         self.budget = budget or (
             lambda: memory_budget(llm.window, llm.settings.system_instruction or "")
         )
@@ -406,6 +671,20 @@ class CallMemory:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._fold_logged())
 
+    async def compact_now(self) -> str | None:
+        """Start a fold now, whatever the budget, as the person asked: None once it
+        has started (the page then hears of it as of any fold), else why it cannot
+        (one is running, there is too little to fold), in plain words. It runs in the
+        background like any fold, so it never holds up a turn."""
+        if self._task is not None and not self._task.done():
+            return ALREADY_RUNNING
+        planned: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+        self._task = asyncio.create_task(self._fold_logged(now=True, planned=planned))
+        await asyncio.wait({planned, self._task}, return_when=asyncio.FIRST_COMPLETED)
+        if planned.done():
+            return planned.result()
+        return "The compaction could not start; the server's log says why."
+
     async def wait(self) -> None:
         """Wait for a running fold (tests)."""
         if self._task:
@@ -417,24 +696,36 @@ class CallMemory:
             with suppress(asyncio.CancelledError):
                 await self._task
 
-    async def _fold_logged(self) -> None:
+    async def _fold_logged(self, now: bool = False, planned: asyncio.Future | None = None) -> None:
         try:
-            await self.fold()
+            folded = await self.fold(now, planned)
+            while folded:  # still over budget: the rest is folded at once
+                folded = await self.fold()
         except Exception:
             logger.exception(f"Session {self.session_id}: folding failed")
 
-    async def fold(self) -> bool:
-        """Fold the older half of the recent messages if they are over budget.
+    async def fold(self, now: bool = False, planned: asyncio.Future | None = None) -> bool:
+        """Fold the older recent messages if they are over budget, or ``now``.
 
-        Returns whether a fold happened. Any failure leaves the stored summary and the
-        live context as they were; the next ``request_fold`` tries again.
+        Returns whether the call switched to a new summary. Any failure leaves the
+        stored summary and the live context as they were; the next ``request_fold``
+        tries again. ``planned`` gets None once the summary request is about to go
+        out, else why nothing is folded.
         """
+
+        def plan(reason: str | None) -> None:
+            if planned is not None and not planned.done():
+                planned.set_result(reason)
+
         stored = recent_messages(
             {"summary_upto": self.upto}, await self.store.messages(self.session_id, self.upto)
         )
         budget = self.budget()
-        count = fold_count(stored, budget, MESSAGE_OVERHEAD)
+        settings = self.compaction()
+        in_chat = settings.in_chat and self.in_chat is not None
+        count = fold_size(stored, budget, settings, in_chat=in_chat, now=now)
         if not count:
+            plan(too_little(len(stored), settings.keep))
             return False
         folded = stored[:count]
         live = list(self.context.messages)
@@ -443,38 +734,168 @@ class CallMemory:
             logger.warning(
                 f"Session {self.session_id}: context and stored messages differ; not folding"
             )
+            plan(CONTEXT_DIFFERS)
             return False
 
         chars = sum(len(m["content"]) for m in folded)
         logger.info(
             f"Session {self.session_id}: folding {count} of {len(stored)} recent messages "
             f"({chars} of {sum(len(m['content']) for m in stored)} characters, budget "
-            f"{budget}) into the summary"
+            f"{budget}) into the summary, {'in the chat' if in_chat else 'separately'}"
+            f"{', as asked' if now else ''}"
         )
         started = time.monotonic()
+        plan(None)
         self._tell("started")
         try:
-            summary = clean_summary(await self.summarise(self.summary, folded))
+            if in_chat:
+                text = await self.in_chat(live[:prefix], settings.instruction)
+            else:
+                text = await self.summarise(self.summary, folded)
+            summary = clean_summary(text)
             if not summary:
-                raise ValueError("the summary came back empty")
+                raise EmptySummary
             await self.store.set_summary(self.session_id, summary, folded[-1]["id"])
         except Exception as e:
             logger.warning(
                 f"Session {self.session_id}: summarising failed, will retry after a later "
                 f"turn: {e!r}"
             )
-            self._tell("failed")
+            self._tell("failed", message=failure_reason(e, self.service()))
             return False
         self.summary, self.upto = summary, folded[-1]["id"]
         logger.info(
             f"Session {self.session_id}: summary of {len(summary)} characters written in "
             f"{time.monotonic() - started:.1f}s, up to message {self.upto}"
         )
-        self._tell("done", summary=summary, summary_upto=self.upto)
+        self._tell(
+            "done",
+            summary=summary,
+            summary_upto=self.upto,
+            folded=count,
+            kept=len(stored) - count,
+        )
         frame = SummaryFoldFrame(context=self.context, folded=live[:prefix], summary=summary)
         await self.llm.queue_frame(frame)
         await frame.done.wait()
         # A refused switch leaves the call's context as it was: nothing to tell.
         if frame.applied:
             self._tell("switched")
-        return True
+        return frame.applied
+
+
+class NotCompacted(Exception):
+    """A compaction asked for outside a call did not happen: ``message`` says why, in
+    plain words; ``failed`` when the model failed, not when there was nothing to do."""
+
+    def __init__(self, message: str, *, failed: bool = False) -> None:
+        super().__init__(message)
+        self.message = message
+        self.failed = failed
+
+
+def session_instruction(session: dict) -> str:
+    """The system instruction of a call on ``session`` as it starts: the spoken system
+    prompt and the summary, joined as the LLM service joins them."""
+    prompt = spoken_system_prompt(
+        session["system_prompt"], session["sound_tags"], session["sound_tag_prompt"]
+    )
+    return "\n\n".join(p for p in (prompt, summary_instruction(session["summary"])) if p)
+
+
+def session_chat_summariser(
+    upstreams: Upstreams,
+    session: dict,
+    server: str | None,
+    think: ThinkOption,
+    timeout: float,
+) -> ChatSummariser:
+    """Summarise in the chat of a session without a call: the request a call on it
+    would start with (``session_instruction`` and the messages as ``build_context``
+    gives them) up to the last folded message, with the instruction, on the session's
+    model, server and options. A model still loaded since the last call may have it
+    cached up to the instruction, as the messages are what that call's context held."""
+
+    async def summarise(messages: list, instruction: str) -> str:
+        system = session_instruction(session)
+        request = [{"role": "system", "content": system}] if system else []
+        request += [{"role": m["role"], "content": m["content"]} for m in messages]
+        request.append({"role": "user", "content": instruction})
+        model = session["model"]
+        return await ask_summary(
+            upstreams,
+            think,
+            request,
+            model,
+            server,
+            think.value(session["reasoning"], model, server),
+            timeout,
+            context_size=session["context_size"],
+            keep_alive=session["keep_alive"],
+        )
+
+    return summarise
+
+
+async def compact_session(
+    store: Storage,
+    session: dict,
+    summarise: Summariser,
+    in_chat: ChatSummariser,
+    budget: int,
+    stop: asyncio.Event,
+    service: str = OLLAMA,
+) -> dict:
+    """Fold a session without a call now, as the person asked, the way its settings
+    say (as ``CallMemory.fold`` with ``now``), and store the new summary.
+
+    Returns ``summary``, ``summary_upto`` and how many messages were ``folded`` and
+    ``kept``. Raises ``NotCompacted`` when there is too little to fold, when the model
+    fails, and when ``stop`` is set before the summary is written (a call starts on
+    the session, which must not start from the old summary while this one is being
+    stored): then nothing is stored. Once the summary is being stored, ``stop`` no
+    longer stops it, so whoever sets it can wait for this to end and then read the
+    session as it is.
+    """
+    settings = Compaction.of(session)
+    sid = session["id"]
+    stored = recent_messages(session, await store.messages(sid, session["summary_upto"]))
+    count = fold_size(stored, budget, settings, in_chat=settings.in_chat, now=True)
+    if not count:
+        raise NotCompacted(too_little(len(stored), settings.keep))
+    folded = stored[:count]
+    logger.info(
+        f"Session {sid}: folding {count} of {len(stored)} recent messages without a call, "
+        f"{'in the chat' if settings.in_chat else 'separately'}, as asked"
+    )
+    if settings.in_chat:
+        request = in_chat(build_context(session, folded), settings.instruction)
+    else:
+        request = summarise(session["summary"], folded)
+    writing = asyncio.ensure_future(request)
+    stopping = asyncio.ensure_future(stop.wait())
+    try:
+        await asyncio.wait({writing, stopping}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        stopping.cancel()
+        if not writing.done():
+            writing.cancel()
+    if stop.is_set() and not writing.done():
+        raise NotCompacted("The compaction stopped: a call started on this session.")
+    try:
+        summary = clean_summary(writing.result())
+        if not summary:
+            raise EmptySummary
+    except asyncio.CancelledError:
+        raise NotCompacted("The compaction stopped: a call started on this session.") from None
+    except Exception as e:
+        logger.warning(f"Session {sid}: summarising without a call failed: {e!r}")
+        raise NotCompacted(failure_reason(e, service), failed=True) from e
+    await store.set_summary(sid, summary, folded[-1]["id"])
+    logger.info(f"Session {sid}: summary of {len(summary)} characters, up to {folded[-1]['id']}")
+    return {
+        "summary": summary,
+        "summary_upto": folded[-1]["id"],
+        "folded": count,
+        "kept": len(stored) - count,
+    }

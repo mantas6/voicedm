@@ -43,7 +43,14 @@ from voicedm.bot import (
     UserTextInput,
     settings_frames,
 )
-from voicedm.memory import SUMMARY_HEADER, CallMemory, MemoryLLMService, build_context
+from voicedm.memory import (
+    SUMMARY_HEADER,
+    CallMemory,
+    Compaction,
+    MemoryLLMService,
+    build_context,
+    chat_summariser,
+)
 from voicedm.ollama_llm import ThinkOption
 from voicedm.photos import wrap
 from voicedm.replies import context_aggregators
@@ -224,6 +231,7 @@ class Call:
         budget: int | None = None,
         tts_status: int = 200,
         tts_timeout: float = 2,
+        compaction: Compaction | None = None,
     ) -> None:
         self.tts_status = tts_status
         self.store = store
@@ -268,6 +276,8 @@ class Call:
             summarise or self._no_summary,
             None if budget is None else lambda: budget,
             notify=self.told.append,
+            in_chat=chat_summariser(self.llm, 5),
+            compaction=lambda: compaction or Compaction.of(session),
         )
 
         @self.llm.event_handler("on_context_changed")
@@ -1550,6 +1560,89 @@ async def test_fold_finishing_during_a_turn_switches_after_it(store):
         "And birds?",
         "Birds sing.",
     ]
+
+
+def summary_answer(text: str) -> httpx.Response:
+    """Ollama's answer to a request that is not streamed, such as a summary's."""
+    return httpx.Response(200, json={"message": {"role": "assistant", "content": text}})
+
+
+async def test_a_fold_in_the_chat_asks_the_start_of_the_last_reply_request(store):
+    session = await store.create_session("model-a", "Alpha.wav", "Be brief.")
+    sid = session["id"]
+    written = "Answer one.\n\nWith some more words."
+    replies = [["Answer one.\n\n", "With some more words."], [SECOND[1]]]
+    replies += [summary_answer("<think>Hm.</think>Asked twice."), ["Three."]]
+    compaction = Compaction("chat", prompt="Sum up.")
+    async with Call(store, session, [], replies, budget=200, compaction=compaction) as call:
+        await call.say(FIRST[0])
+        await call.wait_for_messages(2)
+        await call.say(SECOND[0])
+        await call.wait_for_messages(4)
+
+        async def folded() -> bool:
+            return await stored_summary(store, sid) == "Asked twice."
+
+        await eventually(folded)
+        await call.memory.wait()
+        await call.say("Third?")
+        messages = await call.wait_for_messages(6)
+
+    first, second, summary, third = call.ollama.requests
+    assert not summary["stream"]
+    # The reply request up to the last folded message, as it was sent, with the
+    # reply as the model wrote it (stored as spoken)...
+    assert summary["system"] == second["system"] == "Be brief."
+    assert summary["messages"][:2] == second["messages"][:2]
+    assert summary["messages"][1]["content"] == written != messages[1]["content"]
+    # ...and the instruction after it, with the same options.
+    assert summary["messages"][2:] == [{"role": "user", "content": "Sum up."}]
+    for key in ("server", "model", "options", "keep_alive", "think"):
+        assert summary[key] == second[key]
+    assert third["system"] == f"Be brief.\n\n{SUMMARY_HEADER}\nAsked twice."
+    assert [m["content"] for m in third["messages"]] == [*SECOND, "Third?"]
+    assert [m["state"] for m in call.told] == ["started", "done", "switched"]
+
+
+async def test_compacting_now_during_a_reply_switches_after_it(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    sid = session["id"]
+    for role, text in [("user", "Earlier question"), ("assistant", "Earlier answer.")]:
+        await store.add_message(sid, role, text, model="model-a" if role == "assistant" else None)
+    history = await store.messages(sid)
+    hold = asyncio.Event()
+    replies = [["Dogs", hold, " bark."], summary_answer("Asked earlier."), ["Birds sing."]]
+    compaction = Compaction("chat", keep=0, prompt="Sum up.")
+    async with Call(store, session, history, replies, compaction=compaction) as call:
+        await call.say("And dogs?")
+
+        async def answering() -> bool:
+            return len(call.ollama.requests) == 1
+
+        await eventually(answering)
+        # Asked for while the reply is being written: well under the budget.
+        assert await call.memory.compact_now() is None
+
+        async def folded() -> bool:
+            return await stored_summary(store, sid) == "Asked earlier."
+
+        await eventually(folded)
+        await asyncio.sleep(0.2)
+        # The reply under way keeps its context until it is done.
+        assert call.context.messages[0]["content"] == "Earlier question"
+        assert [m["state"] for m in call.told] == ["started", "done"]
+        hold.set()
+        await call.wait_for_messages(4)
+        await call.memory.wait()
+        assert [m["state"] for m in call.told] == ["started", "done", "switched"]
+        await call.say("And birds?")
+        await call.wait_for_messages(6)
+
+    reply, summary, after = call.ollama.requests
+    # Keeping none folds up to the last reply: the question in flight stays.
+    assert summary["messages"] == [*reply["messages"][:2], {"role": "user", "content": "Sum up."}]
+    assert after["system"] == f"{SUMMARY_HEADER}\nAsked earlier."
+    assert [m["content"] for m in after["messages"]] == ["And dogs?", "Dogs bark.", "And birds?"]
 
 
 async def test_call_starts_from_the_summary_and_the_messages_after_it(store):

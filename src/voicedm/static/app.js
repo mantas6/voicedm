@@ -34,6 +34,15 @@ const els = {
   silenceTimeout: $("silence-timeout"),
   unloadModels: $("unload-models"),
   unloadNote: $("unload-note"),
+  compactNow: $("compact-now"),
+  compactNote: $("compact-note"),
+  compaction: $("compaction"),
+  compactionHint: $("compaction-hint"),
+  compactionKeep: $("compaction-keep"),
+  compactionPromptField: $("compaction-prompt-field"),
+  compactionPrompt: $("compaction-prompt"),
+  resetCompactionPrompt: $("reset-compaction-prompt"),
+  compactionPromptState: $("compaction-prompt-state"),
   memory: $("memory"),
   refreshMemory: $("refresh-memory"),
   voice: $("voice"),
@@ -157,6 +166,7 @@ const state = {
   // on. A reply asked for meanwhile waits for it, and the first reply after the switch
   // is slow, as the model reads the conversation again from its changed beginning.
   compacting: false, // a fold is running
+  compactionsEnded: 0, // folds of this page's calls that ended, done or failed
   rereading: false, // the reply being waited for is slow because of a fold
   rereadNext: false, // the next reply asked for will be
   health: null, // last /api/health answer
@@ -176,6 +186,10 @@ const state = {
   promptChoice: null,
   promptBusy: false, // a change to the saved prompts is being sent
   unloading: false, // an "Unload all models" request is on its way
+  // "Compact now": its request is on its way; what became of the last compaction, for
+  // the note under the button ({ text, error }).
+  compactRequest: false,
+  compactNote: null,
   // The last answer of /api/memory, or { error } if it could not be had; the number
   // of the latest request, so an older answer that comes late is dropped; and the
   // timer that asks again while the Memory tab of Settings is shown.
@@ -808,6 +822,7 @@ function renderSettings() {
   els.soundTags.checked = s.sound_tags;
   soundTagText.show(s);
   silenceText.show(s);
+  renderCompaction(s);
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   renderSavedPrompts();
   const model = modelLabel(sessionServer(s), s.model);
@@ -952,6 +967,95 @@ const silenceText = defaultText({
       : `${which}; not used while the timer is set to “Wait for me”.`,
   tidy: (typed) => typed.trim().replace(/\s+/g, " "),
 });
+
+// What the model is asked at the end of the chat for a summary there.
+const compactionText = defaultText({
+  key: "compaction_prompt",
+  field: els.compactionPrompt,
+  box: els.compactionPromptField,
+  reset: els.resetCompactionPrompt,
+  status: els.compactionPromptState,
+  active: (s) => s.compaction === "chat",
+  describe: (which, on) =>
+    on
+      ? `${which}; used for the next compaction.`
+      : `${which}; not used while the summary is written in a request of its own.`,
+  tidy: (typed) => typed.trim(),
+});
+
+// -- compaction: how the summary of the earlier conversation is written --
+
+// What each way of writing the summary does and costs, under its choice.
+const COMPACTION_HINTS = {
+  separate:
+    "The summary instructions and the messages that go are sent on their own: the model reads all of them again, which takes long on a slow server, and the next reply reads the whole conversation again too.",
+  chat: "The question is put at the end of the conversation the model has already read, so it reads only the question: much faster on a slow server, but the model may be slow to leave its role if the instruction is not firm.",
+};
+
+function renderCompaction(s) {
+  els.compaction.value = s.compaction;
+  els.compactionHint.textContent = COMPACTION_HINTS[s.compaction] ?? "";
+  els.compactionKeep.value = String(s.compaction_keep);
+  compactionText.show(s);
+  renderCompactNote();
+}
+
+// A compaction of the session shown is under way: in its call, or asked for here or
+// in another page without a call.
+function compactBusy() {
+  if (state.compactRequest) return true;
+  if (inCall()) return state.compacting;
+  return Boolean(state.session?.compacting);
+}
+
+function renderCompactNote() {
+  const busy = compactBusy();
+  els.compactNow.disabled = busy || !state.session;
+  const note = busy ? { text: "Compacting…", error: false } : state.compactNote;
+  els.compactNote.textContent = note?.text ?? "";
+  els.compactNote.classList.toggle("error", Boolean(note?.error));
+}
+
+// What a compaction did: how many messages went into the summary and how many stay.
+function compactedText({ folded, kept }) {
+  const went = folded === 1 ? "1 message" : `${folded} messages`;
+  if (!kept) return `Compacted: ${went} went into the summary; none stay word for word.`;
+  const stay = kept === 1 ? "the newest message stays" : `the newest ${kept} stay`;
+  return `Compacted: ${went} went into the summary, and ${stay} word for word.`;
+}
+
+// "Compact now": during a call the call folds and tells how it goes (see
+// `onCompaction`); without one the server writes the summary and answers with it.
+async function compactNow() {
+  const session = state.session;
+  if (!session || compactBusy()) return;
+  compactionText.save();
+  state.compactRequest = true;
+  state.compactNote = null;
+  renderCompactNote();
+  const ended = state.compactionsEnded;
+  try {
+    const result = await api("POST", `/api/sessions/${session.id}/compact`);
+    if (result.state === "done") {
+      state.compactNote = { text: compactedText(result), error: false };
+      showSummary({ sessionId: session.id }, result.summary, result.summary_upto);
+    } else if (inCall() && state.compactionsEnded === ended) {
+      // Until the call says it is done; a quick fold may have said so already.
+      state.compacting = true;
+      renderStatus();
+    }
+  } catch (err) {
+    // Too little to compact, or one running already, is no failure.
+    const refused = err.status === 409;
+    state.compactNote = {
+      text: refused ? err.message : `Could not compact: ${err.message}`,
+      error: !refused,
+    };
+  } finally {
+    state.compactRequest = false;
+    renderCompactNote();
+  }
+}
 
 // The outcome of the last change if there is one, else a reminder during a call.
 // While a press in the panel is held it waits (see `pressing`).
@@ -1259,13 +1363,16 @@ function openSettings() {
   loadVoices();
   // An outcome from the last time the panel was open is old news, unless the
   // prompt typed then is still not stored.
-  const unsaved = [state.promptDraft, soundTagText.draft, silenceText.draft].some(
+  const drafts = [state.promptDraft, soundTagText.draft, silenceText.draft, compactionText.draft];
+  const unsaved = drafts.some(
     (draft) => draft && draft.sessionId === state.session?.id,
   );
   if (!unsaved) setSettingsNote(null);
   state.naming = null;
   setPromptNote(null);
   if (!state.unloading) setUnloadNote(null);
+  if (!compactBusy()) state.compactNote = null;
+  renderCompactNote();
   renderSavedPrompts();
   els.settings.showModal();
   showSettingsTab(storedSettingsTab() ?? shownSettingsTab());
@@ -1350,6 +1457,7 @@ function pickSettingsTab(name) {
   if (left === "sounds") soundTagText.save();
   if (left === "silence") silenceText.save();
   if (left === "model") savePhotoPrompt();
+  if (left === "memory") compactionText.save();
 }
 
 // -- unloading models --
@@ -1930,9 +2038,18 @@ function onCompaction(call, data) {
     case "done":
     case "failed":
       state.compacting = false;
+      state.compactionsEnded += 1;
       // A reply that waited for the fold is not marked: its prompt is unchanged, and
       // Ollama was seen to answer it from what it had already read.
-      if (data.state === "done") showSummary(call, data.summary, data.summary_upto);
+      if (data.state === "done") {
+        showSummary(call, data.summary, data.summary_upto);
+        state.compactNote = { text: compactedText(data), error: false };
+      } else {
+        state.compactNote = {
+          text: `Could not compact: ${data.message ?? "the summary could not be written."}`,
+          error: true,
+        };
+      }
       break;
     case "switched":
       // The switch waits for a request under way, so a reply awaited now was asked
@@ -1942,6 +2059,7 @@ function onCompaction(call, data) {
       break;
   }
   renderStatus();
+  renderCompactNote();
 }
 
 // Forget a fold with the call it ran in: a new call tells of its own.
@@ -1949,6 +2067,7 @@ function resetCompaction() {
   state.compacting = false;
   state.rereading = false;
   state.rereadNext = false;
+  renderCompactNote();
 }
 
 // The server's own messages: warm-up progress, compaction, errors, and why it ended
@@ -3392,6 +3511,11 @@ els.silenceTimeout.addEventListener("change", () =>
 );
 els.reasoning.addEventListener("change", () => patchSession({ reasoning: els.reasoning.value }));
 els.unloadModels.addEventListener("click", unloadModels);
+els.compactNow.addEventListener("click", compactNow);
+els.compaction.addEventListener("change", () => patchSession({ compaction: els.compaction.value }));
+els.compactionKeep.addEventListener("change", () =>
+  patchSession({ compaction_keep: Number(els.compactionKeep.value) }),
+);
 els.refreshMemory.addEventListener("click", refreshMemory);
 els.expressions.addEventListener("change", () =>
   patchSession({ expressions: els.expressions.checked }),
@@ -3419,6 +3543,7 @@ els.settings.addEventListener("close", savePrompt);
 els.settings.addEventListener("close", soundTagText.save);
 els.settings.addEventListener("close", silenceText.save);
 els.settings.addEventListener("close", savePhotoPrompt);
+els.settings.addEventListener("close", compactionText.save);
 els.settings.addEventListener("close", watchMemory);
 els.settingsTabs.addEventListener("scroll", markSettingsTabEdges, { passive: true });
 window.addEventListener("resize", markSettingsTabEdges);

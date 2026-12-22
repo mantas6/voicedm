@@ -542,6 +542,27 @@ textarea {
   color: var(--danger);
 }
 
+/* -- the Memory tab: the earlier conversation first, then the models' memory -- */
+
+.compaction {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.compaction h3,
+.settings-body h3.memory-section {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-body h3.memory-section {
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border);
+}
+
 /* -- memory in use: a box per Ollama server and one for this machine -- */
 
 .memory-use {

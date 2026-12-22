@@ -8,22 +8,39 @@ import httpx
 import pytest
 from pipecat.processors.aggregators.llm_context import LLMContext
 
+from voicedm.config import DEFAULT_COMPACTION_PROMPT
 from voicedm.memory import (
+    ALREADY_RUNNING,
     MESSAGE_OVERHEAD,
     SUMMARY_HEADER,
     CallMemory,
+    Compaction,
+    EmptySummary,
     MemoryLLMService,
+    NotCompacted,
     SummaryFoldFrame,
     apply_fold,
     build_context,
+    chat_summariser,
     clean_summary,
+    compact_session,
+    effective_compaction_prompt,
+    failure_reason,
     fold_count,
+    fold_plan,
+    fold_within,
+    keep_cut,
     live_prefix,
     memory_budget,
     ollama_summariser,
+    session_chat_summariser,
+    session_instruction,
+    stored_compaction_prompt,
     summary_instruction,
     summary_request,
+    too_little,
 )
+from voicedm.ollama_llm import ThinkOption
 from voicedm.storage import Storage
 from voicedm.upstream import UpstreamError, Upstreams
 
@@ -456,6 +473,8 @@ async def test_a_fold_tells_the_page_it_started_ended_and_was_switched_in(store)
             "state": "done",
             "summary": "Asked two things.",
             "summary_upto": stored[1]["id"],
+            "folded": 2,
+            "kept": 2,
         },
         {"type": "compaction", "state": "switched"},
     ]
@@ -486,7 +505,7 @@ async def test_a_refused_switch_is_not_reported_as_switched(store):
         return "S"
 
     memory, context, llm = await setup_memory(store, summarise, budget=97, told=told)
-    assert await memory.fold()
+    assert not await memory.fold()  # stored, but the call did not switch
     assert llm.summaries == []
     # Stored, so the page shows the new summary; the call itself did not switch.
     assert states(told) == ["started", "done"]
@@ -503,3 +522,388 @@ async def test_a_fold_cancelled_with_the_call_sends_nothing_more(store):
     await asyncio.sleep(0.05)
     await memory.close()
     assert states(told) == ["started"]
+
+
+# -- how many messages stay --
+
+
+def test_keep_cut_keeps_the_newest_messages_starting_with_the_user():
+    history = msgs(*[("u", 10), ("a", 10)] * 4)
+    assert keep_cut(history, 2) == 6
+    assert keep_cut(history, 4) == 4
+    # Three would start with a reply: one more stays.
+    assert keep_cut(history, 3) == 4
+    assert keep_cut(history, 8) == 0
+    assert keep_cut(history, 20) == 0
+
+
+def test_keeping_none_folds_up_to_the_last_reply():
+    history = msgs(("u", 10), ("a", 10), ("u", 10), ("a", 10))
+    assert keep_cut(history, 0) == 4
+    # A question whose reply may be under way stays.
+    assert keep_cut(history + msgs(("u", 10))[:1], 0) == 4
+
+
+def test_keep_cut_may_start_with_a_reply_when_nothing_else_fits():
+    history = msgs(("u", 10), ("a", 10), ("a", 10), ("a", 10))
+    assert keep_cut(history, 2) == 2
+
+
+def test_fold_plan_with_a_number_folds_all_but_those_when_over_budget():
+    history = msgs(*[("u", 10), ("a", 10)] * 4)  # 80 characters
+    assert fold_plan(history, 80, keep=2) == 0
+    assert fold_plan(history, 79, keep=2) == 6
+    assert fold_plan(history, 79, keep=0) == 8
+    # Asked for now: whatever the budget.
+    assert fold_plan(history, 1000, keep=2, now=True) == 6
+    assert fold_plan(history, 1000, keep=8, now=True) == 0
+
+
+def test_fold_plan_automatic_is_the_older_half():
+    history = msgs(*[("u", 10), ("a", 10)] * 4)
+    assert fold_plan(history, 79) == fold_count(history, 79) == 4
+    assert fold_plan(history, 80) == 0
+    assert fold_plan(history, 1000, now=True) == 4
+    assert fold_plan(msgs(("u", 10)), 1000, now=True) == 0
+
+
+def test_fold_plan_folds_more_when_the_kept_messages_alone_are_over_budget():
+    history = msgs(("u", 10), ("a", 10), ("u", 10), ("a", 10), ("u", 50), ("a", 50))
+    # The last four are 120 characters, over a budget of 100: the older half goes,
+    # which here keeps the last two.
+    assert fold_plan(history, 100, keep=4) == 4
+    # The last two alone are 100: they stay as asked.
+    assert fold_plan(history, 100, keep=2, now=True) == 4
+    assert fold_plan(history, 130, keep=4) == 2
+
+
+def test_fold_within_folds_only_what_fits_next_to_the_instruction():
+    history = msgs(*[("u", 10), ("a", 10)] * 4)
+    assert fold_within(history, 6, 60) == 6
+    assert fold_within(history, 6, 59) == 4  # the next ones start with the user
+    assert fold_within(history, 6, 15) == 1
+    assert fold_within(history, 6, 5) == 1  # at least one
+    assert fold_within(history, 6, 100, overhead=15) == 4
+
+
+# -- the settings --
+
+
+def test_compaction_settings_of_a_session_and_their_changes():
+    settings = Compaction.of({"summary": ""})
+    assert (settings.how, settings.keep, settings.prompt) == ("separate", -1, None)
+    assert not settings.in_chat
+    assert settings.instruction == DEFAULT_COMPACTION_PROMPT
+    settings.update({"compaction": "chat", "compaction_prompt": "Sum up.", "voice": "v"})
+    assert settings.in_chat and settings.keep == -1 and settings.instruction == "Sum up."
+    settings.update({"compaction_keep": 4, "compaction_prompt": None})
+    assert settings.keep == 4 and settings.instruction == DEFAULT_COMPACTION_PROMPT
+
+
+def test_the_instruction_in_the_chat_is_stored_only_when_it_is_the_session_s_own():
+    assert stored_compaction_prompt(None) is None
+    assert stored_compaction_prompt("  ") is None
+    assert stored_compaction_prompt(f" {DEFAULT_COMPACTION_PROMPT}\n") is None
+    assert stored_compaction_prompt("Sum up.") == "Sum up."
+    assert effective_compaction_prompt(None) == DEFAULT_COMPACTION_PROMPT
+    assert effective_compaction_prompt(" Sum up. ") == "Sum up."
+
+
+def test_reasons_for_nothing_to_compact_are_plain():
+    assert too_little(0, -1) == (
+        "There is nothing to compact: all messages are in the summary already."
+    )
+    assert too_little(1, -1) == "There is too little to compact: only 1 message after the summary."
+    assert too_little(3, 4) == (
+        "There is too little to compact: only 3 messages after the summary, and the newest "
+        "4 stay word for word."
+    )
+
+
+def test_failures_are_told_in_plain_words():
+    assert "Cannot reach" in failure_reason(
+        UpstreamError("down", "unreachable"), "the language model server (Ollama)"
+    )
+    assert failure_reason(TimeoutError()) == "The model took too long to write the summary."
+    assert failure_reason(EmptySummary()) == "The model wrote no summary."
+
+
+# -- a summary in the chat --
+
+
+class ChatSummariser:
+    """Records what a summary in the chat is asked with: the live messages (role and
+    content as they are) and the instruction."""
+
+    def __init__(self, *results) -> None:
+        self.results = list(results)
+        self.calls: list[tuple[list[tuple[str, str]], str]] = []
+
+    async def __call__(self, live: list, instruction: str) -> str:
+        self.calls.append(([(m["role"], m["content"]) for m in live], instruction))
+        result = self.results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+async def test_a_fold_in_the_chat_asks_with_the_live_messages_up_to_the_cut(store):
+    in_chat = ChatSummariser("<think>Let me see.</think>They asked twice.")
+    memory, context, llm = await setup_memory(store, Summariser(), budget=97)
+    # The live context keeps a reply as the model wrote it.
+    context.messages[1]["content"] = "answer  0.\n"
+    memory.in_chat = in_chat
+    memory.compaction = lambda: Compaction("chat", prompt="Sum up.")
+    assert await memory.fold()
+    assert in_chat.calls == [([("user", "question 0"), ("assistant", "answer  0.\n")], "Sum up.")]
+    session = await store.get_session(memory.session_id)
+    assert session["summary"] == "They asked twice."  # the reasoning is not kept
+    assert llm.summaries == ["They asked twice."]
+    assert [m["content"] for m in context.messages] == ["question 1", "answer 1."]
+
+
+async def test_the_way_of_compacting_is_asked_at_each_fold(store):
+    in_chat = ChatSummariser("S2")
+    summarise = Summariser("S1")
+    memory, context, llm = await setup_memory(store, summarise, budget=1000, exchanges=4)
+    settings = Compaction()
+    memory.in_chat = in_chat
+    memory.compaction = lambda: settings
+    assert await memory.fold(now=True)
+    assert len(summarise.calls[0][1]) == 4 and in_chat.calls == []
+    settings.update({"compaction": "chat", "compaction_keep": 0, "compaction_prompt": "Sum up."})
+    await add(store, memory.session_id, "user", "question 4")
+    context.add_message({"role": "user", "content": "question 4"})
+    await add(store, memory.session_id, "assistant", "answer 4.")
+    context.add_message({"role": "assistant", "content": "answer 4."})
+    assert await memory.fold(now=True)
+    # Keeping none: everything up to the last reply went.
+    assert len(in_chat.calls[0][0]) == 6
+    assert context.messages == []
+
+
+async def test_a_fold_in_the_chat_leaves_room_for_its_instruction(store):
+    in_chat = ChatSummariser("S1", "S2")
+    memory, context, llm = await setup_memory(store, Summariser(), budget=97, exchanges=3)
+    memory.in_chat = in_chat
+    # 30 characters of instruction leave 52 of the 97 for the folded messages, 15 a
+    # message on top of their text: two fit, and the next fold takes the rest.
+    memory.compaction = lambda: Compaction("chat", keep=0, prompt="x" * 30)
+    memory.request_fold()
+    await memory.wait()
+    assert [len(live) for live, _ in in_chat.calls] == [2, 2]
+    assert [m["content"] for m in context.messages] == ["question 2", "answer 2."]
+
+
+async def test_a_fold_goes_on_while_the_messages_are_over_budget(store):
+    summarise = Summariser("S1", "S2")
+    memory, context, llm = await setup_memory(store, summarise, budget=60, exchanges=4)
+    memory.request_fold()
+    await memory.wait()
+    # 8 messages of about 10 characters, 25 each with the overhead: the older half
+    # leaves 100, still over 60, so the half of that goes too.
+    assert len(summarise.calls) == 2
+    assert [m["content"] for m in context.messages] == ["question 3", "answer 3."]
+
+
+# -- compacting when asked --
+
+
+async def test_compact_now_folds_under_budget_and_says_it_started(store):
+    told: list[dict] = []
+    summarise = Summariser("S")
+    memory, context, llm = await setup_memory(store, summarise, budget=1000, told=told)
+    assert await memory.compact_now() is None
+    await memory.wait()
+    assert states(told) == ["started", "done", "switched"]
+    assert told[1]["folded"] == 2 and told[1]["kept"] == 2
+    assert [m["content"] for m in context.messages] == ["question 1", "answer 1."]
+
+
+async def test_compact_now_with_too_little_says_why_and_tells_the_page_nothing(store):
+    told: list[dict] = []
+    memory, context, llm = await setup_memory(store, Summariser(), budget=1000, told=told)
+    memory.compaction = lambda: Compaction(keep=4)
+    assert await memory.compact_now() == too_little(4, 4)
+    memory.compaction = lambda: Compaction(keep=2)
+    context.messages[0] = {"role": "user", "content": "something else"}
+    assert "does not match" in await memory.compact_now()
+    assert told == []
+
+
+async def test_compact_now_while_a_fold_runs_says_so(store):
+    release = asyncio.Event()
+
+    async def summarise(previous, messages):
+        await release.wait()
+        return "S"
+
+    memory, context, llm = await setup_memory(store, summarise, budget=97)
+    memory.request_fold()
+    await asyncio.sleep(0.05)
+    assert await memory.compact_now() == ALREADY_RUNNING
+    release.set()
+    await memory.wait()
+    await memory.close()
+
+
+async def test_a_failed_compaction_tells_the_page_why(store):
+    told: list[dict] = []
+    summarise = Summariser(UpstreamError("down", "unreachable"))
+    memory, context, llm = await setup_memory(store, summarise, budget=1000, told=told)
+    assert await memory.compact_now() is None
+    await memory.wait()
+    assert told[-1] == {
+        "type": "compaction",
+        "state": "failed",
+        "message": "Cannot reach the language model server (Ollama).",
+    }
+
+
+# -- the request in the chat --
+
+
+def chat_reply(seen: list[dict], content: str = "S"):
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": content}})
+
+    return handler
+
+
+async def test_the_request_in_the_chat_is_the_reply_request_with_the_instruction():
+    seen: list[dict] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(chat_reply(seen))) as client:
+        upstreams = Upstreams({"gpu.test": "http://gpu.test"}, "http://tts.test", client)
+        llm = MemoryLLMService(
+            summary="They like tea.",
+            upstreams=upstreams,
+            server="gpu.test",
+            settings=MemoryLLMService.Settings(
+                model="m:7b",
+                system_instruction="Be brief.",
+                context_size=8192,
+                keep_alive=1800,
+                reasoning="off",
+            ),
+        )
+        live = [{"role": "user", "content": "Hi "}, {"role": "assistant", "content": "Hello!\n"}]
+        reply = await llm.chat_request(live)
+        assert await chat_summariser(llm, 5)(live, "Sum up.") == "S"
+    (body,) = seen
+    assert body["messages"] == [*reply, {"role": "user", "content": "Sum up."}]
+    assert reply[0] == {
+        "role": "system",
+        "content": f"Be brief.\n\n{SUMMARY_HEADER}\nThey like tea.",
+    }
+    assert reply[1:] == live
+    # As a reply asks: the same model, size, keep-alive and reasoning.
+    assert (body["model"], body["options"], body["keep_alive"]) == ("m:7b", {"num_ctx": 8192}, 1800)
+    assert body["think"] is False
+
+
+@pytest.mark.parametrize(("reasoning", "think"), [("on", True), ("default", None)])
+async def test_the_request_in_the_chat_asks_for_reasoning_as_the_replies_do(reasoning, think):
+    seen: list[dict] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(chat_reply(seen))) as client:
+        upstreams = Upstreams({"gpu.test": "http://gpu.test"}, "http://tts.test", client)
+        llm = MemoryLLMService(
+            upstreams=upstreams,
+            settings=MemoryLLMService.Settings(model="m", reasoning=reasoning),
+        )
+        await chat_summariser(llm, 5)([], "Sum up.")
+    assert seen[0].get("think") == think
+
+
+# -- compacting without a call --
+
+
+async def session_with(store, exchanges: int = 2, **settings) -> dict:
+    session = await store.create_session("m", "v", "Be brief.", **settings)
+    for i in range(exchanges):
+        await add(store, session["id"], "user", f"question {i}")
+        await add(store, session["id"], "assistant", f"answer {i}.")
+    return await store.get_session(session["id"])
+
+
+def test_a_session_s_instruction_is_the_one_a_call_starts_with():
+    upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", None)
+    session = {
+        "system_prompt": "Be brief.",
+        "sound_tags": True,
+        "sound_tag_prompt": "Use tags.",
+        "summary": "They like tea.",
+    }
+    llm = MemoryLLMService(
+        summary=session["summary"],
+        upstreams=upstreams,
+        settings=MemoryLLMService.Settings(model="m", system_instruction="Be brief.\n\nUse tags."),
+    )
+    assert session_instruction(session) == llm.settings.system_instruction
+    assert session_instruction({**session, "system_prompt": "", "sound_tags": False}) == (
+        f"{SUMMARY_HEADER}\nThey like tea."
+    )
+
+
+async def test_compacting_a_session_without_a_call_in_the_chat(store):
+    session = await session_with(store, compaction="chat", context_size=8192, reasoning="off")
+    seen: list[dict] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(chat_reply(seen, "New."))) as client:
+        upstreams = Upstreams({"gpu.test": "http://gpu.test"}, "http://tts.test", client)
+        in_chat = session_chat_summariser(upstreams, session, "gpu.test", ThinkOption(), 5)
+        result = await compact_session(store, session, Summariser(), in_chat, 1000, asyncio.Event())
+    stored = await store.messages(session["id"])
+    assert result == {"summary": "New.", "summary_upto": stored[1]["id"], "folded": 2, "kept": 2}
+    assert (await store.get_session(session["id"]))["summary"] == "New."
+    (body,) = seen
+    assert body["messages"] == [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "question 0"},
+        {"role": "assistant", "content": "answer 0."},
+        {"role": "user", "content": DEFAULT_COMPACTION_PROMPT},
+    ]
+    assert (body["options"], body["think"]) == ({"num_ctx": 8192}, False)
+
+
+async def test_compacting_a_session_without_a_call_separately(store):
+    session = await session_with(store, compaction_keep=0)
+    summarise = Summariser("All of it.")
+    result = await compact_session(
+        store, session, summarise, ChatSummariser(), 1000, asyncio.Event()
+    )
+    assert (result["folded"], result["kept"]) == (4, 0)
+    assert len(summarise.calls[0][1]) == 4
+
+
+@pytest.mark.parametrize(
+    ("exchanges", "failure", "message", "failed"),
+    [
+        (1, None, "There is too little to compact: only 2 messages after the summary.", False),
+        (2, UpstreamError("down", "unreachable"), "Cannot reach the language model server", True),
+        (2, "", "The model wrote no summary.", True),
+    ],
+)
+async def test_compacting_without_a_call_that_does_not_happen_stores_nothing(
+    store, exchanges, failure, message, failed
+):
+    session = await session_with(store, exchanges)
+    with pytest.raises(NotCompacted) as raised:
+        await compact_session(store, session, Summariser(failure), None, 1000, asyncio.Event())
+    assert raised.value.message.startswith(message)
+    assert raised.value.failed == failed
+    assert (await store.get_session(session["id"]))["summary"] == ""
+
+
+async def test_a_call_stops_a_compaction_without_a_call(store):
+    session = await session_with(store)
+    stop = asyncio.Event()
+
+    async def summarise(previous, messages):
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(compact_session(store, session, summarise, None, 1000, stop))
+    await asyncio.sleep(0.05)
+    stop.set()
+    with pytest.raises(NotCompacted, match="a call started"):
+        await task
+    assert (await store.get_session(session["id"]))["summary"] == ""

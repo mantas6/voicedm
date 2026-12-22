@@ -322,6 +322,59 @@
         </div>
         <div id="panel-memory" class="settings-body" role="tabpanel"
              aria-labelledby="tab-memory" hidden>
+          <section class="wide compaction" aria-labelledby="compaction-heading">
+            <h3 id="compaction-heading">Earlier conversation</h3>
+            <div class="size-row">
+              <button id="compact-now" type="button" class="button"
+                      aria-describedby="compact-hint">Compact now</button>
+              <small id="compact-hint">Folds older messages into the summary now, instead
+                of when the conversation outgrows the context size.</small>
+            </div>
+            <p id="compact-note" class="prompt-note" role="status"></p>
+          </section>
+          <div class="wide size-field">
+            <label for="compaction">How the summary is written</label>
+            <div class="size-row">
+              <select id="compaction" aria-describedby="compaction-hint">
+                <option value="separate">In a request of its own</option>
+                <option value="chat">At the end of the chat</option>
+              </select>
+              <small id="compaction-hint"></small>
+            </div>
+          </div>
+          <div class="wide size-field">
+            <label for="compaction-keep">Messages that stay word for word</label>
+            <div class="size-row">
+              <select id="compaction-keep" aria-describedby="compaction-keep-hint">
+                <option value="-1">About the newer half</option>
+                <option value="0">None</option>
+                <option value="2">The last 2</option>
+                <option value="4">The last 4</option>
+                <option value="6">The last 6</option>
+                <option value="8">The last 8</option>
+                <option value="10">The last 10</option>
+                <option value="16">The last 16</option>
+                <option value="20">The last 20</option>
+              </select>
+              <small id="compaction-keep-hint">What the model still reads in full after a
+                compaction, next to the summary. If they alone do not fit in the context
+                size, fewer stay.</small>
+            </div>
+          </div>
+          <div id="compaction-prompt-field" class="wide default-text">
+            <label for="compaction-prompt">Asked at the end of the chat</label>
+            <small id="compaction-prompt-hint" class="default-text-hint">Sent to the model as
+              one more message when the summary is written at the end of the chat. It has to
+              tell the model firmly to write a summary instead of answering in its
+              role.</small>
+            <textarea id="compaction-prompt" rows="6" maxlength="2000"
+                      aria-describedby="compaction-prompt-hint compaction-prompt-state"></textarea>
+            <div class="default-text-row">
+              <button id="reset-compaction-prompt" type="button" class="button">Reset to default</button>
+              <small id="compaction-prompt-state" class="default-text-state"></small>
+            </div>
+          </div>
+          <h3 class="wide memory-section">Models in memory</h3>
           <div class="wide size-field">
             <div class="size-row">
               <button id="unload-models" type="button" class="button"

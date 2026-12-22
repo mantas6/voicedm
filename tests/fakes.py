@@ -25,6 +25,11 @@ class FakeBot:
         self.stubborn: asyncio.Event | None = None  # if given, a call ignores cancelling until set
         self.running = 0  # calls running now
         self.most_running = 0  # the most calls that ever ran at once
+        self.think_dropped: dict = {}  # think values left out for a model
+        # What its calls answer "Compact now" with, one by one (None: started); asked
+        # once the list is empty, they answer that it started.
+        self.compacts: list[str | None] = []
+        self.compacted = 0  # how often its calls were asked to compact
 
     async def load(self) -> None:
         self.loaded = True
@@ -60,7 +65,11 @@ class FakeBot:
             self.typed.append(text)
             self.kinds.append(kind)
 
-        await call.attach(apply, end, typed)
+        async def compact() -> str | None:
+            self.compacted += 1
+            return self.compacts.pop(0) if self.compacts else None
+
+        await call.attach(apply, end, typed, compact=compact)
         try:
             crash = asyncio.create_task(self.crash.wait())
             finished = asyncio.create_task(done.wait())

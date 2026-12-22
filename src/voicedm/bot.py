@@ -54,9 +54,11 @@ from pipecat.workers.runner import WorkerRunner
 from voicedm.config import PARAKEET, WHISPER, Config
 from voicedm.memory import (
     CallMemory,
+    Compaction,
     MemoryLLMService,
     OllamaServerFrame,
     build_context,
+    chat_summariser,
     ollama_summariser,
 )
 from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOption
@@ -766,6 +768,9 @@ class Bot:
             lambda: reasoning,
             think,
         )
+        # How the session compacts (separately or in the chat, how many messages
+        # stay, the instruction in the chat); a change applies from the next fold.
+        compaction = Compaction.of(session)
 
         def memory_news(message: dict) -> None:
             send(message)
@@ -777,7 +782,17 @@ class Bot:
 
         # The budget follows the context window and the system instruction; the page
         # is told when a fold starts, ends and is switched in.
-        memory = CallMemory(store, session, context, llm, summarise, notify=memory_news)
+        memory = CallMemory(
+            store,
+            session,
+            context,
+            llm,
+            summarise,
+            notify=memory_news,
+            in_chat=chat_summariser(llm, config.summary_timeout),
+            compaction=lambda: compaction,
+            service=lambda: upstreams.service(llm.server),
+        )
 
         @llm.event_handler("on_context_changed")
         async def on_context_changed(llm) -> None:
@@ -892,6 +907,7 @@ class Bot:
                 silence.set_seconds(changes["silence_timeout"])
             if "silence_message" in changes:
                 silence.message = effective_silence_message(changes["silence_message"])
+            compaction.update(changes)
             frames = settings_frames(changes)
             if frames:
                 await worker.queue_frames(frames)
@@ -971,7 +987,9 @@ class Bot:
             await typed.send(text)
 
         # Settings changed while the pipeline was being set up are applied now.
-        await call.attach(update_settings, end_call, type_text, silence.describing)
+        await call.attach(
+            update_settings, end_call, type_text, silence.describing, memory.compact_now
+        )
 
         connected = asyncio.Event()
 

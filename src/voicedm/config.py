@@ -76,6 +76,35 @@ DEFAULT_SUMMARY_PROMPT = (
     "markdown, under 200 words. Reply with the summary only."
 )
 
+# How a session's summary is written (``compaction``; see memory.py): by a request of
+# its own with the summary instructions and a transcript of the messages folded (the
+# model reads all of it afresh), or by asking at the end of the call's own chat,
+# whose start the server has read already. Later sessions copy theirs.
+COMPACT_SEPARATE = "separate"
+COMPACT_IN_CHAT = "chat"
+COMPACTIONS = (COMPACT_SEPARATE, COMPACT_IN_CHAT)
+DEFAULT_COMPACTION = COMPACT_SEPARATE
+# How many of the newest messages a compaction keeps word for word
+# (``compaction_keep``): -1 for about the newer half (automatic), else that many.
+COMPACT_KEEP_AUTO = -1
+COMPACTION_KEEPS = (COMPACT_KEEP_AUTO, 0, 2, 4, 6, 8, 10, 16, 20)
+DEFAULT_COMPACTION_KEEP = COMPACT_KEEP_AUTO
+# What the model is asked at the end of the chat for a summary in the chat
+# (``compaction_prompt``; a session may have its own). Firm, as the model is in the
+# middle of a conversation, in its role, and must write a summary instead of a reply.
+DEFAULT_COMPACTION_PROMPT = (
+    "[Not from the user] Pause the conversation here. This message comes from the "
+    "system that keeps the memory of this conversation, not from the user, so do not "
+    "answer it in your role and do not go on with the conversation. Instead, write a "
+    "summary of the whole conversation so far, including the summary of the earlier "
+    "conversation in your instructions if there is one, so that it can replace all of "
+    "it: facts about the user, names, numbers, preferences, decisions, promises and "
+    "open questions, and what was talked about. Keep to what was said and add nothing "
+    "of your own. Drop small talk and filler. Write plain third-person sentences, no "
+    "lists, headings or markdown, under 200 words. Reply with the summary only."
+)
+COMPACTION_PROMPT_LENGTH = 2000
+
 
 def parse_urls(value: str | Iterable[str]) -> tuple[str, ...]:
     """Ollama base URLs from a comma-separated list (or an iterable of them), in the

@@ -25,6 +25,7 @@ def test_fresh_database_gets_the_schema(tmp_path):
         "system_prompt", "summary", "summary_upto", "expressions", "context_size",
         "prompt_id", "keep_alive", "vad_stop_ms", "stt_engine", "silence_timeout",
         "reasoning", "sound_tags", "sound_tag_prompt", "silence_message",
+        "compaction", "compaction_keep", "compaction_prompt",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     assert columns == {
@@ -605,3 +606,40 @@ async def test_saved_prompts_outlive_the_sessions(store):
     prompt = await store.create_prompt("Brief", "Be brief.")
     await store.delete_session(session["id"])
     assert await store.get_prompt(prompt["id"]) == prompt
+
+
+async def test_a_session_from_before_compacts_as_before(tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    added = next(i for i, m in enumerate(MIGRATIONS) if "compaction" in m)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:added])
+    assert migrate(conn) == added
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, voice, system_prompt)"
+        " VALUES ('c', 'u', 'm', 'v', 'p')"
+    )
+    conn.close()
+    monkeypatch.undo()
+
+    s = Storage(path)
+    assert s.version == len(MIGRATIONS)
+    session = await s.get_session(1)
+    assert (session["compaction"], session["compaction_keep"]) == ("separate", -1)
+    assert session["compaction_prompt"] is None and session["updated_at"] == "u"
+    s.close()
+
+
+async def test_a_session_stores_how_it_compacts(store):
+    session = await store.create_session("m", "v", "p")
+    assert (session["compaction"], session["compaction_keep"]) == ("separate", -1)
+    assert session["compaction_prompt"] is None
+    other = await store.create_session(
+        "m", "v", "p", compaction="chat", compaction_keep=4, compaction_prompt="Sum up."
+    )
+    assert (other["compaction"], other["compaction_keep"]) == ("chat", 4)
+    assert other["compaction_prompt"] == "Sum up."
+    updated = await store.update_session(
+        session["id"], compaction="chat", compaction_keep=0, compaction_prompt="Briefly."
+    )
+    assert (updated["compaction"], updated["compaction_keep"]) == ("chat", 0)
+    assert updated["compaction_prompt"] == "Briefly."

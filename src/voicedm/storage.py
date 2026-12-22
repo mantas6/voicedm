@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from voicedm.config import (
+    DEFAULT_COMPACTION,
+    DEFAULT_COMPACTION_KEEP,
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_KEEP_ALIVE,
     DEFAULT_REASONING,
@@ -188,6 +190,15 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE photo_settings ADD COLUMN keep_alive INTEGER NOT NULL DEFAULT 300;
     """,
+    # How the session's summary is written ('separate' or 'chat', see
+    # ``memory``), how many of the newest messages a compaction keeps word for word
+    # (-1: about the newer half), and the session's own instruction for a summary in
+    # the chat (null for the built-in one). Older sessions get what they ran with.
+    """
+    ALTER TABLE sessions ADD COLUMN compaction TEXT NOT NULL DEFAULT 'separate';
+    ALTER TABLE sessions ADD COLUMN compaction_keep INTEGER NOT NULL DEFAULT -1;
+    ALTER TABLE sessions ADD COLUMN compaction_prompt TEXT;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -206,6 +217,9 @@ SESSION_FIELDS = (
     "sound_tags",
     "sound_tag_prompt",
     "prompt_id",
+    "compaction",
+    "compaction_keep",
+    "compaction_prompt",
 )
 
 # The kinds a message can have besides plain speech or reply (``kind`` null): a user
@@ -345,14 +359,17 @@ class Storage:
         sound_tags: bool,
         sound_tag_prompt: str | None,
         prompt_id: int | None,
+        compaction: str,
+        compaction_keep: int,
+        compaction_prompt: str | None,
     ) -> dict:
         stamp = now()
         cursor = self._conn.execute(
             "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
             " system_prompt, expressions, context_size, keep_alive, vad_stop_ms,"
             " stt_engine, silence_timeout, silence_message, reasoning, sound_tags,"
-            " sound_tag_prompt, prompt_id)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " sound_tag_prompt, prompt_id, compaction, compaction_keep, compaction_prompt)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 stamp,
                 stamp,
@@ -371,6 +388,9 @@ class Storage:
                 int(sound_tags),
                 sound_tag_prompt,
                 prompt_id,
+                compaction,
+                compaction_keep,
+                compaction_prompt,
             ),
         )
         return self._get_session(cursor.lastrowid)
@@ -435,6 +455,9 @@ class Storage:
         sound_tags: bool = False,
         sound_tag_prompt: str | None = None,
         prompt_id: int | None = None,
+        compaction: str = DEFAULT_COMPACTION,
+        compaction_keep: int = DEFAULT_COMPACTION_KEEP,
+        compaction_prompt: str | None = None,
     ) -> dict:
         return await self._run(
             self._create_session,
@@ -453,14 +476,18 @@ class Storage:
             sound_tags,
             sound_tag_prompt,
             prompt_id,
+            compaction,
+            compaction_keep,
+            compaction_prompt,
         )
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
         """Change some of model, Ollama server, voice, system prompt, expressions,
         context size, keep-alive time, speech pause, speech recogniser, silence timer
         (how long, and the text the model gets), reasoning, sound tags (whether, and
-        the instruction) and saved prompt id. None if no such session; IntegrityError
-        for the id of a saved prompt that does not exist."""
+        the instruction), saved prompt id and compaction (how, how many messages it
+        keeps, and the instruction in the chat). None if no such session;
+        IntegrityError for the id of a saved prompt that does not exist."""
         return await self._run(self._update_session, session_id, changes)
 
     async def delete_session(self, session_id: int) -> bool:

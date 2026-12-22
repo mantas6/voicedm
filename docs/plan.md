@@ -639,9 +639,12 @@ silence before each spoken reply. Each session has a reasoning setting (`reasoni
 model does as Ollama does for it by default; `on` sends `think: true`, `off` sends
 `think: false`. A change during a call applies from the next reply, through an
 update-settings frame, and never reloads the model (the option only changes how the
-model writes). Summaries are not spoken, so reasoning there only costs time: they
-send `think: false` when the setting is off and nothing otherwise, never `true`. The
-warm-up writes nothing and sends no `think`.
+model writes). Summaries are not spoken, so reasoning there only costs time: a
+summary in a request of its own sends `think: false` when the setting is off and
+nothing otherwise, never `true`. A summary written at the end of the chat sends what
+the replies send, `true` included, as on some models the value changes how the
+prompt is laid out and another one would lose the cache (see Memory). The warm-up
+writes nothing and sends no `think`.
 
 A call must never fail because of the setting:
 
@@ -840,8 +843,11 @@ sessions (
   sound_tags    INTEGER NOT NULL DEFAULT 0, -- ask the model for sound tags, clean them
   sound_tag_prompt TEXT,         -- the session's instruction for them; NULL: built-in
   silence_message TEXT,          -- what a silence sends the model; NULL: built-in
-  prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL
+  prompt_id     INTEGER REFERENCES prompts(id) ON DELETE SET NULL,
                                  -- saved prompt the text was picked from or saved as
+  compaction    TEXT NOT NULL DEFAULT 'separate', -- how the summary is written: separate, chat
+  compaction_keep INTEGER NOT NULL DEFAULT -1, -- messages a compaction keeps; -1: about half
+  compaction_prompt TEXT         -- what is asked at the end of the chat; NULL: built-in
 )
 
 messages (
@@ -992,18 +998,104 @@ prompt, so the prompt layout is designed to keep that start stable:
   that model or conversation. Measured on a small English chat model, recent text
   came to about 4.3 characters per token including the template, so at 4k a prompt
   just under the budget was about 2050 tokens.
-- **Folding:** when the recent messages exceed the budget, the older half is folded
-  into the summary in one step: one separate, non-streamed `/api/chat` request (the
-  `VOICEDM_SUMMARY_PROMPT` instructions, then the previous summary and the messages
-  being folded as a `User:` / `Assistant:` transcript, interrupted replies marked)
-  returns the new summary, which is stored with `summary_upto` = the id of the last
-  folded message. Then the call switches to the new summary and drops the folded
-  messages from its context. That costs one full prompt read and then stays cached
-  again. It is not done on every turn: after a fold about half the budget is left.
-  Full messages always stay in the database.
-- **Which half:** the cut closest to half of the recent text that makes the recent
-  window start with a user message; only if there is none may it start with a reply.
-  The newest message always stays.
+- **Folding:** when the recent messages exceed the budget, the older ones (see "How
+  many stay") are folded into the summary in one step: one non-streamed `/api/chat`
+  request (see "How the summary is written") returns the new summary, which is stored
+  with `summary_upto` = the id of the last folded message. Then the call switches to
+  the new summary and drops the folded messages from its context. It is not done on
+  every turn: after a fold about half the budget is left. If the messages are still
+  over budget after a fold (a session reopened with a much smaller context size, the
+  kept messages alone too long, a fold in the chat that took less), the next fold
+  follows at once. Full messages always stay in the database.
+- **How the summary is written** (the session's `compaction`, "How the summary is
+  written" in Settings; a change mid-call applies from the next fold):
+  - `separate` (the default, as before): a request of its own, the
+    `VOICEDM_SUMMARY_PROMPT` instructions as the system message, then the previous
+    summary and the messages being folded as a `User:` / `Assistant:` transcript
+    (interrupted replies marked). Its prompt has nothing in common with the chat's, so
+    the model reads all of it. Reasoning: asked for none when the session's reasoning
+    is off, nothing asked otherwise.
+  - `chat`: the call's own chat, exactly as its last reply request sent it (same
+    model, server, context size, keep-alive, `think` value, and system instruction
+    with the current summary), cut after the last folded message, with one more user
+    message: the session's `compaction_prompt` (the built-in one unless changed; it
+    tells the model firmly that the message is not from the user and to write a
+    summary of the whole conversation so far, the earlier summary included, keeping
+    to what was said, instead of replying in its role). The start of that request is
+    what Ollama read for the replies (a prefix of a cached prompt is cached), so the
+    model reads only the instruction and writes the summary, which replaces the old
+    one (the old one is in the system instruction, so the new one covers it). The
+    request is built from the call's live context, which keeps each reply as the
+    model wrote it (see Storage), not from the stored messages. It asks for reasoning as the replies do, not as the
+    separate request does: on some models the `think` value changes how the start of
+    the prompt is laid out (see the measurements below), and reasoning comes apart
+    from the summary (`message.thinking`, or `clean_summary` for inline tags) and is
+    never kept. The summary is asked of the folded part only, not of the whole chat:
+    it then covers exactly what leaves the context, the kept messages are not said
+    twice (once summed up, once word for word), the request is shorter, and it hits
+    the cache all the same.
+  - Room in the window: a fold in the chat folds no more than fits in the budget next
+    to its instruction (`budget − len(instruction) − 15`, see `fold_within`), cutting
+    before a user message where it can; the rest goes in the next fold. The summary
+    is written into the quarter of the window kept for a reply. A request that did not
+    fit would be cut at the front by Ollama, losing the system prompt and the cache.
+  - After the fold the system instruction holds the new summary, so the next reply
+    reads its (now short) prompt afresh, with either way of writing it. A turn
+    answered on the old context while the summary was being written may have to read
+    its whole prompt again too, with either way: the summary request can take the
+    place of the chat in Ollama's cache.
+  - Measured on a CPU-only Ollama server with a small (4B) model that takes the
+    reasoning setting, context size 8192, on a made-up conversation of 36 messages
+    (about 3,450 tokens) of which the older 18 were folded; tokens read and the time
+    to read them (`prompt_eval_count`, `prompt_eval_duration`), after a reply request
+    on the whole conversation:
+
+    | Request | Reasoning off | Reasoning on |
+    |---|---|---|
+    | In the chat, `think` as the replies | 1,986 tokens in 1.8 s | 2,003 tokens in 1.9 s |
+    | In the chat, no `think` | 2,003 tokens in 2.0 s | 2,003 tokens in 4.2 s |
+    | Separate request, read cold | 1,864 tokens in 18.5 s | — |
+    | The whole conversation, read cold | 3,450 tokens in 20 s | 3,450 tokens in 20 s |
+
+    `prompt_eval_count` counts the whole prompt, cached or not; only the time shows
+    what was read, and it varied with the load of the server, which was shared. In
+    the chat only the instruction was new (about 2 s). With reasoning on, leaving
+    `think` out, as a separate summary does, lost part of the cache (4.2 s), as the
+    model's template lays the prompt out differently, so the replies' value is used.
+    Writing the summary took the same either way (60 to 80 s for 600 to 900 tokens
+    there, reasoning included), so a summary in the chat saves the reading: about
+    16 s of 80 there, more on a longer conversation. The summaries were usable both
+    ways, with the same facts; the model also wrote a lone closing reasoning marker in
+    the chat with `think: false`, which `clean_summary` cut away (and the call then
+    stops sending it `think: false`; see Reasoning). A model tuned for role play
+    sometimes kept to its role and added things of its own to the summary, written
+    in the chat or not.
+- **How many stay** (the session's `compaction_keep`, "Messages that stay word for
+  word" in Settings): `-1` (automatic, the default) folds about the older half: the
+  cut closest to half of the recent text that makes the recent window start with a
+  user message; only if there is none may it start with a reply. The newest message
+  always stays. A number N (0, 2, 4, 6, 8, 10, 16 or 20) folds all but the newest N
+  messages, keeping one or more extra so that the kept ones start with a user message
+  where they can. N = 0 folds everything up to the last reply; a user message after
+  it (whose reply may be under way) stays. If the newest N alone are over the budget,
+  the older half goes instead when that folds more, so the prompt always gets back
+  within the budget (over several folds if need be). It applies to both ways of
+  writing the summary and to "Compact now".
+- **Compact now:** the person can ask for a fold at once, whatever the budget
+  (`POST /api/sessions/{id}/compact`, the button in Settings). It folds what the
+  settings say (about the older half, or all but the newest N), but at least one
+  exchange (two messages); with less there is "too little to compact". During a call
+  the call's own fold starts, under the same rules as one that is due: in the
+  background, switched in between two requests, never corrupting a turn under way;
+  one already running is not started twice ("A compaction is running already.").
+  Without a call the server writes the summary in the request, from the stored
+  messages and the session's settings (for `chat`: the request a new call would start
+  with, system instruction and the messages as the last call's context held them,
+  cut after the last folded one, with the instruction; a model still loaded since
+  that call may have all of it cached up to the instruction). One runs per session at a time, and an
+  offer for that session stops it first and waits until it is over: before the
+  summary is written nothing is stored, after it the store finishes, so the call
+  starts from one summary or the other, never in between.
 - **Model:** the call's current model summarises, on the call's current server and
   with its context size, so no second model has to be loaded and the loaded one is not
   reloaded. Its thinking comes apart from the summary on the native API; inline
@@ -1024,14 +1116,15 @@ prompt, so the prompt layout is designed to keep that start stable:
 - **What the page is told:** the server sends `{"type": "compaction", "state":
   "started"}` when a fold is due and its summary request is about to go out (not when
   folding is only checked), then `{"type": "compaction", "state": "done", "summary":
-  ..., "summary_upto": id}` once the new summary is stored, or `{"type": "compaction",
-  "state": "failed"}`, and `{"type": "compaction", "state": "switched"}` once the LLM
+  ..., "summary_upto": id, "folded": n, "kept": n}` once the new summary is stored,
+  or `{"type": "compaction", "state": "failed", "message": ...}` (why, in plain
+  words), and `{"type": "compaction", "state": "switched"}` once the LLM
   service uses the new summary (a refused switch sends nothing). A fold cancelled
   with the call sends nothing more. These explain the slow turns around a fold: a turn
   waits behind the summary request, and the first turn after the switch is slow
   because the start of the prompt changed, so Ollama reads the conversation from the
   start again. The turn that waited is not read again: its prompt is unchanged, and
-  Ollama was seen to keep what it had read of it across the summary request.
+  Ollama was seen to keep what it had read of it across a separate summary request.
 - **Failures** (Ollama down, timeout after `VOICEDM_SUMMARY_TIMEOUT`, empty summary)
   are logged and change nothing, neither the context nor the database; the fold is
   tried again after the next reply. The call carries on regardless; the page hears
@@ -1063,7 +1156,9 @@ summary as a collapsed "Earlier conversation summary" block above the history. D
 a call the block is replaced in place (kept open if it was) or added when a fold's
 `done` message brings a new summary; the folded messages stay listed below it.
 
-The summary prompt is a config value; the budget follows each session's context size.
+The instructions of the separate request are a config value
+(`VOICEDM_SUMMARY_PROMPT`); the instruction in the chat and how many messages stay
+are settings of each session; the budget follows each session's context size.
 
 ## HTTP API
 
@@ -1077,11 +1172,12 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default` |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default`; `compaction` (`separate` or `chat`), `compaction_keep` (-1, 0, 2, 4, 6, 8, 10, 16 or 20) and `compaction_prompt` (the rules of `sound_tag_prompt`), with `compaction_prompt_effective` and `compaction_prompt_default`, and `compacting` (a compaction asked for without a call runs on it) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
 | `DELETE` | `/api/prompts/{id}` | Delete a saved prompt (204) |
+| `POST` | `/api/sessions/{id}/compact` | Compact now (see Memory): during a call 202 `{"state": "started"}`, and the call tells how it goes; without one 200 `{"state": "done", "summary", "summary_upto", "folded", "kept"}` once stored; 409 with a plain-words `detail` for too little to compact, one running already, the call still starting, or a call that started meanwhile; 502 when the model failed |
 | `POST` | `/api/sessions/{id}/messages` | A message typed during a call: `{"text": ...}` goes to the call running on the session as the user's turn (see Typed messages); 204, 409 if no call runs on it, 422 for text that is empty after trimming or over 2000 characters |
 | `POST` | `/api/sessions/{id}/photos` | A photo sent during a call (the body: a JPEG or PNG, at most 10 MB): the photo model describes it and the call takes the description as the user's turn (see Photos); `{"description": ...}`, 409 if no call runs on it or no photo model is chosen, 413, 415, 502 when it could not be described |
 | `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "max_bytes"}` (model and server null for none, prompt null for the built-in one; `keep_alives` the times that can be chosen) |
@@ -1149,7 +1245,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   the session: see Headset button), Sounds ("voice actions as sounds", "ask the model for sound tags"
   with its instruction in a text field under it), Silence ("When you say nothing",
   and under it "Said to the model for you", the message a silence sends) and Memory
-  (the unload button and the memory in use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
+  (the earlier conversation's compaction, then the unload button and the memory in
+  use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
   and right arrows move between them (round the ends), Home and End go to the first
   and last, and only the selected tab is in the Tab order. Settings opens on the tab
   used last, remembered in `localStorage` (if storage is blocked, only until the page
@@ -1214,6 +1311,20 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   unloaded, and from which server when there are several; "Nothing was loaded."; or
   why a server failed, in red), and during a call that the next reply loads the model
   again.
+- The earlier conversation, at the top of the Memory tab: "Compact now" with a
+  one-line note on what it does, and under it a note in plain words: "Compacting…"
+  while one runs (in the call, asked for here, or without a call from another page),
+  then what it did ("Compacted: 6 messages went into the summary, and the newest 4
+  stay word for word."), why there was nothing to do (not in red), or "Could not
+  compact:" and why (in red). The button is disabled while one runs. The note also
+  tells of folds the call makes by itself. Then "How the summary is written" ("In a
+  request of its own" or "At the end of the chat", with one sentence on what each
+  does and costs beside it), "Messages that stay word for word" ("About the newer
+  half", "None", "The last 2" … "The last 20") and "Asked at the end of the chat",
+  the instruction for a summary in the chat, a text field that works as the sound
+  tag instruction and the silence message do (stored on leaving it, the tab or
+  Settings; dimmed while the summary is written in a request of its own; Reset to
+  default). A heading, "Models in memory", separates these from the unload button.
 - Memory in use, under the unload button, with a Refresh button: a box per Ollama
   server (labelled "Ollama", or "Ollama on" and the server label when there are
   several), listing each loaded model with the memory it holds, whether it is on the
@@ -1544,7 +1655,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_DEFAULT_VOICE` | first listed voice | Voice for new sessions |
 | `VOICEDM_STUN_URL` | unset | Optional STUN server |
 | `VOICEDM_TTS_TIMEOUT` | `120` | Seconds; allows for a TTS cold start |
-| `VOICEDM_SUMMARY_PROMPT` | built in | Instructions for writing the summary |
+| `VOICEDM_SUMMARY_PROMPT` | built in | Instructions for writing the summary in a request of its own (the instruction in the chat is a session setting) |
 | `VOICEDM_SUMMARY_TIMEOUT` | `300` | Seconds for one summarisation request |
 | `VOICEDM_SESSION_MAX_AGE_DAYS` | `14` | Sessions not used for this many days are deleted; `0` keeps them all |
 | `VOICEDM_SESSION_KEEP_MESSAGES` | `200` | Sessions with at least this many messages (silences not counted) are never deleted for their age; `0` lets them go too |

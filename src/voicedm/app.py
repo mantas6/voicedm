@@ -33,13 +33,19 @@ from pydantic import (
     StringConstraints,
 )
 from starlette.datastructures import Headers
-from starlette.responses import FileResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.staticfiles import NotModifiedResponse
 from starlette.types import Scope
 
 from voicedm import __version__
 from voicedm.config import (
+    COMPACTION_KEEPS,
+    COMPACTION_PROMPT_LENGTH,
+    COMPACTIONS,
     CONTEXT_SIZES,
+    DEFAULT_COMPACTION,
+    DEFAULT_COMPACTION_KEEP,
+    DEFAULT_COMPACTION_PROMPT,
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_KEEP_ALIVE,
     DEFAULT_REASONING,
@@ -55,6 +61,18 @@ from voicedm.config import (
     Config,
 )
 from voicedm.host_memory import host_memory
+from voicedm.memory import (
+    ALREADY_RUNNING,
+    NotCompacted,
+    compact_session,
+    effective_compaction_prompt,
+    memory_budget,
+    ollama_summariser,
+    session_chat_summariser,
+    session_instruction,
+    stored_compaction_prompt,
+)
+from voicedm.ollama_llm import Dropped, ThinkOption
 from voicedm.photos import (
     DEFAULT_PHOTO_PROMPT,
     MAX_PHOTO_BYTES,
@@ -121,6 +139,8 @@ EndHandler = Callable[[str, str | None, bool], Awaitable[None]]
 TextHandler = Callable[[str, str | None], Awaitable[None]]
 # A photo of the call is being described (True), or no longer (False)
 PhotoHandler = Callable[[bool], None]
+# Compact the call's session now: None once started, else why not
+CompactHandler = Callable[[], Awaitable[str | None]]
 
 # Seconds a call has to end once asked to (shutdown, replaced by a reconnect, taken
 # over) before its task is cancelled outright.
@@ -176,6 +196,7 @@ class ActiveCall:
         self._end: EndHandler | None = None
         self._text: TextHandler | None = None
         self._photo: PhotoHandler | None = None
+        self._compact: CompactHandler | None = None
         self._pending: dict[str, Any] = {}
 
     async def update_settings(self, changes: dict[str, Any]) -> None:
@@ -190,12 +211,14 @@ class ActiveCall:
         end: EndHandler | None = None,
         text: TextHandler | None = None,
         photo: PhotoHandler | None = None,
+        compact: CompactHandler | None = None,
     ) -> None:
         """Called by the bot once its pipeline can take settings changes."""
         self._handler = handler
         self._end = end
         self._text = text
         self._photo = photo
+        self._compact = compact
         pending, self._pending = self._pending, {}
         if pending:
             await handler(pending)
@@ -205,6 +228,7 @@ class ActiveCall:
         self._end = None
         self._text = None
         self._photo = None
+        self._compact = None
 
     @property
     def takes_text(self) -> bool:
@@ -225,6 +249,13 @@ class ActiveCall:
         longer."""
         if self._photo is not None:
             self._photo(on)
+
+    async def compact(self) -> str | None:
+        """Start compacting the call's session now: None once started, else why not,
+        in plain words."""
+        if self._compact is None:
+            return "The call is still starting; try again in a moment."
+        return await self._compact()
 
     async def end(self, reason: str, message: str | None = None, retry: bool = False) -> None:
         """End the call and wait for it to be over: through the pipeline, which tells
@@ -289,11 +320,43 @@ class CallSlot:
             self.call = None
 
 
+class Compactions:
+    """Compactions the person asked for on sessions without a call: one at a time per
+    session. A call starting on such a session stops it first (``stop``)."""
+
+    def __init__(self) -> None:
+        self._running: dict[int, tuple[asyncio.Task, asyncio.Event]] = {}
+
+    def running(self, session_id: int) -> bool:
+        return session_id in self._running
+
+    def start(
+        self, session_id: int, compact: Callable[[asyncio.Event], Awaitable[dict]]
+    ) -> asyncio.Task:
+        """Run ``compact`` (given the event that stops it) for ``session_id``; the
+        caller has checked that none runs for it."""
+        stop = asyncio.Event()
+        task = asyncio.create_task(compact(stop))
+        self._running[session_id] = (task, stop)
+        task.add_done_callback(lambda _: self._running.pop(session_id, None))
+        return task
+
+    async def stop(self, session_id: int) -> None:
+        """Stop the compaction of ``session_id``, if one runs, and wait until it is
+        over: either its summary is stored or nothing is."""
+        if session_id in self._running:
+            task, stop = self._running[session_id]
+            stop.set()
+            await asyncio.wait({task})
+
+
 class CallRunner(Protocol):
     """What the app needs from the bot; tests substitute a fake."""
 
     # The models (server, name) seen reasoning in calls since the server started.
     reasoned: set[tuple[str | None, str]]
+    # The ``think`` values left out for a model (see ``ollama_llm.ThinkOption``).
+    think_dropped: Dropped
 
     async def load(self) -> None: ...
 
@@ -398,6 +461,26 @@ def offered_reasoning(reasoning: str) -> str:
 Reasoning = Annotated[StrictStr, AfterValidator(offered_reasoning)]
 
 
+def known_compaction(how: str) -> str:
+    if how not in COMPACTIONS:
+        raise ValueError(f"the compaction must be one of {', '.join(COMPACTIONS)}")
+    return how
+
+
+CompactionHow = Annotated[StrictStr, AfterValidator(known_compaction)]
+
+
+def offered_compaction_keep(count: int) -> int:
+    if count not in COMPACTION_KEEPS:
+        raise ValueError(
+            f"the messages kept must be one of {', '.join(map(str, COMPACTION_KEEPS))}"
+        )
+    return count
+
+
+CompactionKeep = Annotated[StrictInt, AfterValidator(offered_compaction_keep)]
+
+
 class NewPrompt(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -489,6 +572,15 @@ class SessionPatch(BaseModel):
     # The saved prompt the system prompt was picked from or saved as; null for none.
     # The page keeps it so that it can offer to save the text over that prompt.
     prompt_id: StrictInt | None = None
+    # How the session's summary is written: "separate" (a request of its own) or
+    # "chat" (asked at the end of the call's chat); one of ``COMPACTIONS``.
+    compaction: CompactionHow = Field(default=None)
+    # How many of the newest messages a compaction keeps word for word, -1 for about
+    # the newer half; one of ``COMPACTION_KEEPS``.
+    compaction_keep: CompactionKeep = Field(default=None)
+    # The session's own instruction for a summary in the chat; null, empty or the
+    # built-in text is stored as null, which stands for the built-in one.
+    compaction_prompt: str | None = Field(default=None, max_length=COMPACTION_PROMPT_LENGTH)
 
 
 def create_app(
@@ -510,6 +602,7 @@ def create_app(
     ice_servers = [IceServer(urls=config.stun_url)] if config.stun_url else None
     webrtc = SmallWebRTCRequestHandler(ice_servers=ice_servers)
     slot = CallSlot()
+    compactions = Compactions()
 
     def in_call() -> int | None:
         return slot.call.session_id if slot.call else None
@@ -573,9 +666,10 @@ def create_app(
         return call if call and call.session_id == session_id else None
 
     def with_call_state(session: dict) -> dict:
-        """A session as the page gets it: whether a call runs on it, and the sound tag
-        instruction and the silence message in use and the built-in ones, for their
-        Reset buttons."""
+        """A session as the page gets it: whether a call runs on it, the sound tag
+        instruction, the silence message and the instruction for a summary in the
+        chat in use and the built-in ones, for their Reset buttons, and whether a
+        compaction asked for without a call runs on it."""
         return {
             **session,
             "in_call": active_call(session["id"]) is not None,
@@ -583,6 +677,11 @@ def create_app(
             "sound_tag_prompt_default": DEFAULT_SOUND_TAG_PROMPT,
             "silence_message_effective": effective_silence_message(session["silence_message"]),
             "silence_message_default": DEFAULT_SILENCE_MESSAGE,
+            "compaction_prompt_effective": effective_compaction_prompt(
+                session["compaction_prompt"]
+            ),
+            "compaction_prompt_default": DEFAULT_COMPACTION_PROMPT,
+            "compacting": compactions.running(session["id"]),
         }
 
     async def existing_session(request: Request, session_id: int) -> dict:
@@ -675,6 +774,11 @@ def create_app(
         stt_engine, silence_timeout = DEFAULT_STT_ENGINE, DEFAULT_SILENCE_TIMEOUT
         silence_message = None
         reasoning, sound_tags, sound_tag_text = DEFAULT_REASONING, False, None
+        compaction = {
+            "compaction": DEFAULT_COMPACTION,
+            "compaction_keep": DEFAULT_COMPACTION_KEEP,
+            "compaction_prompt": None,
+        }
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
             server, expressions = source["ollama_server"], source["expressions"]
@@ -683,6 +787,7 @@ def create_app(
             silence_timeout, reasoning = source["silence_timeout"], source["reasoning"]
             sound_tags, sound_tag_text = source["sound_tags"], source["sound_tag_prompt"]
             silence_message = source["silence_message"]
+            compaction = {name: source[name] for name in compaction}
             # A recogniser this server no longer runs is not passed on.
             if source["stt_engine"] in config.stt_engines:
                 stt_engine = source["stt_engine"]
@@ -713,6 +818,7 @@ def create_app(
             sound_tags=sound_tags,
             sound_tag_prompt=sound_tag_text,
             prompt_id=prompt_id,
+            **compaction,
         )
         return {**with_call_state(session), "messages": []}
 
@@ -752,6 +858,8 @@ def create_app(
             changes["sound_tag_prompt"] = stored_sound_tag_prompt(changes["sound_tag_prompt"])
         if "silence_message" in changes:
             changes["silence_message"] = stored_silence_message(changes["silence_message"])
+        if "compaction_prompt" in changes:
+            changes["compaction_prompt"] = stored_compaction_prompt(changes["compaction_prompt"])
         problem = None
         if "model" in changes or server is not None:
             problem = await upstreams.check_model(changes.get("model", current["model"]), server)
@@ -960,6 +1068,54 @@ def create_app(
             )
         return {"description": description}
 
+    @app.post("/api/sessions/{session_id}/compact", response_model=None)
+    async def compact(request: Request, session_id: int) -> dict | JSONResponse:
+        """Compact the session now, as its settings say, whatever the budget.
+
+        During a call the call's own fold starts (202, ``{"state": "started"}``); the
+        page hears how it goes over the call, as for any fold. Without a call the
+        summary is written here, and the answer is the stored ``summary`` and
+        ``summary_upto`` with how many messages were ``folded`` and ``kept``. 409
+        with the reason in plain words when there is too little to compact or a
+        compaction runs already; 502 when the model failed.
+        """
+        session = await existing_session(request, session_id)
+        upstreams, store = upstreams_of(request), store_of(request)
+        server = await upstreams.resolve_server(session["model"], session["ollama_server"])
+        # Checked after the last wait, so that nothing can start on it in between.
+        call = active_call(session_id)
+        if call is not None or compactions.running(session_id):
+            reason = await call.compact() if call else ALREADY_RUNNING
+            if reason:
+                raise HTTPException(status_code=409, detail=reason)
+            return JSONResponse(status_code=202, content={"state": "started"})
+        think = ThinkOption(dropped=bot.think_dropped, reasoned=bot.reasoned)
+        summarise = ollama_summariser(
+            upstreams,
+            lambda: session["model"],
+            config.summary_prompt,
+            config.summary_timeout,
+            lambda: server,
+            lambda: session["context_size"],
+            lambda: session["keep_alive"],
+            lambda: session["reasoning"],
+            think,
+        )
+        in_chat = session_chat_summariser(upstreams, session, server, think, config.summary_timeout)
+        budget = memory_budget(session["context_size"], session_instruction(session))
+        task = compactions.start(
+            session_id,
+            lambda stop: compact_session(
+                store, session, summarise, in_chat, budget, stop, upstreams.service(server)
+            ),
+        )
+        try:
+            # Not cancelled with the request: the summary is stored all the same.
+            result = await asyncio.shield(task)
+        except NotCompacted as e:
+            raise HTTPException(status_code=502 if e.failed else 409, detail=e.message) from e
+        return {"state": "done", **result}
+
     @app.post("/api/models/unload")
     async def unload_models(request: Request) -> list[dict]:
         """Unload every model each Ollama server has loaded, also those other programs
@@ -1074,6 +1230,9 @@ def create_app(
                 logger.opt(exception=task.exception()).error(f"Call {call.pc_id} failed")
 
         try:
+            # A compaction asked for without a call stops, or ends storing its
+            # summary, before the call reads the session.
+            await compactions.stop(body.session_id)
             answer = await webrtc.handle_web_request(
                 SmallWebRTCRequest(sdp=body.sdp, type=body.type), start_call
             )
