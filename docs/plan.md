@@ -907,7 +907,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   loads and can be used during a call. Its controls are in six tabs under the
   heading: Prompt (the system prompt and the saved prompts), Model (the model, context
   size, keep-alive, reasoning), Speech (voice, speech recognition, the pause that ends
-  what you said), Sounds ("voice actions as sounds", "ask the model for sound tags"
+  what you said; "Headset button mutes the microphone", a setting of the browser, not
+  the session: see Headset button), Sounds ("voice actions as sounds", "ask the model for sound tags"
   with its instruction in a text field under it), Silence ("When you say nothing",
   and under it "Said to the model for you", the message a silence sends) and Memory
   (the unload button and the memory in use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
@@ -1046,7 +1047,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
 - The state stays "speaking" while a reply still has unspoken text, and "listening"
   follows "bot stopped speaking" only after a short delay, because Pipecat reports a
   stop between sentences whenever synthesis is slower than playback.
-- Mute toggle.
+- Mute toggle. With "Headset button mutes the microphone" on, a headset's play/pause
+  button (or a media key) toggles it too: see Headset button.
 - Type: a button in the call controls, there only during a call (disabled while it
   connects or reconnects), opens a small dialog like Settings (a centred dialog, a
   sheet from the bottom on a phone) with a text field and Send. Enter sends,
@@ -1083,6 +1085,180 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
 
 The browser's echo cancellation and noise suppression are requested on the mic track,
 which is what makes barge-in work on a phone speaker.
+
+### Headset button
+
+"Headset button mutes the microphone" (Settings, Speech): during a call, a press of a
+headset's play/pause button mutes the microphone, and the next one unmutes it, the
+same mute as the Mute button and shown on it. A web page cannot read a headset's
+button; what it can get is the browser's media controls through the Media Session
+API, and only while the browser counts the page as the media playing. So it works
+where the phone passes the button to the browser as play/pause and the browser
+passes that to the page, which depends on the phone, the browser and the headset
+(below). The text under the checkbox says so in one sentence.
+
+- Off by default, kept per browser in `localStorage` (`voicedm-headset-mute`), like
+  the Settings tab: it is about this phone and headset, not the conversation. Off,
+  because while it is on, a call makes the page a media player for the system: in
+  Chrome a media notification and lock-screen player for the call, the media keys of
+  a desktop keyboard go to the page instead of another player, and other media apps
+  lose the button. Without it nothing of this happens; a call is as before.
+- During a call with it on, the page sets handlers for `play`, `pause` and
+  `togglemicrophone`. `play` and `pause` both toggle, as a browser may send either
+  for the one button: Chrome sends `pause` for every press, as its playback state
+  comes from its players, not from the page's `playbackState`.
+  `togglemicrophone` with `isActivating` (Safari passes it when it mutes or unmutes
+  the capture itself) follows it; without it, it toggles.
+- Each press gives a short sound, as the person is not looking at the screen: two
+  falling notes (660, 440 Hz) for muted, two rising (440, 660 Hz) for unmuted, each
+  80 ms, from a Web Audio `AudioContext` (the page had no sounds of its own before).
+  The microphone is muted before the "muted" sound and unmuted only once the
+  "unmuted" sound has left the browser (its end, plus the context's output latency,
+  plus 100 ms), so the call hears neither and the server cannot take it for speech or
+  barge-in. Echo cancellation is not relied on. The context is made while the press
+  on Call (or on the setting during a call) is handled, as Safari asks, and is
+  suspended 2 seconds after each sound and closed at the end of the call. A sound
+  that cannot start within half a second is left out; the mute still happens.
+- The system shows the session's title and "voicedm" (with "· microphone muted"
+  while muted) and the page's icon (`icon.svg`, which Chrome on Linux was seen to
+  take), and `playbackState` "paused" while muted.
+- Chrome leaves a call's own audio out: the `<audio>` playing the WebRTC stream is a
+  "one-shot" player there, which the media keys and notification do not control
+  (seen in a check here: a call with the setting off is not offered to the system's
+  media controls at all). So in Chrome, Firefox and any browser other than Safari, a
+  silent WAV (10 seconds, 8 kHz, 8-bit, made in the page, about 80 KB) plays in a
+  loop while the call lasts. Chrome counts a media element longer than 5 seconds as
+  controllable. Its cost: the media notification and lock-screen player, an extra
+  audio output stream (silence, so nothing for echo cancellation to remove), and the
+  battery of a stream playing zeros. Safari counts a WebRTC stream in an `<audio>`
+  as media (since 16.2) and gets no silent sound; every browser on iOS is WebKit and
+  is told apart by `navigator.vendor`.
+- The call's audio keeps playing whatever a browser does with a press: with handlers
+  set, Chrome sends the action to the page and pauses nothing, and should the call's
+  `<audio>` or the silence be paused anyway, the page plays it again.
+- Everything goes at the end of the call (any end: hang-up, server end, a failed
+  reconnect) or when the setting is turned off: the handlers are removed, metadata
+  and playback state cleared, the silent element stopped and emptied, the
+  `AudioContext` closed. A press handled after that does nothing.
+
+What reaches the page, by platform (from documentation and the browsers' and
+Android's source; not tried on a phone here):
+
+- Chrome on Android, wired headset (3.5 mm or USB with a button): likely works. The
+  button is `KEYCODE_HEADSETHOOK`; Android gives it to the media session of the app
+  that played audio last ([MediaSessionService], [AudioPlayerStateMonitor]), which
+  during a call is Chrome, and Chrome gives it to the page's handler once the page's
+  session is controllable (the silent sound) ([media_session_impl.cc]). A double
+  press may be taken as "next track" (nothing here), and a long press starts the
+  voice assistant. With the screen on and Chrome in front, Android hands
+  the key to Chrome's window first, and what Chrome does with it there is not
+  documented.
+- Chrome on Android, Bluetooth headset: does not work, and nothing in a page can
+  change it. A page that opens the microphone with echo cancellation (as this one
+  must, for barge-in on a speaker) makes Chrome put Android in communication mode
+  ([audio_manager_android.cc]), which moves a Bluetooth headset to its call profile
+  (HFP, through Android's "virtual call", [BtHelper.java]), and Android then tells the
+  headset a call is active ([HeadsetStateMachine.java], `+CIND` call=1). A headset's
+  button in a call sends hang-up (`AT+CHUP`), and Android ends the virtual call: it
+  closes the headset's call audio ([HeadsetSystemInterface.java]). No media key is
+  sent, so the page never hears of it, and the headset's audio may drop to the phone
+  until the next call. Others report the same ("while SCO is up, the Bluetooth stack
+  drops the headset's media buttons", [Flashcards #120]). Some headsets send a media
+  key instead; then it works as for a wired one.
+- Safari on iOS (and every iOS browser), AirPods, EarPods or another headset: may
+  work, unconfirmed. Safari counts the call's audio as Now Playing and passes remote
+  commands to the page's handlers. While the microphone is open, iOS (17 and later)
+  can treat an AirPods press as the system's mute gesture; WebKit listens for it
+  ([CoreAudioCaptureUnit.mm], `AVAudioApplication`), mutes the capture itself and
+  calls the page's `togglemicrophone` with `isActivating` ([Document.cpp],
+  [WebPageProxy.cpp]), which the page follows. But WebKit only listens when its
+  embedder turns on `UseMicrophoneMuteStatusAPI` (off by default,
+  [UnifiedWebPreferences.yaml]); a WebKit change says Safari on macOS does
+  ([WebKit 289600@main]); for iOS nothing public says. So on an iPhone a press is
+  either play/pause (handled), the mute gesture with `togglemicrophone` (handled), or
+  nothing at all. Taking AirPods out may send pause, which then mutes.
+- Firefox on Android: it has the Media Session API and gets the silent sound as
+  Chrome does. Not looked into further.
+- Desktop: with the setting on, a keyboard's play/pause key or the desktop's media
+  controls toggle the mute (checked in Chromium on Linux).
+- `togglemicrophone` is not the headset button on most systems. Chrome sends it from
+  the microphone button of its video-conferencing controls (Picture-in-Picture)
+  ([Chrome intent to ship]); Safari sends it when it mutes or unmutes the capture
+  itself (its own mute control, the AirPods gesture where enabled). The page does
+  not call `setMicrophoneActive`: in Safari that mutes the capture at the browser's
+  level, and unmuting that way can need a tap.
+- An option not taken: opening the microphone without echo cancellation and noise
+  suppression keeps Chrome out of communication mode, so a Bluetooth headset stays in
+  its media profile (and sends play/pause) and better sound. It would use the phone's
+  microphone rather than the headset's and lose echo cancellation on a speaker.
+
+Checked here, in Chromium 159 against a local server with fake upstreams and a fake
+pipeline sending a tone: with the setting off a call sets no handlers and plays no
+silence, and is not offered to the system's media controls; on, the three handlers
+are set, the silence loops, and the metadata and playback state are as above; a
+handler call mutes at once (button "Unmute"), the falling notes play with the
+microphone already off, the next press plays the rising notes with the microphone
+off until they have ended, then unmutes; `togglemicrophone` follows `isActivating`;
+the call's audio keeps playing (and is played again if paused); hang-up removes the
+handlers, metadata, silence and `AudioContext`, and a late press does nothing;
+turning the setting off or on during a call takes effect at once. In a headful
+Chromium on Linux, presses sent through the desktop's media controls (MPRIS over
+D-Bus: PlayPause, Pause, Play) went the browser's own way to the page and toggled the
+mute as above, with the call's audio playing on. A media key sent through the
+DevTools protocol reaches the page as a key event, not the media session, so it does
+nothing (as on a desktop: real media keys go through the browser). Not checked: any
+phone, any headset, Safari, Firefox.
+
+How to try it on a phone:
+
+1. In Settings, Speech, turn on "Headset button mutes the microphone" (in each
+   browser you use: it is kept per browser).
+2. Connect the headset, start a call, and once the bot listens, press the headset's
+   play/pause button once (a short press; a double press or a long one does something
+   else). You should hear two falling notes, and the button on screen reads Unmute.
+   Press again: two rising notes, and the bot hears you again.
+3. With the screen off, do the same; then look at the lock screen or the
+   notifications: a player with the session's title and "voicedm", saying
+   "microphone muted" while muted.
+4. If nothing happens: on Android, try a wired headset (Bluetooth headsets send
+   "hang up" in a call: see above); check that the media notification shows during
+   the call (if not, the browser does not count the page as playing; pressing its
+   button should mute too); on an iPhone, try the play/pause on the lock screen. If
+   the press reaches the page but no sound plays, the mute still applies (the screen
+   shows it).
+5. If the headset's sound moves to the phone after a press (Bluetooth on Android),
+   that is Android ending its call link to the headset; turning the setting off does
+   not prevent it, as it happens before the browser.
+
+[MediaSessionService]: https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/media/MediaSessionService.java
+[AudioPlayerStateMonitor]: https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/media/AudioPlayerStateMonitor.java
+[media_session_impl.cc]: https://chromium.googlesource.com/chromium/src/+/refs/heads/main/content/browser/media/session/media_session_impl.cc
+[audio_manager_android.cc]: https://chromium.googlesource.com/chromium/src/+/refs/heads/main/media/audio/android/audio_manager_android.cc
+[BtHelper.java]: https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/audio/BtHelper.java
+[HeadsetStateMachine.java]: https://android.googlesource.com/platform/packages/modules/Bluetooth/+/refs/heads/main/android/app/src/com/android/bluetooth/hfp/HeadsetStateMachine.java
+[HeadsetSystemInterface.java]: https://android.googlesource.com/platform/packages/modules/Bluetooth/+/refs/heads/main/android/app/src/com/android/bluetooth/hfp/HeadsetSystemInterface.java
+[Flashcards #120]: https://github.com/rmakowiecki/Flashcards/pull/120
+[CoreAudioCaptureUnit.mm]: https://github.com/WebKit/WebKit/blob/main/Source/WebCore/platform/mediastream/cocoa/CoreAudioCaptureUnit.mm
+[Document.cpp]: https://github.com/WebKit/WebKit/blob/main/Source/WebCore/dom/Document.cpp
+[WebPageProxy.cpp]: https://github.com/WebKit/WebKit/blob/main/Source/WebKit/UIProcess/WebPageProxy.cpp
+[UnifiedWebPreferences.yaml]: https://github.com/WebKit/WebKit/blob/main/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
+[WebKit 289600@main]: https://commits.webkit.org/289600@main
+[Chrome intent to ship]: https://groups.google.com/a/chromium.org/g/blink-dev/c/sXhlwO_R9To
+
+Other sources: the Media Session specification (https://www.w3.org/TR/mediasession/:
+a headset button is a joint play/pause command; `togglemicrophone`, `isActivating`),
+MDN on `setActionHandler`
+(https://developer.mozilla.org/en-US/docs/Web/API/MediaSession/setActionHandler),
+the discussion of WebRTC streams and media keys
+(https://github.com/w3c/mediasession/issues/261: Chrome's bug closed as won't fix,
+working in Safari), Safari 16.2's notes
+(https://webkit.org/blog/13591/webkit-features-in-safari-16-2/), Chromium's
+`web_media_player_ms.cc` (WebRTC players are one-shot) and `media_content_type.cc`
+(more than 5 seconds), and Apple's AirPods mute gesture for apps
+(https://developer.apple.com/videos/play/wwdc2023/10233). Reports from other projects
+that a silent looping element is what makes the button reach a voice page in a phone
+browser (https://github.com/hundredfoldhq/hundredfold/pull/525) were checked against
+the browser's source, not taken as they are.
 
 ### HTTPS and the microphone
 

@@ -1,4 +1,5 @@
 import os
+import re
 
 import httpx
 import pytest
@@ -56,3 +57,54 @@ def test_new_version_with_same_time_and_size_is_sent(tmp_path, monkeypatch):
     assert response.status_code == 200
     assert response.text == "let version = 2;"
     assert response.headers["etag"] != old
+
+
+# -- the headset button (the page's side; a press itself needs a browser and a phone)
+
+
+def function_body(script: str, name: str) -> str:
+    """The text of a top-level function of app.js, up to the closing brace at the
+    start of a line."""
+    start = re.search(rf"^(?:async )?function {name}\(", script, re.M)
+    assert start, name
+    return script[start.start() : script.index("\n}\n", start.start())]
+
+
+def test_headset_setting_is_off_until_turned_on_and_says_what_it_depends_on():
+    with client() as c:
+        page = c.get("/").text
+    speech = page.split('<div id="panel-speech"', 1)[1].split('<div id="panel-', 1)[0]
+    field = speech.split('<input id="headset-mute"', 1)[1].split("</label>", 1)[0]
+    tag = field.split(">", 1)[0]
+    assert 'type="checkbox"' in tag
+    assert "checked" not in tag
+    text = " ".join(field.split(">", 1)[1].split())
+    assert "Headset button mutes the microphone" in text
+    assert "phone and headset" in text
+
+
+def test_headset_handlers_and_silence_last_only_as_long_as_the_call():
+    with client() as c:
+        script = c.get("/app.js").text
+    actions = re.search(r"const HEADSET_ACTIONS = \[(.*?)\];", script).group(1)
+    assert actions == '"play", "pause", "togglemicrophone"'
+    stop = function_body(script, "stopHeadset")
+    assert "setActionHandler(action, null)" in stop
+    assert "navigator.mediaSession.metadata = null" in stop
+    assert 'navigator.mediaSession.playbackState = "none"' in stop
+    assert "silence.pause()" in stop and 'removeAttribute("src")' in stop
+    assert "cues?.close()" in stop
+    # Every end of a call goes through endCall; it starts with the microphone.
+    assert "stopHeadset();" in function_body(script, "endCall")
+    call = function_body(script, "call")
+    assert call.index("state.mic = mic;") < call.index("startHeadset();")
+    # The sounds' audio is made before the first wait, while the press is handled.
+    assert call.index("prepareCues();") < call.index("await ")
+
+
+def test_silence_is_long_enough_for_chrome_to_let_the_media_keys_control_it():
+    """Chrome lets the media keys control a media element longer than 5 seconds."""
+    with client() as c:
+        script = c.get("/app.js").text
+    seconds = int(re.search(r"const SILENCE_SECONDS = (\d+);", script).group(1))
+    assert seconds > 5

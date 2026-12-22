@@ -66,6 +66,7 @@ const els = {
   status: $("status"),
   dot: $("state-dot"),
   mute: $("mute"),
+  headsetMute: $("headset-mute"),
   call: $("call"),
   remote: $("remote"),
   notices: $("notices"),
@@ -945,6 +946,7 @@ function renderTitle() {
   els.title.title = title ?? "";
   els.title.classList.toggle("untitled", !title);
   document.title = title ? `${title} · voicedm` : "voicedm";
+  renderHeadset();
 }
 
 function renderSession() {
@@ -2017,6 +2019,7 @@ async function call() {
   state.call = { sessionId: state.session.id, pcId: null };
   renderCallControls();
   const call = state.call;
+  prepareCues();
   let mic;
   try {
     mic = await navigator.mediaDevices.getUserMedia({
@@ -2036,6 +2039,7 @@ async function call() {
   }
   state.mic = mic;
   applyMute();
+  startHeadset();
   try {
     await connect(call);
   } catch (err) {
@@ -2221,6 +2225,7 @@ function endCall(message = "Call ended", stateName = "idle") {
     for (const track of state.mic.getTracks()) track.stop();
     state.mic = null;
   }
+  stopHeadset();
   finishBotReply(true);
   state.live = null;
   resetCompaction();
@@ -2245,6 +2250,246 @@ function applyMute() {
   for (const track of state.mic?.getAudioTracks() ?? []) track.enabled = !state.muted;
   els.mute.setAttribute("aria-pressed", String(state.muted));
   els.mute.textContent = state.muted ? "Unmute" : "Mute";
+  renderHeadset();
+}
+
+// -- the headset button: the same mute from a headset's play/pause button --
+
+// A page cannot read a headset's button. It gets the button as play and pause
+// through the Media Session API, and only while the browser counts the page as the
+// media playing. Chrome leaves a call's audio (a WebRTC stream) out of that, so
+// there a silent sound plays in a loop during the call: a media element longer
+// than 5 seconds, which Chrome lets the media keys and its media notification
+// control. Safari counts the call's own audio and gets no silent sound. Whether a
+// press reaches the browser at all depends on the phone and the headset: see
+// Headset button under Web UI in docs/plan.md. Off unless turned on, per browser.
+const HEADSET_KEY = "voicedm-headset-mute";
+const HEADSET_ACTIONS = ["play", "pause", "togglemicrophone"];
+// Every browser on iOS is WebKit, and says so here.
+const HEADSET_NEEDS_SILENCE = !navigator.vendor?.startsWith("Apple");
+const SILENCE_SECONDS = 10;
+// The sounds: two short notes, falling for muted and rising for unmuted.
+const CUE_MUTED = [660, 440];
+const CUE_UNMUTED = [440, 660];
+const CUE_NOTE_S = 0.08;
+const CUE_GAP_S = 0.03;
+const CUE_VOLUME = 0.25;
+// How long a sound may wait for its audio to start before it is left out.
+const CUE_START_MS = 500;
+// After a sound has left the browser, before the microphone is unmuted.
+const CUE_TAIL_MS = 100;
+// The sounds' audio is suspended once they have been quiet this long.
+const CUE_IDLE_MS = 2000;
+
+const headset = {
+  on: false, // the setting
+  active: false, // the handlers are set for the current call
+  silence: null, // the silent looping <audio>, where needed
+  silenceUrl: null,
+  cues: null, // the AudioContext the sounds play in
+  idleTimer: null,
+  unmuting: false, // the "unmuted" sound plays; the microphone follows it
+  presses: 0, // a later press drops an unmute still waiting for its sound
+};
+
+function storedHeadsetMute() {
+  try {
+    return localStorage.getItem(HEADSET_KEY) === "on";
+  } catch {
+    return false;
+  }
+}
+
+function setHeadsetMute(on) {
+  headset.on = on;
+  try {
+    if (on) localStorage.setItem(HEADSET_KEY, "on");
+    else localStorage.removeItem(HEADSET_KEY);
+  } catch {
+    // Only until the page is loaded again.
+  }
+  if (!on) {
+    stopHeadset();
+  } else if (inCall()) {
+    prepareCues();
+    startHeadset();
+  }
+}
+
+// A WAV file of silence: 8 kHz, 8 bits, one channel.
+function silentWav(seconds) {
+  const rate = 8000;
+  const length = rate * seconds;
+  const bytes = new Uint8Array(44 + length);
+  const view = new DataView(bytes.buffer);
+  const text = (at, value) => {
+    for (let i = 0; i < value.length; i += 1) bytes[at + i] = value.charCodeAt(i);
+  };
+  text(0, "RIFF");
+  view.setUint32(4, 36 + length, true);
+  text(8, "WAVE");
+  text(12, "fmt ");
+  view.setUint32(16, 16, true); // format chunk size
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // channels
+  view.setUint32(24, rate, true); // samples per second
+  view.setUint32(28, rate, true); // bytes per second
+  view.setUint16(32, 1, true); // bytes per sample
+  view.setUint16(34, 8, true); // bits per sample
+  text(36, "data");
+  view.setUint32(40, length, true);
+  bytes.fill(128, 44); // the middle of unsigned 8-bit samples
+  return new Blob([bytes], { type: "audio/wav" });
+}
+
+// The sounds' AudioContext is made while the press on Call (or on the setting) is
+// handled: Safari lets it play later only if it was. It stays suspended between
+// sounds.
+function prepareCues() {
+  if (!headset.on || headset.cues) return;
+  const Context = window.AudioContext ?? window.webkitAudioContext;
+  if (!Context) return;
+  headset.cues = new Context();
+  headset.cues.suspend().catch(() => {});
+}
+
+// During a call with the setting on: the handlers, the media shown by the system,
+// and the silent sound where it is needed.
+function startHeadset() {
+  if (!headset.on || headset.active || !navigator.mediaSession) return;
+  headset.active = true;
+  for (const action of HEADSET_ACTIONS) {
+    try {
+      navigator.mediaSession.setActionHandler(action, (details) => headsetPressed(action, details));
+    } catch {
+      // An action this browser does not have.
+    }
+  }
+  els.remote.addEventListener("pause", keepPlaying);
+  if (HEADSET_NEEDS_SILENCE) {
+    headset.silenceUrl ??= URL.createObjectURL(silentWav(SILENCE_SECONDS));
+    const silence = new Audio(headset.silenceUrl);
+    silence.loop = true;
+    silence.addEventListener("pause", keepPlaying);
+    headset.silence = silence;
+    silence.play().catch(() => {});
+  }
+  renderHeadset();
+}
+
+function stopHeadset() {
+  clearTimeout(headset.idleTimer);
+  headset.cues?.close().catch(() => {});
+  headset.cues = null;
+  if (!headset.active) return;
+  headset.active = false;
+  for (const action of HEADSET_ACTIONS) {
+    try {
+      navigator.mediaSession.setActionHandler(action, null);
+    } catch {
+      // Never set.
+    }
+  }
+  navigator.mediaSession.metadata = null;
+  navigator.mediaSession.playbackState = "none";
+  els.remote.removeEventListener("pause", keepPlaying);
+  const silence = headset.silence;
+  headset.silence = null;
+  if (silence) {
+    silence.removeEventListener("pause", keepPlaying);
+    silence.pause();
+    silence.removeAttribute("src");
+    silence.load();
+  }
+}
+
+// The call's audio goes on whatever a browser does with a press: one that pauses
+// it anyway has it resumed.
+function keepPlaying(event) {
+  const audio = event.target;
+  if (headset.active && (audio.srcObject || audio.src)) audio.play().catch(() => {});
+}
+
+function headsetPressed(action, details) {
+  if (!inCall()) return;
+  // Safari mutes the microphone itself for an AirPods press, where it passes the
+  // press on, and says which way.
+  if (action === "togglemicrophone" && typeof details?.isActivating === "boolean") {
+    headsetMute(!details.isActivating);
+  } else {
+    headsetMute(!(headset.unmuting ? false : state.muted));
+  }
+}
+
+// The microphone is muted before the "muted" sound and unmuted only after the
+// "unmuted" one has played, so the call hears neither.
+async function headsetMute(muted) {
+  const press = ++headset.presses;
+  if (muted) {
+    headset.unmuting = false;
+    state.muted = true;
+    applyMute();
+    await playCue(CUE_MUTED);
+    return;
+  }
+  headset.unmuting = true;
+  await playCue(CUE_UNMUTED);
+  if (press !== headset.presses) return;
+  headset.unmuting = false;
+  state.muted = false;
+  applyMute();
+}
+
+// Play a sound and wait until it has left the browser; a sound that cannot play
+// (no audio yet, or the browser does not allow it) is left out.
+async function playCue(notes) {
+  const context = headset.cues;
+  if (!context) return;
+  clearTimeout(headset.idleTimer);
+  const started = context.resume().then(
+    () => true,
+    () => false,
+  );
+  const late = new Promise((resolve) => setTimeout(() => resolve(false), CUE_START_MS));
+  if (!(await Promise.race([started, late])) || context.state !== "running") return;
+  let at = context.currentTime + 0.02;
+  let last = null;
+  for (const frequency of notes) {
+    const tone = new OscillatorNode(context, { frequency });
+    const level = new GainNode(context, { gain: 0 });
+    level.gain.setValueAtTime(0, at);
+    level.gain.linearRampToValueAtTime(CUE_VOLUME, at + 0.01);
+    level.gain.setValueAtTime(CUE_VOLUME, at + CUE_NOTE_S - 0.02);
+    level.gain.linearRampToValueAtTime(0, at + CUE_NOTE_S);
+    tone.connect(level).connect(context.destination);
+    tone.start(at);
+    tone.stop(at + CUE_NOTE_S);
+    at += CUE_NOTE_S + CUE_GAP_S;
+    last = tone;
+  }
+  const length = (at - context.currentTime) * 1000;
+  await new Promise((resolve) => {
+    last.addEventListener("ended", resolve);
+    setTimeout(resolve, length + CUE_START_MS);
+  });
+  const latency = (context.outputLatency || context.baseLatency || 0) * 1000;
+  await new Promise((resolve) => setTimeout(resolve, latency + CUE_TAIL_MS));
+  if (headset.cues === context) {
+    headset.idleTimer = setTimeout(() => context.suspend().catch(() => {}), CUE_IDLE_MS);
+  }
+}
+
+// What the system shows for the call (the lock screen, the media notification) and
+// whether its button reads play or pause: pause while the microphone is on.
+function renderHeadset() {
+  if (!headset.active) return;
+  navigator.mediaSession.playbackState = state.muted ? "paused" : "playing";
+  if (!window.MediaMetadata) return;
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: state.session?.title ?? "Untitled session",
+    artist: state.muted ? "voicedm · microphone muted" : "voicedm",
+    artwork: [{ src: new URL("icon.svg", location.href).href, sizes: "any", type: "image/svg+xml" }],
+  });
 }
 
 // -- typed messages: text that goes to the model as the user's turn --
@@ -2435,6 +2680,9 @@ els.mute.addEventListener("click", () => {
   state.muted = !state.muted;
   applyMute();
 });
+headset.on = storedHeadsetMute();
+els.headsetMute.checked = headset.on;
+els.headsetMute.addEventListener("change", () => setHeadsetMute(els.headsetMute.checked));
 els.newSession.addEventListener("click", newSession);
 els.menu.addEventListener("click", openDrawer);
 els.scrim.addEventListener("click", closeDrawer);
