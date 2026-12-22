@@ -20,14 +20,32 @@ class FakeBot:
         self.fail = fail  # raised when a call starts, as a broken pipeline would
         self.crash = asyncio.Event()  # set to make the running call fail
         self.reasoned: set[tuple[str | None, str]] = set()  # models seen reasoning
+        self.setup = 0.0  # seconds a call takes to be set up before it can be ended cleanly
+        self.ending: float | None = 0.0  # seconds a call takes to end once asked; None: never
+        self.stubborn: asyncio.Event | None = None  # if given, a call ignores cancelling until set
+        self.running = 0  # calls running now
+        self.most_running = 0  # the most calls that ever ran at once
 
     async def load(self) -> None:
         self.loaded = True
 
     async def run(self, connection, upstreams, store, call) -> None:
         self.calls.append((connection.pc_id, call.session_id))
+        self.running += 1
+        self.most_running = max(self.most_running, self.running)
+        try:
+            await self._run(call)
+        except asyncio.CancelledError:
+            if self.stubborn is None:
+                raise
+            await self.stubborn.wait()
+        finally:
+            self.running -= 1
+
+    async def _run(self, call) -> None:
         if self.fail:
             raise self.fail
+        await asyncio.sleep(self.setup)
         done = asyncio.Event()
 
         async def apply(changes: dict[str, str]) -> None:
@@ -35,7 +53,8 @@ class FakeBot:
 
         async def end(reason: str, message: str | None, retry: bool) -> None:
             self.ended.append((reason, message, retry))
-            done.set()
+            if self.ending is not None:
+                asyncio.get_running_loop().call_later(self.ending, done.set)
 
         async def typed(text: str, kind: str | None = None) -> None:
             self.typed.append(text)
@@ -45,9 +64,11 @@ class FakeBot:
         try:
             crash = asyncio.create_task(self.crash.wait())
             finished = asyncio.create_task(done.wait())
-            await asyncio.wait({crash, finished}, return_when=asyncio.FIRST_COMPLETED)
-            crash.cancel()
-            finished.cancel()
+            try:
+                await asyncio.wait({crash, finished}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                crash.cancel()
+                finished.cancel()
             if self.crash.is_set():
                 raise RuntimeError("the pipeline crashed")
         finally:

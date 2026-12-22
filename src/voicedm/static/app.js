@@ -85,6 +85,9 @@ const els = {
   photoPrompt: $("photo-prompt"),
   resetPhotoPrompt: $("reset-photo-prompt"),
   photoPromptState: $("photo-prompt-state"),
+  takeOverDialog: $("take-over-dialog"),
+  takeOverText: $("take-over-text"),
+  cancelTakeOver: $("cancel-take-over"),
 };
 
 // Pause after "bot stopped speaking" before showing "Listening": the server reports
@@ -98,9 +101,12 @@ const DISCONNECT_GRACE_MS = 3000;
 // Pauses before each reconnect attempt after a dropped call.
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
 // How often to check the upstreams while not in a call (and when the page regains
-// focus); more often while the language model server is down.
+// focus); more often while the language model server is down, and while a call runs
+// elsewhere, so that the notice goes soon after that call ends (such as this page's
+// own call before a reload, which the server notices only after a moment).
 const HEALTH_POLL_MS = 30000;
 const HEALTH_POLL_DOWN_MS = 10000;
+const HEALTH_POLL_ELSEWHERE_MS = 5000;
 
 const state = {
   session: null, // current session, with messages
@@ -2004,12 +2010,14 @@ function onAppMessage(call, data) {
       if (data.retry) {
         dropped(call, data.message ?? "The server ended the call");
       } else {
-        endCall("Call ended", "error");
+        // A call started elsewhere ended this one: no error, and no calling again.
+        const takenOver = data.reason === "taken-over";
+        endCall("Call ended", takenOver ? "idle" : "error");
         // The reason replaces what the call reported on its way there.
         for (const key of state.notices.keys()) {
           if (key.startsWith("call-") || key === "warmup") state.notices.delete(key);
         }
-        setNotice("call", "error", data.message ?? "The server ended the call.");
+        setNotice("call", takenOver ? "info" : "error", data.message ?? "The server ended the call.");
       }
       break;
   }
@@ -2039,8 +2047,18 @@ function micUnavailable() {
   );
 }
 
-// Pressing Call: the microphone, then a connection.
-async function call() {
+// Pressing Call. While the health check shows a call running elsewhere (another tab
+// or device), the person is asked first whether to end it and call here; the server
+// decides, so its refusal (409) asks as well (see `call`).
+async function pressCall() {
+  const elsewhere = state.health?.call;
+  if (!state.session || inCall() || !elsewhere || micUnavailable()) return call();
+  if (await confirmTakeOver(sessionTitle(elsewhere.session_id))) call(true);
+}
+
+// The microphone, then a connection; with `takeOver`, the server ends a call running
+// elsewhere first.
+async function call(takeOver = false) {
   if (!state.session || inCall()) return;
   const blocked = micUnavailable();
   if (blocked) {
@@ -2080,13 +2098,15 @@ async function call() {
   applyMute();
   startHeadset();
   try {
-    await connect(call);
+    await connect(call, null, takeOver);
   } catch (err) {
     if (state.call !== call) return;
-    if (err.status === 409) {
-      endCall("Busy", "error");
-      setNotice("call", "error", err.message);
-      refreshHealth();
+    if (err.detail?.taken_over) {
+      // A call started elsewhere took the slot while this one was being set up.
+      endCall("Call ended");
+      setNotice("call", "info", err.message);
+    } else if (err.status === 409) {
+      askAfterBusy(err.detail);
     } else if (err.status === 404) {
       endCall("Idle");
       sessionGone(err);
@@ -2097,9 +2117,44 @@ async function call() {
   }
 }
 
+// A call runs elsewhere after all: nothing is left of this attempt (the microphone is
+// let go) while the person decides whether to end that call and call here.
+async function askAfterBusy(detail) {
+  endCall("Idle");
+  refreshHealth();
+  if (await confirmTakeOver(detail?.title ?? sessionTitle(detail?.session_id))) call(true);
+}
+
+// Ask whether to end the call running on `title` in another tab or on another device
+// and start one here; resolves to true if the person chose to. The yes comes with the
+// form's submit, while the press is still being handled, so that what follows may
+// start sound as a press on Call may.
+function confirmTakeOver(title) {
+  const dialog = els.takeOverDialog;
+  if (dialog.open) return Promise.resolve(false);
+  els.takeOverText.textContent =
+    `A call is running on “${title}” in another tab or on another device. ` +
+    "End that call and start one here?";
+  dialog.showModal();
+  return new Promise((resolve) => {
+    const form = dialog.querySelector("form");
+    const yes = () => resolve(true);
+    form.addEventListener("submit", yes, { once: true });
+    dialog.addEventListener(
+      "close",
+      () => {
+        form.removeEventListener("submit", yes);
+        resolve(false);
+      },
+      { once: true },
+    );
+  });
+}
+
 // Open a peer connection for `call` and exchange the offer; on a reconnect the
-// server ends the dropped call (`replaces`) before answering.
-async function connect(call, replaces = null) {
+// server ends the dropped call (`replaces`) before answering, and with `takeOver`
+// whatever call runs elsewhere.
+async function connect(call, replaces = null, takeOver = false) {
   const pc = new RTCPeerConnection();
   call.pc = pc;
   call.ended = false;
@@ -2149,6 +2204,7 @@ async function connect(call, replaces = null) {
       type: pc.localDescription.type,
       session_id: call.sessionId,
       replaces,
+      take_over: takeOver,
     });
     if (state.pc !== pc) return; // hung up meanwhile
     call.pcId = answer.pc_id;
@@ -2197,6 +2253,11 @@ async function reconnect(call) {
     await connect(call, r.replaces);
   } catch (err) {
     if (state.call !== call || state.reconnect !== r) return; // hung up meanwhile
+    if (err.detail?.taken_over) {
+      endCall("Call ended");
+      setNotice("call", "info", err.message);
+      return;
+    }
     // Another call took over (409), or the session is gone: stop trying.
     if (err.status && err.status < 500 && err.status !== 408) {
       endCall("Call dropped", "error");
@@ -2922,7 +2983,9 @@ async function refreshHealth() {
   if (state.session) renderSttEngine(state.session);
   if (h.call && !inCall()) loadSessions().catch(() => {});
   const down = h.status !== "ok" || !sessionServerUp(h);
-  state.healthTimer = setTimeout(refreshHealth, down ? HEALTH_POLL_DOWN_MS : HEALTH_POLL_MS);
+  let pause = down ? HEALTH_POLL_DOWN_MS : HEALTH_POLL_MS;
+  if (h.call && !inCall()) pause = Math.min(pause, HEALTH_POLL_ELSEWHERE_MS);
+  state.healthTimer = setTimeout(refreshHealth, pause);
 }
 
 // Whether the Ollama server of the session shown answers (before a session is
@@ -3023,7 +3086,7 @@ function closeDrawer() {
 
 // -- wiring --
 
-els.call.addEventListener("click", () => (inCall() ? hangUp() : call()));
+els.call.addEventListener("click", () => (inCall() ? hangUp() : pressCall()));
 els.mute.addEventListener("click", () => {
   state.muted = !state.muted;
   applyMute();
@@ -3164,6 +3227,16 @@ els.resetPhotoPrompt.addEventListener("click", () => {
   state.photoDraft = null;
   els.photoPrompt.value = state.photo.prompt_default;
   patchPhotoSettings({ prompt: null });
+});
+els.cancelTakeOver.addEventListener("click", () => els.takeOverDialog.close());
+// A press on the backdrop closes it, as for the settings.
+let takeOverPressedOutside = false;
+els.takeOverDialog.addEventListener("pointerdown", (event) => {
+  takeOverPressedOutside = event.target === els.takeOverDialog;
+});
+els.takeOverDialog.addEventListener("click", (event) => {
+  if (takeOverPressedOutside && event.target === els.takeOverDialog) els.takeOverDialog.close();
+  takeOverPressedOutside = false;
 });
 els.closeMessage.addEventListener("click", () => els.messageDialog.close());
 els.messageForm.addEventListener("submit", sendMessage);

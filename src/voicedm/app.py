@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import os
 import sqlite3
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
@@ -121,9 +122,14 @@ TextHandler = Callable[[str, str | None], Awaitable[None]]
 # A photo of the call is being described (True), or no longer (False)
 PhotoHandler = Callable[[bool], None]
 
-# Seconds a call has to end once asked to (shutdown, replaced by a reconnect) before
-# its task is cancelled outright.
+# Seconds a call has to end once asked to (shutdown, replaced by a reconnect, taken
+# over) before its task is cancelled outright.
 END_TIMEOUT = 5.0
+# What the page of a call that was taken over is told.
+TAKEN_OVER = "This call was ended because a call was started in another tab or on another device."
+# How many ids of calls ended by a take-over are remembered, so that their pages are
+# told why should they try to reconnect.
+TAKEN_OVER_KEPT = 16
 # Seconds between looks for sessions that have not been used for too long, after the
 # first look at startup.
 PRUNE_INTERVAL = 3600.0
@@ -249,15 +255,34 @@ class CallSlot:
     concurrent offers cannot both get it. Whoever takes it must ``release`` it on
     every path: the offer handler if the call never starts, the call task's done
     callback otherwise.
+
+    A take-over claims the slot at once with ``hand_over``, while the call it
+    replaces is still ending, so that no other offer gets in meanwhile; take-overs
+    hold ``turnover`` while they end that call, so they go one at a time.
     """
 
     def __init__(self) -> None:
         self.call: ActiveCall | None = None
+        self.turnover = asyncio.Lock()
+        # Ids of the calls lately ended by a take-over.
+        self.taken_over: deque[str] = deque(maxlen=TAKEN_OVER_KEPT)
 
     def take(self, call: ActiveCall) -> None:
         if self.call is not None:
             raise CallBusy(self.call)
         self.call = call
+
+    def hand_over(self, call: ActiveCall) -> ActiveCall | None:
+        """Give the slot to ``call`` whoever holds it; return the call that did, for
+        the caller to end. Its release then leaves the slot alone."""
+        old, self.call = self.call, call
+        return old
+
+    def give_back(self, call: ActiveCall, old: ActiveCall) -> None:
+        """Undo a hand-over whose old call did not end: it holds the slot again, and
+        releases it once it does end."""
+        if self.call is call:
+            self.call = old
 
     def release(self, call: ActiveCall) -> None:
         if self.call is call:
@@ -288,6 +313,9 @@ class Offer(BaseModel):
     # The page reconnecting after a dropped call names that call: it is ended first
     # (the server may not have noticed the drop yet) instead of refusing the offer.
     replaces: str | None = None
+    # The person chose to end the call running elsewhere (another tab or device) and
+    # start this one: whatever call holds the slot is ended first.
+    take_over: bool = False
 
 
 # Characters of a system prompt, for a session's and a saved one alike.
@@ -995,7 +1023,7 @@ def create_app(
         """Start a call on a session: the SDP answer to the page's offer.
 
         Only one call runs at a time; another offer gets 409 with the session the
-        running call is on.
+        running call is on, unless it takes the running call over (``take_over``).
         """
         await existing_session(request, body.session_id)
         upstreams, store = upstreams_of(request), store_of(request)
@@ -1003,12 +1031,20 @@ def create_app(
             logger.info(f"Call {body.replaces} is replaced by a reconnecting client")
             await slot.call.end("replaced")
         call = ActiveCall(body.session_id)
-        try:
-            slot.take(call)
-        except CallBusy as busy:
-            raise HTTPException(status_code=409, detail=await busy_detail(store, busy)) from None
+        if body.take_over:
+            await take_over(store, call)
+        else:
+            try:
+                slot.take(call)
+            except CallBusy as busy:
+                detail = await busy_detail(store, busy, body.replaces)
+                raise HTTPException(status_code=409, detail=detail) from None
 
         async def start_call(connection: SmallWebRTCConnection) -> None:
+            if slot.call is not call:
+                # Taken over while its offer was being answered: it never starts.
+                await connection.disconnect()
+                return
             call.pc_id = connection.pc_id
             call.task = asyncio.create_task(bot.run(connection, upstreams, store, call))
             call.task.add_done_callback(finished)
@@ -1022,6 +1058,8 @@ def create_app(
             answer = await webrtc.handle_web_request(
                 SmallWebRTCRequest(sdp=body.sdp, type=body.type), start_call
             )
+            if slot.call is not call:
+                raise HTTPException(status_code=409, detail=taken_over_detail())
             if call.task is None:
                 raise HTTPException(status_code=500, detail="The call could not be started")
         except BaseException as e:
@@ -1040,13 +1078,54 @@ def create_app(
         else:
             slot.release(call)
 
-    async def busy_detail(store: Storage, busy: CallBusy) -> dict:
-        session_id = busy.call.session_id
+    async def take_over(store: Storage, call: ActiveCall) -> None:
+        """Give ``call`` the slot, ending the call that holds it the way a call is
+        ended cleanly; the slot is ``call``'s meanwhile. Of take-overs at once, the
+        last one wins: each ends the call before it, also one still being set up."""
+        async with slot.turnover:
+            old = slot.hand_over(call)
+            if old is None:
+                return
+            if old.pc_id:
+                slot.taken_over.append(old.pc_id)
+            logger.info(
+                f"Call {old.pc_id or '(being set up)'} on session {old.session_id} is "
+                f"taken over by a call on session {call.session_id}"
+            )
+            await old.end("taken-over", TAKEN_OVER)
+            if old.task is not None and not old.task.done():
+                logger.error(f"Call {old.pc_id} did not end; the take-over is refused")
+                slot.give_back(call, old)
+                title = await session_title(store, old.session_id)
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "message": f"The call on “{title}” did not end. Try again in a moment.",
+                        "session_id": old.session_id,
+                    },
+                )
+
+    def taken_over_detail() -> dict:
+        """Why an offer or a reconnect is refused: its call was taken over."""
+        session_id = slot.call.session_id if slot.call else None
+        return {"message": TAKEN_OVER, "session_id": session_id, "taken_over": True}
+
+    async def session_title(store: Storage, session_id: int) -> str:
         session = await store.get_session(session_id)
-        title = (session or {}).get("title") or "an untitled session"
+        return (session or {}).get("title") or "an untitled session"
+
+    async def busy_detail(store: Storage, busy: CallBusy, replaces: str | None = None) -> dict:
+        """Why an offer is refused: the call running elsewhere, and its session's
+        title for the page to ask whether to take it over. A reconnect of a call that
+        was taken over is told so instead."""
+        if replaces and replaces in slot.taken_over:
+            return taken_over_detail()
+        session_id = busy.call.session_id
+        title = await session_title(store, session_id)
         return {
             "message": f"A call is already active on “{title}”. Hang up there first.",
             "session_id": session_id,
+            "title": title,
         }
 
     app.mount("/", PageFiles(directory=STATIC_DIR, html=True), name="static")

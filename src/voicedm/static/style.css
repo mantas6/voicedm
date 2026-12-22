@@ -1285,6 +1285,47 @@ textarea {
   }
 }
 
+/* Taking over a call running elsewhere: a small dialog, a sheet on a phone. */
+.take-over-dialog {
+  width: min(30rem, calc(100vw - 2rem));
+  height: fit-content;
+}
+
+.take-over-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding: 1rem;
+  line-height: 1.4;
+}
+
+.take-over-body p {
+  margin: 0;
+}
+
+.take-over-row {
+  display: flex;
+  justify-content: flex-end;
+}
+
+@media (max-width: 720px) {
+  .take-over-dialog {
+    width: 100%;
+    height: fit-content;
+    max-height: calc(100dvh - env(safe-area-inset-top) - 2.5rem);
+    margin: auto 0 0;
+  }
+
+  .take-over-body {
+    padding: 1rem calc(1rem + env(safe-area-inset-right))
+      calc(1rem + env(safe-area-inset-bottom)) calc(1rem + env(safe-area-inset-left));
+  }
+
+  .take-over-row .button {
+    width: 100%;
+  }
+}
+
 /* -- the model: a row in the Model tab, and a screen with the list of models -- */
 
 .model-field {

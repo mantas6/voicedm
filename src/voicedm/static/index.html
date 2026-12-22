@@ -366,6 +366,21 @@
         </div>
       </form>
     </dialog>
+    <dialog id="take-over-dialog" class="settings take-over-dialog"
+            aria-labelledby="take-over-heading" aria-describedby="take-over-text">
+      <form method="dialog" class="settings-frame">
+        <header class="settings-head">
+          <h2 id="take-over-heading">A call is running elsewhere</h2>
+          <button id="cancel-take-over" type="button" class="button">Cancel</button>
+        </header>
+        <div class="take-over-body">
+          <p id="take-over-text"></p>
+          <div class="take-over-row">
+            <button type="submit" class="button call" autofocus>End it and call here</button>
+          </div>
+        </div>
+      </form>
+    </dialog>
     <audio id="remote" autoplay></audio>
     <script src="app.js"></script>
   </body>

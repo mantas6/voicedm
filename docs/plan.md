@@ -166,6 +166,54 @@ transport.input()
   After a reconnect the page reloads the stored messages and starts a fresh live
   transcript.
 
+### Taking over a call
+
+One call runs at a time (see HTTP API). When a call runs in another tab or on another
+device and the person presses Call, the page asks first, in a small dialog like the
+others (a sheet from the bottom on a phone), naming the session that call is on: end
+that call and start one here, or cancel. The page knows of the other call from the
+health check, which can be out of date, so the server decides: an offer refused with
+409 asks the same question (the microphone is let go while the person decides), and
+a take-over that finds the call already ended by itself is an ordinary call.
+Cancelling leaves everything as it was: no error, no microphone, the other call
+running.
+
+On confirmation the offer says `take_over: true`; without it a call elsewhere still
+gets 409. The server then, whether the new call is on the same session or another:
+
+- gives the slot to the new call at once (`CallSlot.hand_over`), so that no other
+  offer gets in while the old call ends;
+- ends the old call as a call is ended cleanly (`ActiveCall.end`): its page gets
+  `call-ended` with reason `taken-over`, `retry: false` and the message "This call
+  was ended because a call was started in another tab or on another device.", then
+  the pipeline stops; a reply being spoken is kept as far as it was heard, as on a
+  hang-up. A call that has not ended `END_TIMEOUT` (5 s) after being asked is
+  cancelled;
+- only then sets up the new call, which so reads a history with the old call's last
+  turn in it.
+
+The races:
+
+- **Two take-overs at once** go one at a time (`CallSlot.turnover`, held while the
+  old call ends), and the last one wins: the earlier one's call, still being set up,
+  is ended in turn.
+- **A take-over while the old call is being set up:** a call whose offer is still
+  being answered never starts; its offer gets 409 with `taken_over: true` and the
+  message above. A call whose pipeline is being built cannot say why yet and is
+  cancelled; its page, finding the connection gone, tries to reconnect and is
+  refused the same way (the server remembers the ids of the last 16 calls taken
+  over).
+- **The old call has ended by itself** by the time the take-over comes: nothing to
+  end.
+- **The old call does not end:** after `END_TIMEOUT` it is cancelled, which ends it.
+  One that ignores even that keeps the slot until it does end, and the take-over gets
+  503 "The call on “…” did not end. Try again in a moment.": two calls never run at
+  once.
+
+The page whose call was taken over shows that message as a notice (not an error) and
+does not call again, whether it learns of it from `call-ended`, from the answer to
+its own offer or from a reconnect.
+
 ### Typed messages
 
 A message typed during a call (`POST /api/sessions/{id}/messages`) is the user's
@@ -949,10 +997,13 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, and the speech recognisers offered (`stt_engines`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null) |
 
 Only one call runs at a time. A second offer while a call is active gets HTTP 409 with
-`{"detail": {"message": ..., "session_id": ...}}`; the slot is claimed atomically and
-released however the call ends (including setup failures and offers that fail). An
-offer may name the call it `replaces` (the page's own dropped call), which is ended
-first. Sessions carry `in_call` while a call runs on them, and `/api/health` reports
+`{"detail": {"message": ..., "session_id": ..., "title": ...}}` (the title of the
+session that call is on); the slot is claimed atomically and released however the
+call ends (including setup failures and offers that fail). An offer may name the call
+it `replaces` (the page's own dropped call), which is ended first, or say
+`take_over: true` to end whatever call runs and start this one (see Taking over a
+call); an offer or reconnect whose call was taken over gets 409 with `taken_over:
+true`. Sessions carry `in_call` while a call runs on them, and `/api/health` reports
 `call` (`{"session_id": ...}` or null). `/api/health` also has `upstreams.ollama`,
 true while at least one Ollama server answers, and `ollama_servers` with each server's
 answer by name (the page warns about the one its session uses). `PATCH` validates its
@@ -1173,7 +1224,10 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   down) and when it regains focus, and disables Call while that server is unreachable
   (the check does not ask the voice server: see the voice server under Architecture);
   it warns when the session's model or voice is not installed, when a call
-  runs elsewhere (another tab or device), explains a missing or denied microphone, and
+  runs elsewhere (another tab or device; the check is then every 5 s, so the notice
+  goes soon after that call ends, such as the page's own call before a reload, which
+  the server lets go of only after a moment; pressing Call asks whether to take that
+  call over, see Taking over a call), explains a missing or denied microphone, and
   says when the model got less context than the session asks for.
 - Screen kept on: while the page is visible it holds a screen wake lock
   (`navigator.wakeLock.request("screen")`), call or not, as it is used hands-free.
@@ -1543,7 +1597,10 @@ service to a faster host; only the URLs change.
 
 - **Unit:** storage and migrations, memory folding (budget edges, interrupted messages),
   the Chatterbox service (WAV parsing, errors, timeouts) against a fake HTTP server, the
-  API routes with fake upstreams.
+  API routes with fake upstreams. The one-call slot is driven with concurrent offers on
+  one event loop (`test_offer.py`): reconnects, take-overs on the same or another
+  session, two at once, of a call still being set up, of one already ended, and of one
+  that does not end in time or at all.
 - **Pipeline:** a Pipecat pipeline test with fake STT/LLM/TTS services to check turn
   persistence and interruption handling, by speech, by typed messages and by photos'
   descriptions, and speech without words (asks nothing, lets a cut-off reply go on, waits for late words).

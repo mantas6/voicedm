@@ -134,3 +134,21 @@ def test_the_page_finds_photos_by_the_server_s_wording():
     script = (Path(__file__).parent.parent / "src/voicedm/static/app.js").read_text()
     assert f"const PHOTO_INTRO =\n  {json.dumps(PHOTO_INTRO)};" in script
     assert f"const PHOTO_END = {json.dumps(PHOTO_END)};" in script
+
+
+def test_the_take_over_dialog_answers_while_the_press_is_handled():
+    """The dialog's confirm button submits its form, and the yes comes from that
+    submit, within the press, so that the call starts as if Call had been pressed
+    (the headset's sounds need that); the offer then asks the server to take the
+    running call over."""
+    with client() as c:
+        page, script = c.get("/").text, c.get("/app.js").text
+    dialog = page.split('id="take-over-dialog"')[1].split("</dialog>")[0]
+    assert '<form method="dialog"' in dialog
+    assert 'type="submit"' in dialog
+    ask = function_body(script, "confirmTakeOver")
+    assert 'addEventListener("submit"' in ask
+    # Asking comes before the call, whose first wait still follows the sounds.
+    assert "await " not in function_body(script, "call").split("prepareCues();")[0]
+    assert "call(true)" in function_body(script, "pressCall")
+    assert "take_over: takeOver" in script

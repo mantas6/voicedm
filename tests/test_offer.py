@@ -7,8 +7,9 @@ import pytest
 from fakes import FakeBot, fake_upstreams, make_offer, make_offer_async
 from fastapi.testclient import TestClient
 
+from voicedm import app as app_module
 from voicedm import bot as bot_module
-from voicedm.app import ActiveCall, create_app
+from voicedm.app import TAKEN_OVER, ActiveCall, create_app
 from voicedm.config import Config
 
 CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
@@ -84,6 +85,7 @@ def test_second_offer_during_a_call_is_refused(offer):
         detail = response.json()["detail"]
         assert detail["session_id"] == session_id
         assert "already active" in detail["message"]
+        assert detail["title"] == "an untitled session"  # for the page to ask about it
         assert len(bot.calls) == 1
         assert client.get("/api/health").json()["call"] == {"session_id": session_id}
 
@@ -318,6 +320,176 @@ async def test_reconnect_replaces_its_own_dropped_call():
         assert len(bot.calls) == 2
         health = (await client.get("/api/health")).json()
         assert health["call"] == {"session_id": session_id}
+
+
+# -- taking over a call running elsewhere --
+
+
+async def health_call(client: httpx.AsyncClient) -> dict | None:
+    return (await client.get("/api/health")).json()["call"]
+
+
+@pytest.mark.parametrize("same_session", [True, False], ids=["same session", "other session"])
+async def test_take_over_ends_the_running_call_and_starts_this_one(same_session):
+    bot = FakeBot()
+    async with running(bot) as client:
+        first = (await client.post("/api/sessions")).json()["id"]
+        second = first if same_session else (await client.post("/api/sessions")).json()["id"]
+        assert (await offer_for(client, first)).status_code == 200
+        # Without asking to take over, the limit holds as before.
+        assert (await offer_for(client, second)).status_code == 409
+        response = await offer_for(client, second, take_over=True)
+        assert response.status_code == 200, response.text
+        # The running call was ended cleanly, its page told why and not to call again.
+        assert bot.ended == [("taken-over", TAKEN_OVER, False)]
+        assert [session for _, session in bot.calls] == [first, second]
+        assert bot.most_running == 1
+        assert await health_call(client) == {"session_id": second}
+
+
+async def test_take_over_with_no_call_running_is_an_ordinary_call():
+    """The page's knowledge of a call elsewhere can be stale: that call has ended by
+    itself by the time the person confirms."""
+    bot = FakeBot()
+    async with running(bot) as client:
+        session_id = (await client.post("/api/sessions")).json()["id"]
+        assert (await offer_for(client, session_id)).status_code == 200
+        bot.crash.set()
+        await call_ends(client)
+        bot.crash.clear()
+        assert (await offer_for(client, session_id, take_over=True)).status_code == 200
+        assert bot.ended == []
+        assert await health_call(client) == {"session_id": session_id}
+
+
+async def test_while_the_old_call_ends_no_other_offer_gets_in():
+    bot = FakeBot()
+    bot.ending = 0.5
+    async with running(bot) as client:
+        first = (await client.post("/api/sessions")).json()["id"]
+        second = (await client.post("/api/sessions")).json()["id"]
+        assert (await offer_for(client, first)).status_code == 200
+        taking = asyncio.create_task(offer_for(client, second, take_over=True))
+        await asyncio.sleep(0.2)
+        assert bot.ended  # asked to end, still ending
+        # The slot is the new call's already.
+        busy = await offer_for(client, first)
+        assert busy.status_code == 409
+        assert busy.json()["detail"]["session_id"] == second
+        assert (await taking).status_code == 200
+        assert bot.most_running == 1
+        assert await health_call(client) == {"session_id": second}
+
+
+async def test_two_take_overs_at_once_the_last_one_wins():
+    bot = FakeBot()
+    bot.ending = 0.3
+    async with running(bot) as client:
+        ids = [(await client.post("/api/sessions")).json()["id"] for _ in range(3)]
+        old, earlier, later = ids
+        assert (await offer_for(client, old)).status_code == 200
+        first = asyncio.create_task(offer_for(client, earlier, take_over=True))
+        await asyncio.sleep(0.1)  # the old call is ending
+        second = asyncio.create_task(offer_for(client, later, take_over=True))
+        first, second = await first, await second
+        # The earlier one was taken over before its call started; its page is told so.
+        assert first.status_code == 409
+        assert first.json()["detail"]["taken_over"] is True
+        assert first.json()["detail"]["message"] == TAKEN_OVER
+        assert second.status_code == 200
+        assert bot.ended == [("taken-over", TAKEN_OVER, False)]  # the old call, once
+        assert [session for _, session in bot.calls] == [old, later]
+        assert bot.most_running == 1
+        assert await health_call(client) == {"session_id": later}
+
+
+async def test_take_over_of_a_call_whose_offer_is_still_being_answered(monkeypatch):
+    """The old call holds the slot but has no pipeline yet: it never starts, and its
+    page is told why."""
+    gate = asyncio.Event()
+    answer = app_module.SmallWebRTCRequestHandler.handle_web_request
+    held = []
+
+    async def slow_first(handler, request, callback):
+        if not held:
+            held.append(request)
+            await gate.wait()
+        return await answer(handler, request, callback)
+
+    monkeypatch.setattr(app_module.SmallWebRTCRequestHandler, "handle_web_request", slow_first)
+    bot = FakeBot()
+    async with running(bot) as client:
+        first = (await client.post("/api/sessions")).json()["id"]
+        second = (await client.post("/api/sessions")).json()["id"]
+        old = asyncio.create_task(offer_for(client, first))
+        await asyncio.sleep(0.1)
+        assert held and await health_call(client) == {"session_id": first}
+        response = await offer_for(client, second, take_over=True)
+        assert response.status_code == 200
+        gate.set()
+        old = await old
+        assert old.status_code == 409
+        assert old.json()["detail"]["taken_over"] is True
+        assert [session for _, session in bot.calls] == [second]
+        assert await health_call(client) == {"session_id": second}
+
+
+async def test_take_over_of_a_call_whose_pipeline_is_being_set_up():
+    """The old call has no way yet to end cleanly: it is cancelled. Its page, finding
+    the connection gone, tries to reconnect and is told why it cannot."""
+    bot = FakeBot()
+    bot.setup = 5.0
+    async with running(bot) as client:
+        first = (await client.post("/api/sessions")).json()["id"]
+        second = (await client.post("/api/sessions")).json()["id"]
+        old = await offer_for(client, first)
+        assert old.status_code == 200
+        bot.setup = 0.0
+        assert (await offer_for(client, second, take_over=True)).status_code == 200
+        assert bot.ended == []  # never attached: cancelled
+        assert bot.most_running == 1
+        again = await offer_for(client, first, replaces=old.json()["pc_id"])
+        assert again.status_code == 409
+        assert again.json()["detail"]["taken_over"] is True
+        assert await health_call(client) == {"session_id": second}
+
+
+async def test_take_over_of_a_call_that_does_not_end_in_time(monkeypatch):
+    monkeypatch.setattr(app_module, "END_TIMEOUT", 0.2)
+    bot = FakeBot()
+    bot.ending = None  # asked to end, it goes on: it is cancelled after the timeout
+    async with running(bot) as client:
+        first = (await client.post("/api/sessions")).json()["id"]
+        second = (await client.post("/api/sessions")).json()["id"]
+        assert (await offer_for(client, first)).status_code == 200
+        response = await offer_for(client, second, take_over=True)
+        assert response.status_code == 200
+        assert bot.ended == [("taken-over", TAKEN_OVER, False)]
+        assert bot.most_running == 1
+        assert await health_call(client) == {"session_id": second}
+
+
+async def test_take_over_of_a_call_that_cannot_be_ended_is_refused(monkeypatch):
+    """A call that does not end even when cancelled keeps the slot until it does:
+    two calls never run at once."""
+    monkeypatch.setattr(app_module, "END_TIMEOUT", 0.1)
+    bot = FakeBot()
+    bot.ending = None
+    bot.stubborn = asyncio.Event()
+    async with running(bot) as client:
+        first = (await client.post("/api/sessions")).json()["id"]
+        second = (await client.post("/api/sessions")).json()["id"]
+        assert (await offer_for(client, first)).status_code == 200
+        response = await offer_for(client, second, take_over=True)
+        assert response.status_code == 503
+        assert "did not end" in response.json()["detail"]["message"]
+        assert len(bot.calls) == 1
+        assert await health_call(client) == {"session_id": first}
+        assert (await offer_for(client, second)).status_code == 409
+        bot.stubborn.set()  # it ends at last, and lets go of the slot
+        await call_ends(client)
+        bot.stubborn = None
+        assert (await offer_for(client, second)).status_code == 200
 
 
 async def test_shutdown_ends_the_call_and_asks_the_page_to_call_again():
