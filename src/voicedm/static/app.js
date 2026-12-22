@@ -1562,7 +1562,17 @@ function renderSettingsLayout() {
     }
   }
   els.settingsBack.hidden = !inSection;
-  els.settingsHeading.textContent = inSection ? sectionName(state.settingsSection) : "Settings";
+  // On a phone a section's heading has its icon from the list, as decoration.
+  if (inSection) {
+    const icon = sectionRow(state.settingsSection)
+      .querySelector(".settings-tab-icon")
+      .cloneNode(true);
+    // Without the line breaks between its shapes, so the heading's text is the name.
+    for (const node of [...icon.childNodes]) if (node.nodeType === Node.TEXT_NODE) node.remove();
+    els.settingsHeading.replaceChildren(icon, sectionName(state.settingsSection));
+  } else {
+    els.settingsHeading.textContent = "Settings";
+  }
   watchMemory();
 }
 

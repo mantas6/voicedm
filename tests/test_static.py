@@ -253,6 +253,35 @@ def test_every_section_has_a_row_and_a_panel_in_order():
     assert shown == ["prompt"]
 
 
+def test_every_section_s_row_has_one_icon_for_decoration():
+    """An icon before the name, drawn as the page's other icons (24 units, a stroke
+    of 2 in the text's colour), hidden from screen readers and never focused, so a
+    row's name is its text alone."""
+    with client() as c:
+        page = c.get("/").text
+    for name in SECTIONS:
+        row = page.split(f'<button id="tab-{name}"', 1)[1].split("</button>", 1)[0]
+        icons = re.findall(r"<svg\b[^>]*>", row)
+        assert len(icons) == 1, name
+        icon = icons[0]
+        for attribute in (
+            'class="settings-tab-icon"',
+            'viewBox="0 0 24 24"',
+            'width="20"',
+            'height="20"',
+            'aria-hidden="true"',
+            'focusable="false"',
+            'fill="none"',
+            'stroke="currentColor"',
+            'stroke-width="2"',
+        ):
+            assert attribute in icon, (name, attribute)
+        # Shapes only: no text, no link, nothing fetched.
+        drawing = row.split(icon, 1)[1].split("</svg>", 1)[0]
+        assert re.fullmatch(r"(\s*<(path|rect|circle) [^<>]*/>)+\s*", drawing), name
+        assert row.index("</svg>") < row.index('class="settings-tab-name"')
+
+
 def test_every_field_sits_in_exactly_one_section():
     elements = page_elements()
     panels = {f"panel-{name}" for name in SECTIONS}

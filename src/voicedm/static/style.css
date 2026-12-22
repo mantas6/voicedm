@@ -305,6 +305,12 @@ body {
 
 /* The heading takes the focus when a section opens on a phone, for a screen reader;
    it is no control, so no ring. */
+/* A section's icon before its name, on a phone. */
+.sectioned .settings-head h2 .settings-tab-icon {
+  margin-right: 0.45rem;
+  vertical-align: -0.2em;
+}
+
 .sectioned .settings-head h2:focus {
   outline: none;
 }
@@ -321,7 +327,8 @@ body {
   display: grid;
   flex: 1;
   min-height: 0;
-  grid-template-columns: 12rem minmax(0, 1fr);
+  /* The list as wide as its longest name, and no wider. */
+  grid-template-columns: max-content minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
 }
 
@@ -336,14 +343,16 @@ body {
   border-right: 1px solid var(--border);
 }
 
-/* All in the same weight, so the selected one is no wider than it was. */
+/* All in the same weight, so the selected one is no wider than it was. Each has its
+   icon before the name; on a phone the state line goes under the name. */
 .settings-tab {
   position: relative;
-  display: flex;
+  display: grid;
   flex: none;
-  flex-direction: column;
-  justify-content: center;
-  align-items: stretch;
+  grid-template-columns: 20px minmax(0, 1fr);
+  align-content: center;
+  align-items: center;
+  column-gap: 0.65rem;
   min-height: 44px;
   padding: 0.4rem 0.75rem;
   border: 0;
@@ -382,9 +391,22 @@ body {
   outline-offset: -2px;
 }
 
-/* A section's state is shown in the phone's list only. */
+/* Drawn as the page's other icons are, in the colour of the name beside it. */
+.settings-tab-icon {
+  grid-row: 1;
+  grid-column: 1;
+}
+
+.settings-tab-name {
+  grid-row: 1;
+  grid-column: 2;
+}
+
+/* A section's state is shown in the phone's list only, under its name. */
 .settings-tab-state {
   display: none;
+  grid-row: 2;
+  grid-column: 2;
 }
 
 .settings-split > .settings-body {

@@ -1358,7 +1358,14 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   (`tablist` with `aria-orientation="vertical"`, `tab`, `tabpanel`): Up and Down move
   between the sections (round the ends), Home and End go to the first and last, and
   only the selected tab is in the Tab order; the one shown has a tint and a mark in
-  the accent colour.
+  the accent colour. Each section has a small icon before its name, in the list on
+  both layouts and in a section's heading on a phone: inline SVG drawn as the page's
+  other icons are (24 units, a round stroke of 2 in `currentColor`, shown at 20 px),
+  so it takes the name's colour in every state and theme, and hidden from screen
+  readers (`aria-hidden`, not focusable), so the names are unchanged. Prompt a page
+  of text, Model a chip, Photos a picture, Voice a speaker, Listening a microphone,
+  Silence an hourglass, Compaction arrows pressing inwards, Sessions two speech
+  bubbles, Server memory a server rack.
 
   On a phone (720 px or narrower) Settings opens on the list of sections, the
   "main settings": a row per section with its name and, under it, one muted line on
