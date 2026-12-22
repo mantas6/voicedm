@@ -312,11 +312,11 @@ context size and its cache of what it has read last.
 the session's choices and "right after". A longer time makes the next photo faster
 (no load) and holds the server's memory longer. It applies to a photo model other than
 the call's own model on its server; that one keeps the session's own time, and the
-Model tab says so for the session shown. Checked on the real server: after a photo
+Photos section of Settings says so for the session shown. Checked on the real server: after a photo
 with 30 minutes, `/api/ps` gave the model 1797 s left; with "right after", it was no
 longer loaded a moment after the description.
 
-The Model tab says which of these applies to the session shown. Measured on a server
+The Photos section says which of these applies to the session shown. Measured on a server
 without a graphics card, with a small model that can see (about 6 GB): a description
 took 18 to 27 s with the model loaded (about 375 tokens of prompt read in 12 s, 70 to
 90 words written), 35 s with loading it; it named the shapes, colours, the writing on
@@ -1208,8 +1208,8 @@ asked for so that it costs the chat nothing of its prompt cache:
   name it again after the next call. A name the person typed is never replaced, also
   not when it is typed while the title is being written.
 - Failures (Ollama down, a timeout of two minutes, an error) are only logged.
-- **Off:** "Name sessions by themselves" under Sessions in Settings (the Memory tab
-  for now) turns naming off for every session (`app_settings.name_sessions`, on by
+- **Off:** "Name sessions by themselves" in the Sessions section of Settings turns
+  naming off for every session (`app_settings.name_sessions`, on by
   default); turning it off stops a title being written.
 
 Measured with Ollama's `prompt_eval_duration` on a CPU-only server, on a chat of
@@ -1324,8 +1324,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   seconds (instead of every thirty) while the server still shows that call or names
   that session (`naming`), then reloads the session list and the title once. A name
   given to a session called from another device shows with the next reload of the list.
-- "Name sessions by themselves", under a Sessions heading in the Memory tab of
-  Settings, turns naming on or off for the whole app (`/api/app-settings`), read again
+- "Name sessions by themselves", in the Sessions section of Settings, turns naming
+  on or off for the whole app (`/api/app-settings`), read again
   each time Settings opens.
 - Model, voice, context size, system prompt, "voice actions as sounds" and "ask the
   model for sound tags" controls for
@@ -1333,28 +1333,64 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   button in the top bar opens it (with the model and voice as its summary on wider
   screens), and Done, Escape or a tap beside it closes it. On a phone it is a sheet
   from the bottom; on a wider screen a centred dialog. It is closed when the page
-  loads and can be used during a call. Its controls are in six tabs under the
-  heading: Prompt (the system prompt and the saved prompts), Model (the model, context
-  size, keep-alive, reasoning), Speech (voice, speech recognition, the pause that ends
-  what you said; "Headset button mutes the microphone", a setting of the browser, not
-  the session: see Headset button), Sounds ("voice actions as sounds", "ask the model for sound tags"
-  with its instruction in a text field under it), Silence ("When you say nothing",
-  and under it "Said to the model for you", the message a silence sends) and Memory
-  (the earlier conversation's compaction, then the unload button and the memory in
-  use). They are proper tabs (`tablist`, `tab`, `tabpanel`): left
-  and right arrows move between them (round the ends), Home and End go to the first
-  and last, and only the selected tab is in the Tab order. Settings opens on the tab
-  used last, remembered in `localStorage` (if storage is blocked, only until the page
-  is loaded again). The tab row stays in place while a tab's content scrolls, and the
-  dialog keeps one height whichever tab is shown (the full sheet on a phone, where the
-  tabs share the width), so the row does not move under a finger. On a desktop the six
-  names fit the dialog's width. On a phone too narrow for them (390 px is) the row
-  scrolls sideways instead (no scroll bar, no smaller text, no second row); an edge
-  with more tabs beyond it fades out, so a name cut there reads as one of more. The
-  tab shown is scrolled into sight, also when Settings opens on it, with about 32 px
-  of the tab beside it still showing (the first and last tab scroll the row to its
-  end). The outcome note shows under the tabs. Every control applies at once; the system prompt is
-  stored when the field loses focus, its tab is left or the panel closes, if it
+  loads and can be used during a call. Its controls are in sections:
+
+  | Section | What is in it |
+  |---|---|
+  | Prompt | the system prompt and the saved prompts |
+  | Model | the model and its server ("Change"), context size, keep-alive, reasoning |
+  | Photos | for every session: the photo model, how long it stays loaded, the photo prompt |
+  | Voice | the voice, "voice actions as sounds", "ask the model for sound tags" with its instruction in a text field under it |
+  | Listening | speech recognition, the pause that ends what you said, "Headset button mutes the microphone" (a setting of the browser, not the session: see Headset button) |
+  | Silence | "When you say nothing", and under it "Said to the model for you", the message a silence sends |
+  | Compaction | the earlier conversation's compaction (see below) |
+  | Sessions | for every session: "Name sessions by themselves" |
+  | Server memory | the unload button and the memory in use |
+
+  A section that mixes settings of different reach says so (Photos: "For every
+  session, not only this one"; naming sessions: "For every session"; the headset
+  setting: "Set for this browser only").
+
+  On a wider screen (over 720 px) the list of sections runs down the left side of the
+  dialog and the section shown is beside it; the dialog keeps one size whichever is
+  shown (56 rem wide at most, 42 rem high, less on a smaller window), and the list
+  and the section each scroll by themselves. The list is a proper vertical tab list
+  (`tablist` with `aria-orientation="vertical"`, `tab`, `tabpanel`): Up and Down move
+  between the sections (round the ends), Home and End go to the first and last, and
+  only the selected tab is in the Tab order; the one shown has a tint and a mark in
+  the accent colour.
+
+  On a phone (720 px or narrower) Settings opens on the list of sections, the
+  "main settings": a row per section with its name and, under it, one muted line on
+  its state where there is something worth showing: the saved prompt's name (else the
+  first line of the prompt, or "None"), the model's short name and context size
+  ("stub-model · 8k context"), the photo model or "None", the voice, the speech
+  recognition and pause ("Whisper · 0.2 s pause"), "Off" or "After 30 seconds" for
+  the silence timer, how the summary is written ("Compacting…" while one runs),
+  and whether sessions are named by themselves; nothing for Server memory, whose figures are read only while it is shown. A row
+  opens its section in the whole sheet, with Back at the top left and the section's
+  name as the heading, the focus on that heading; Back, and Escape, go back to the
+  list with the focus on the section's row, and from the list Escape closes Settings.
+  Chrome on Android (120 and later) sends the system's back gesture to an open dialog
+  as Escape, so there it goes back to the list and then closes Settings; the page adds
+  no history entries for it (other browsers leave the back gesture as it was: it
+  leaves the page or does nothing for the dialog). A browser stops letting a page
+  keep a dialog open this way after a few in a row with no press or key in between
+  (Chromium: the third), and Settings then closes. On the phone the rows are plain buttons described by
+  their state line, and a section plain content under its heading: the tab roles are
+  only set on a wider screen, where the list and the section are seen together.
+
+  Settings opens on the section used last, remembered in `localStorage` (the key the
+  tabs used, `voicedm-settings-tab`; the former Speech and Sounds tabs open Voice; if
+  storage is blocked, only until the page is loaded again); on a phone it opens on
+  the list instead, as the list shows each section's state and every section is one
+  press away, but the section used last is still the one a wider screen shows. A
+  page that changes layout while Settings is open (a phone turned, a window resized)
+  keeps a section that has the focus in sight. Other parts of the page open Settings
+  at a section (`openSettingsAt`): the notice that no photo model is chosen opens
+  Photos, on a phone too, with the focus on the photo model. The outcome note shows
+  under the heading, across the dialog. Every control applies at once; the system prompt is
+  stored when the field loses focus, its section is left or the panel closes, if it
   changed, and so are the sound tag instruction and the silence message. Those two
   fields share their code and look: each stays editable while its setting is off (the
   checkbox, or the timer at "Wait for me"), shown dashed and dimmed with a line under
@@ -1364,7 +1400,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   settings summary: `server · model · voice`. The server is shown by its host without
   the port (`gpu.example.lan`), or as host and port for servers that share a host;
   warnings use the full name. With one server the summary has no server label.
-- The model, at the top of the Model tab: a row with the session's model (the name,
+- The model, at the top of the Model section: a row with the session's model (the name,
   with a registry or organisation part in front of it quieter than the rest) and under
   it its server, parameter size, quantisation, size on disk and "loaded" when the
   server holds it now, and a Change button that opens the model screen. A model that
@@ -1394,19 +1430,19 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   the next model whose name starts with them; only the option moved to is in the Tab
   order. Enter, Space, a click or a tap choose the model: it is saved at once with the
   same `PATCH` as any setting (so the model left is unloaded, and the note under the
-  tabs says "Saved." or why not), and the screen closes with the focus back on Change.
+  heading says "Saved." or why not), and the screen closes with the focus back on Change.
   Rows are at least 44 pixels tall, 52 on a phone.
 - The context size is a select (4k to 128k) under the model, with a hint that larger sizes need
   more memory and are slower and that a change reloads the model; on a wider screen
   the hint sits beside the select. Under it, "Keep the model loaded" (5 minutes, 30
   minutes, 2 hours, 8 hours, no limit) with the note that the model and its cache stay
-  in the server's memory for this long after the last reply, and an "Unload all
-  models" button with a one-line note on what it does (no confirmation). The button is
+  in the server's memory for this long after the last reply. In Server memory, an
+  "Unload all models" button with a one-line note on what it does (no confirmation). The button is
   disabled while its request runs; the outcome shows under it in plain words (what was
   unloaded, and from which server when there are several; "Nothing was loaded."; or
   why a server failed, in red), and during a call that the next reply loads the model
   again.
-- The earlier conversation, at the top of the Memory tab: "Compact now" with a
+- The earlier conversation, in the Compaction section: "Compact now" with a
   one-line note on what it does, and under it a note in plain words: "Compacting…"
   while one runs (in the call, asked for here, or without a call from another page),
   then what it did ("Compacted: 6 messages went into the summary, and the newest 4
@@ -1417,10 +1453,11 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   does and costs beside it), "Messages that stay word for word" ("About the newer
   half", "None", "The last 2" … "The last 20") and "Asked at the end of the chat",
   the instruction for a summary in the chat, a text field that works as the sound
-  tag instruction and the silence message do (stored on leaving it, the tab or
+  tag instruction and the silence message do (stored on leaving it, the section or
   Settings; dimmed while the summary is written in a request of its own; Reset to
-  default). A heading, "Models in memory", separates these from the unload button.
-- Memory in use, under the unload button, with a Refresh button: a box per Ollama
+  default).
+- Memory in use, in Server memory under the heading "Models in memory" and the unload
+  button, with a Refresh button: a box per Ollama
   server (labelled "Ollama", or "Ollama on" and the server label when there are
   several), listing each loaded model with the memory it holds, whether it is on the
   graphics card, in RAM or split between them, its context size and how long until it
@@ -1428,11 +1465,11 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   otherwise. Then a box for the machine voicedm runs on (RAM free of total, and
   voicedm's own memory), and a note that Ollama does not report its own machine's RAM.
   Sizes are in GB (1024³ bytes, as system monitors show RAM) with one decimal. It is
-  read only while the Memory tab is shown: when it is shown (Settings opening on it,
-  or a switch to it), on Refresh, every 10 seconds (not while the page is hidden, and
-  not after a switch to another tab or closing), and right after "Unload all models"
+  read only while Server memory is in sight: when it is shown (Settings opening on it
+  on a wider screen, or a switch to it), on Refresh, every 10 seconds (not while the page is hidden, and
+  not after a switch to another section, going back to the list on a phone, or closing), and right after "Unload all models"
   and again 2 seconds later, as Ollama can take a moment to let a model go. A new
-  reading waits while a press in the panel is held, like the note under the tabs, so
+  reading waits while a press in the panel is held, like the note under the heading, so
   nothing below moves under a finger.
 - Saved prompts, above the system prompt field: a picker that shows the session's
   saved prompt: the one last picked, saved as new or updated for the session (the
@@ -1446,7 +1483,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   differs), Rename, and Delete (after a confirmation). A change to the saved prompts
   disables these buttons until it is answered, so a double click sends it once.
   Leaving the field for one of these buttons stores the session's prompt, and the
-  "Saved." note under the tabs would push the buttons down between press and
+  "Saved." note under the heading would push the buttons down between press and
   release, losing the click; the note therefore waits until a press in the panel is
   let go.
 - Call / Hang up button with state: connecting, warming up, listening, thinking,
@@ -1521,7 +1558,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   transcript. A photo taken while the bot speaks leaves its reply going: the reply ends
   when the description arrives, as one the user talks over, and the photo comes after
   it. The title made from a photo is unchanged ("Photo: " and the start of the
-  description, cut to about 60 characters at a word as any title). The Model tab has a
+  description, cut to about 60 characters at a word as any title). Settings has a
   Photos section, for every session: the photo model (the models that can see, by
   server, or none), what that choice costs on the model server for the session shown,
   how long the photo model stays loaded, and the photo prompt with Reset.
@@ -1557,7 +1594,7 @@ which is what makes barge-in work on a phone speaker.
 
 ### Headset button
 
-"Headset button mutes the microphone" (Settings, Speech): during a call, a press of a
+"Headset button mutes the microphone" (Settings, Listening): during a call, a press of a
 headset's play/pause button mutes the microphone, and the next one unmutes it, the
 same mute as the Mute button and shown on it. A web page cannot read a headset's
 button; what it can get is the browser's media controls through the Media Session
@@ -1567,7 +1604,7 @@ passes that to the page, which depends on the phone, the browser and the headset
 (below). The text under the checkbox says so in one sentence.
 
 - Off by default, kept per browser in `localStorage` (`voicedm-headset-mute`), like
-  the Settings tab: it is about this phone and headset, not the conversation. Off,
+  the Settings section last shown: it is about this phone and headset, not the conversation. Off,
   because while it is on, a call makes the page a media player for the system: in
   Chrome a media notification and lock-screen player for the call, the media keys of
   a desktop keyboard go to the page instead of another player, and other media apps
@@ -1683,7 +1720,7 @@ phone, any headset, Safari, Firefox.
 
 How to try it on a phone:
 
-1. In Settings, Speech, turn on "Headset button mutes the microphone" (in each
+1. In Settings, Listening, turn on "Headset button mutes the microphone" (in each
    browser you use: it is kept per browser).
 2. Connect the headset, start a call, and once the bot listens, press the headset's
    play/pause button once (a short press; a double press or a long one does something

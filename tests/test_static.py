@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 
 import httpx
@@ -76,8 +77,8 @@ def function_body(script: str, name: str) -> str:
 def test_headset_setting_is_off_until_turned_on_and_says_what_it_depends_on():
     with client() as c:
         page = c.get("/").text
-    speech = page.split('<div id="panel-speech"', 1)[1].split('<div id="panel-', 1)[0]
-    field = speech.split('<input id="headset-mute"', 1)[1].split("</label>", 1)[0]
+    listening = page.split('<div id="panel-listening"', 1)[1].split('<div id="panel-', 1)[0]
+    field = listening.split('<input id="headset-mute"', 1)[1].split("</label>", 1)[0]
     tag = field.split(">", 1)[0]
     assert 'type="checkbox"' in tag
     assert "checked" not in tag
@@ -152,6 +153,159 @@ def test_the_take_over_dialog_answers_while_the_press_is_handled():
     assert "await " not in function_body(script, "call").split("prepareCues();")[0]
     assert "call(true)" in function_body(script, "pressCall")
     assert "take_over: takeOver" in script
+
+
+# -- Settings: a list of sections, beside the section shown or (on a phone) before it
+
+
+class Tree(HTMLParser):
+    """Each element of the page with an id: its tag, its attributes and the ids of the
+    elements it is in, outermost first."""
+
+    VOID = {"input", "img", "meta", "link", "br", "source", "path", "circle", "rect"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.open: list[tuple[str, str | None]] = []
+        self.elements: dict[str, dict] = {}
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if "id" in attributes:
+            within = [i for _, i in self.open if i]
+            self.elements[attributes["id"]] = {"tag": tag, "attrs": attributes, "within": within}
+        if tag not in self.VOID:
+            self.open.append((tag, attributes.get("id")))
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in self.VOID:
+            self.open.pop()
+
+    def handle_endtag(self, tag):
+        if tag in self.VOID:
+            return
+        while self.open:
+            if self.open.pop()[0] == tag:
+                break
+
+
+def page_elements() -> dict[str, dict]:
+    with client() as c:
+        page = c.get("/").text
+    tree = Tree()
+    tree.feed(page)
+    return tree.elements
+
+
+# What each section holds, in this order (the ids of its controls).
+SECTIONS = {
+    "prompt": [
+        "saved-prompt",
+        "system-prompt",
+        "update-prompt",
+        "save-new-prompt",
+        "rename-prompt",
+        "delete-prompt",
+        "prompt-name",
+        "save-name",
+        "cancel-name",
+    ],
+    "model": ["change-model", "context-size", "keep-alive", "reasoning"],
+    "photos": ["photo-model", "photo-keep-alive", "photo-prompt", "reset-photo-prompt"],
+    "voice": ["voice", "expressions", "sound-tags", "sound-tag-prompt", "reset-sound-tags"],
+    "listening": ["stt-engine", "vad-stop", "headset-mute"],
+    "silence": ["silence-timeout", "silence-message", "reset-silence-message"],
+    "compaction": [
+        "compact-now",
+        "compaction",
+        "compaction-keep",
+        "compaction-prompt",
+        "reset-compaction-prompt",
+    ],
+    "sessions": ["name-sessions"],
+    "memory": ["unload-models", "refresh-memory"],
+}
+
+
+def test_every_section_has_a_row_and_a_panel_in_order():
+    elements = page_elements()
+    rows = [i for i, e in elements.items() if "settings-tab" in e["attrs"].get("class", "").split()]
+    assert [elements[i]["attrs"]["data-section"] for i in rows] == list(SECTIONS)
+    tablist = elements["settings-tabs"]["attrs"]
+    assert tablist["role"] == "tablist" and tablist["aria-orientation"] == "vertical"
+    for i in rows:
+        row = elements[i]["attrs"]
+        name = row["data-section"]
+        assert i == f"tab-{name}" and row["role"] == "tab", i
+        assert row["aria-controls"] == f"panel-{name}"
+        # The state line the phone's list shows under the name.
+        assert elements[f"tab-{name}-state"]["within"][-1] == i
+        panel = elements[f"panel-{name}"]
+        assert panel["attrs"]["role"] == "tabpanel"
+        assert panel["attrs"]["aria-labelledby"] == i
+        assert panel["within"][-1] == "settings"
+    # Only the first is selected and in the Tab order before a script runs.
+    selected = [i for i in rows if elements[i]["attrs"]["aria-selected"] == "true"]
+    assert selected == ["tab-prompt"]
+    assert [i for i in rows if elements[i]["attrs"]["tabindex"] == "0"] == ["tab-prompt"]
+    shown = [name for name in SECTIONS if "hidden" not in elements[f"panel-{name}"]["attrs"]]
+    assert shown == ["prompt"]
+
+
+def test_every_field_sits_in_exactly_one_section():
+    elements = page_elements()
+    panels = {f"panel-{name}" for name in SECTIONS}
+    controls = {
+        i: e
+        for i, e in elements.items()
+        if e["tag"] in ("input", "select", "textarea", "button") and "settings" in e["within"]
+    }
+    outside = {"settings-back", "close-settings"} | {f"tab-{name}" for name in SECTIONS}
+    for i, e in controls.items():
+        sections = [w for w in e["within"] if w in panels]
+        if i in outside:
+            assert not sections, i
+        else:
+            assert len(sections) == 1, (i, sections)
+    for name, ids in SECTIONS.items():
+        found = [i for i, e in controls.items() if f"panel-{name}" in e["within"]]
+        assert found == ids, name
+
+
+def test_the_places_that_open_settings_name_sections_that_exist():
+    script = (Path(__file__).parent.parent / "src/voicedm/static/app.js").read_text()
+    named = re.findall(r'openSettingsAt\("(\w+)"\)', script)
+    assert named, "no entry point found"
+    assert set(named) <= set(SECTIONS)
+    # The notice that no photo model is chosen leads to that choice.
+    opened = function_body(script, "openPhotoSettings")
+    assert 'openSettingsAt("photos")' in opened and "els.photoModel.focus()" in opened
+    # Nothing else shows a section by name past them.
+    shown = re.findall(r'showSection\("(\w+)"\)', script)
+    assert set(shown) <= set(SECTIONS)
+
+
+def test_a_section_is_left_as_a_field_is_and_kept_for_the_next_time():
+    script = (Path(__file__).parent.parent / "src/voicedm/static/app.js").read_text()
+    leave = function_body(script, "leaveSection")
+    # Each text stored when left, under the section it is in.
+    for name, save in [
+        ("prompt", "savePrompt()"),
+        ("voice", "soundTagText.save()"),
+        ("silence", "silenceText.save()"),
+        ("photos", "savePhotoPrompt()"),
+        ("compaction", "compactionText.save()"),
+    ]:
+        assert f'if (name === "{name}") {save};' in leave
+    for name in ("pickSection", "backToSections"):
+        assert "leaveSection(" in function_body(script, name)
+    # Remembered under the key the tabs used, old tab names mapped to their section.
+    assert 'const SETTINGS_SECTION_KEY = "voicedm-settings-tab";' in script
+    old = re.search(r"const OLD_SECTIONS = \{(.*?)\};", script).group(1)
+    assert set(re.findall(r': "(\w+)"', old)) <= set(SECTIONS)
+    # The figures of Server memory are read only while it is in sight.
+    assert 'return sectionInSight("memory");' in function_body(script, "memoryShown")
 
 
 # -- the camera view (taking a photo itself needs a camera; see docs/plan.md, Photos)

@@ -81,123 +81,152 @@
       </main>
     </div>
 
-    <dialog id="settings" class="settings tabbed" aria-labelledby="settings-heading">
+    <dialog id="settings" class="settings sectioned" aria-label="Settings" data-view="list">
       <div class="settings-frame">
         <header class="settings-head">
-          <h2 id="settings-heading">Settings</h2>
+          <button id="settings-back" type="button" class="button back-button" hidden
+                  aria-label="Back to all settings">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2"
+                    stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            Back
+          </button>
+          <h2 id="settings-heading" tabindex="-1">Settings</h2>
           <button id="close-settings" type="button" class="button" autofocus>Done</button>
         </header>
-        <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Settings">
-          <button id="tab-prompt" type="button" class="settings-tab" role="tab"
-                  aria-selected="true" aria-controls="panel-prompt" tabindex="0"
-                  data-tab="prompt">Prompt</button>
-          <button id="tab-model" type="button" class="settings-tab" role="tab"
-                  aria-selected="false" aria-controls="panel-model" tabindex="-1"
-                  data-tab="model">Model</button>
-          <button id="tab-speech" type="button" class="settings-tab" role="tab"
-                  aria-selected="false" aria-controls="panel-speech" tabindex="-1"
-                  data-tab="speech">Speech</button>
-          <button id="tab-sounds" type="button" class="settings-tab" role="tab"
-                  aria-selected="false" aria-controls="panel-sounds" tabindex="-1"
-                  data-tab="sounds">Sounds</button>
-          <button id="tab-silence" type="button" class="settings-tab" role="tab"
-                  aria-selected="false" aria-controls="panel-silence" tabindex="-1"
-                  data-tab="silence">Silence</button>
-          <button id="tab-memory" type="button" class="settings-tab" role="tab"
-                  aria-selected="false" aria-controls="panel-memory" tabindex="-1"
-                  data-tab="memory">Memory</button>
-        </div>
         <p id="settings-note" class="settings-note" role="status"></p>
-        <div id="panel-prompt" class="settings-body" role="tabpanel"
-             aria-labelledby="tab-prompt">
-          <div class="wide prompt-field">
-            <label for="system-prompt">System prompt</label>
-            <select id="saved-prompt" aria-label="Saved prompts"></select>
-            <textarea id="system-prompt" rows="6" maxlength="20000"></textarea>
-            <div id="prompt-actions" class="prompt-actions">
-              <button id="update-prompt" type="button" class="button"></button>
-              <button id="save-new-prompt" type="button" class="button">Save as new</button>
-              <button id="rename-prompt" type="button" class="button">Rename</button>
-              <button id="delete-prompt" type="button" class="button danger">Delete</button>
-            </div>
-            <form id="name-form" class="name-form" hidden>
-              <input id="prompt-name" type="text" maxlength="100" required
-                     placeholder="Name" aria-label="Name of the saved prompt"
-                     enterkeyhint="done" autocomplete="off">
-              <button id="save-name" type="submit" class="button">Save</button>
-              <button id="cancel-name" type="button" class="button">Cancel</button>
-            </form>
-            <p id="prompt-note" class="prompt-note" role="status"></p>
+        <div class="settings-split">
+          <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Settings"
+               aria-orientation="vertical">
+            <button id="tab-prompt" type="button" class="settings-tab" role="tab"
+                    aria-selected="true" aria-controls="panel-prompt" tabindex="0"
+                    data-section="prompt"><span class="settings-tab-name">Prompt</span><span
+                    id="tab-prompt-state" class="settings-tab-state" aria-hidden="true"></span></button>
+            <button id="tab-model" type="button" class="settings-tab" role="tab"
+                    aria-selected="false" aria-controls="panel-model" tabindex="-1"
+                    data-section="model"><span class="settings-tab-name">Model</span><span
+                    id="tab-model-state" class="settings-tab-state" aria-hidden="true"></span></button>
+            <button id="tab-photos" type="button" class="settings-tab" role="tab"
+                    aria-selected="false" aria-controls="panel-photos" tabindex="-1"
+                    data-section="photos"><span class="settings-tab-name">Photos</span><span
+                    id="tab-photos-state" class="settings-tab-state" aria-hidden="true"></span></button>
+            <button id="tab-voice" type="button" class="settings-tab" role="tab"
+                    aria-selected="false" aria-controls="panel-voice" tabindex="-1"
+                    data-section="voice"><span class="settings-tab-name">Voice</span><span
+                    id="tab-voice-state" class="settings-tab-state" aria-hidden="true"></span></button>
+            <button id="tab-listening" type="button" class="settings-tab" role="tab"
+                    aria-selected="false" aria-controls="panel-listening" tabindex="-1"
+                    data-section="listening"><span class="settings-tab-name">Listening</span><span
+                    id="tab-listening-state" class="settings-tab-state" aria-hidden="true"></span></button>
+            <button id="tab-silence" type="button" class="settings-tab" role="tab"
+                    aria-selected="false" aria-controls="panel-silence" tabindex="-1"
+                    data-section="silence"><span class="settings-tab-name">Silence</span><span
+                    id="tab-silence-state" class="settings-tab-state" aria-hidden="true"></span></button>
+            <button id="tab-compaction" type="button" class="settings-tab" role="tab"
+                    aria-selected="false" aria-controls="panel-compaction" tabindex="-1"
+                    data-section="compaction"><span class="settings-tab-name">Compaction</span><span
+                    id="tab-compaction-state" class="settings-tab-state" aria-hidden="true"></span></button>
+            <button id="tab-sessions" type="button" class="settings-tab" role="tab"
+                  aria-selected="false" aria-controls="panel-sessions" tabindex="-1"
+                  data-section="sessions"><span class="settings-tab-name">Sessions</span><span
+                  id="tab-sessions-state" class="settings-tab-state" aria-hidden="true"></span></button>
+          <button id="tab-memory" type="button" class="settings-tab" role="tab"
+                    aria-selected="false" aria-controls="panel-memory" tabindex="-1"
+                    data-section="memory"><span class="settings-tab-name">Server memory</span><span
+                    id="tab-memory-state" class="settings-tab-state" aria-hidden="true"></span></button>
           </div>
-        </div>
-        <div id="panel-model" class="settings-body" role="tabpanel"
-             aria-labelledby="tab-model" hidden>
-          <div class="wide model-field" role="group" aria-labelledby="model-label">
-            <span id="model-label" class="field-label">Model</span>
-            <div class="model-row">
-              <div id="model-current" class="model-current">
-                <span id="model-name" class="model-name"></span>
-                <small id="model-where" class="model-where"></small>
+          <div id="panel-prompt" class="settings-body" role="tabpanel"
+               aria-labelledby="tab-prompt">
+            <div class="wide prompt-field">
+              <label for="system-prompt">System prompt</label>
+              <select id="saved-prompt" aria-label="Saved prompts"></select>
+              <textarea id="system-prompt" rows="6" maxlength="20000"></textarea>
+              <div id="prompt-actions" class="prompt-actions">
+                <button id="update-prompt" type="button" class="button"></button>
+                <button id="save-new-prompt" type="button" class="button">Save as new</button>
+                <button id="rename-prompt" type="button" class="button">Rename</button>
+                <button id="delete-prompt" type="button" class="button danger">Delete</button>
               </div>
-              <button id="change-model" type="button" class="button"
-                      aria-haspopup="dialog" aria-controls="model-dialog"
-                      aria-label="Change model" aria-describedby="model-current">Change</button>
+              <form id="name-form" class="name-form" hidden>
+                <input id="prompt-name" type="text" maxlength="100" required
+                       placeholder="Name" aria-label="Name of the saved prompt"
+                       enterkeyhint="done" autocomplete="off">
+                <button id="save-name" type="submit" class="button">Save</button>
+                <button id="cancel-name" type="button" class="button">Cancel</button>
+              </form>
+              <p id="prompt-note" class="prompt-note" role="status"></p>
             </div>
           </div>
-          <div class="wide size-field">
-            <label for="context-size">Context size</label>
-            <div class="size-row">
-              <select id="context-size" aria-describedby="context-hint">
-                <option value="4096">4k</option>
-                <option value="8192">8k</option>
-                <option value="16384">16k</option>
-                <option value="32768">32k</option>
-                <option value="65536">64k</option>
-                <option value="131072">128k</option>
-              </select>
-              <small id="context-hint">How much of the conversation the model reads. Larger
-                sizes need more memory and are slower; a change reloads the model.</small>
+          <div id="panel-model" class="settings-body" role="tabpanel"
+               aria-labelledby="tab-model" hidden>
+            <div class="wide model-field" role="group" aria-labelledby="model-label">
+              <span id="model-label" class="field-label">Model</span>
+              <div class="model-row">
+                <div id="model-current" class="model-current">
+                  <span id="model-name" class="model-name"></span>
+                  <small id="model-where" class="model-where"></small>
+                </div>
+                <button id="change-model" type="button" class="button"
+                        aria-haspopup="dialog" aria-controls="model-dialog"
+                        aria-label="Change model" aria-describedby="model-current">Change</button>
+              </div>
+            </div>
+            <div class="wide size-field">
+              <label for="context-size">Context size</label>
+              <div class="size-row">
+                <select id="context-size" aria-describedby="context-hint">
+                  <option value="4096">4k</option>
+                  <option value="8192">8k</option>
+                  <option value="16384">16k</option>
+                  <option value="32768">32k</option>
+                  <option value="65536">64k</option>
+                  <option value="131072">128k</option>
+                </select>
+                <small id="context-hint">How much of the conversation the model reads. Larger
+                  sizes need more memory and are slower; a change reloads the model.</small>
+              </div>
+            </div>
+            <div class="wide size-field">
+              <label for="keep-alive">Keep the model loaded</label>
+              <div class="size-row">
+                <select id="keep-alive" aria-describedby="keep-alive-hint">
+                  <option value="300">5 minutes</option>
+                  <option value="1800">30 minutes</option>
+                  <option value="7200">2 hours</option>
+                  <option value="28800">8 hours</option>
+                  <option value="-1">No limit</option>
+                </select>
+                <small id="keep-alive-hint">The model and its cache stay in the server's
+                  memory for this long after the last reply.</small>
+              </div>
+            </div>
+            <div class="wide size-field">
+              <label for="reasoning">Reasoning</label>
+              <div class="size-row">
+                <select id="reasoning" aria-describedby="reasoning-hint">
+                  <option value="default">Model default</option>
+                  <option value="on">On</option>
+                  <option value="off">Off</option>
+                </select>
+                <small id="reasoning-hint">A model that reasons first starts its answer
+                  later, often by many seconds; Off gives the fastest spoken reply. Some
+                  models reason whatever is asked, and some reason by default although
+                  their server does not take On.</small>
+              </div>
             </div>
           </div>
-          <div class="wide size-field">
-            <label for="keep-alive">Keep the model loaded</label>
-            <div class="size-row">
-              <select id="keep-alive" aria-describedby="keep-alive-hint">
-                <option value="300">5 minutes</option>
-                <option value="1800">30 minutes</option>
-                <option value="7200">2 hours</option>
-                <option value="28800">8 hours</option>
-                <option value="-1">No limit</option>
-              </select>
-              <small id="keep-alive-hint">The model and its cache stay in the server's
-                memory for this long after the last reply.</small>
-            </div>
-          </div>
-          <div class="wide size-field">
-            <label for="reasoning">Reasoning</label>
-            <div class="size-row">
-              <select id="reasoning" aria-describedby="reasoning-hint">
-                <option value="default">Model default</option>
-                <option value="on">On</option>
-                <option value="off">Off</option>
-              </select>
-              <small id="reasoning-hint">A model that reasons first starts its answer
-                later, often by many seconds; Off gives the fastest spoken reply. Some
-                models reason whatever is asked, and some reason by default although
-                their server does not take On.</small>
-            </div>
-          </div>
-          <div class="wide photo-settings" role="group" aria-labelledby="photo-heading">
-            <h3 id="photo-heading" class="photo-heading">Photos
-              <small>for every session</small></h3>
-            <div class="size-field">
+          <div id="panel-photos" class="settings-body" role="tabpanel"
+               aria-labelledby="tab-photos" hidden>
+            <p class="wide reach-note">For every session, not only this one.</p>
+            <div class="wide size-field">
               <label for="photo-model">Describe photos with</label>
               <div class="size-row">
                 <select id="photo-model" aria-describedby="photo-model-hint"></select>
                 <small id="photo-model-hint"></small>
               </div>
             </div>
-            <div id="photo-keep-alive-field" class="size-field">
+            <div id="photo-keep-alive-field" class="wide size-field">
               <label for="photo-keep-alive">Keep the photo model loaded</label>
               <div class="size-row">
                 <select id="photo-keep-alive" aria-describedby="photo-keep-alive-hint">
@@ -211,7 +240,7 @@
                 <small id="photo-keep-alive-hint"></small>
               </div>
             </div>
-            <div id="photo-prompt-field" class="default-text">
+            <div id="photo-prompt-field" class="wide default-text">
               <label for="photo-prompt">Asked with each photo</label>
               <textarea id="photo-prompt" rows="5" maxlength="2000"
                         aria-describedby="photo-prompt-state"></textarea>
@@ -221,191 +250,196 @@
               </div>
             </div>
           </div>
-        </div>
-        <div id="panel-speech" class="settings-body" role="tabpanel"
-             aria-labelledby="tab-speech" hidden>
-          <div class="wide size-field">
-            <label for="voice">Voice</label>
-            <div class="size-row">
-              <select id="voice" aria-describedby="voice-note"></select>
-              <small id="voice-note" class="voice-note" role="status"></small>
+          <div id="panel-voice" class="settings-body" role="tabpanel"
+               aria-labelledby="tab-voice" hidden>
+            <div class="wide size-field">
+              <label for="voice">Voice</label>
+              <div class="size-row">
+                <select id="voice" aria-describedby="voice-note"></select>
+                <small id="voice-note" class="voice-note" role="status"></small>
+              </div>
+            </div>
+            <label class="wide check">
+              <input id="expressions" type="checkbox">
+              <span>Voice actions as sounds
+                <small>An action the model writes, like *laughs* or *sighs*, is heard as
+                  the sound instead of being read out. Needs Chatterbox's Turbo
+                  model.</small>
+              </span>
+            </label>
+            <label class="wide check">
+              <input id="sound-tags" type="checkbox" aria-controls="sound-tag-field">
+              <span>Ask the model for sound tags
+                <small>When on, the text below is added to the end of the system prompt,
+                  and tags the voice cannot perform are fixed or left out before speaking.
+                  Separate from the setting above. Needs Chatterbox's Turbo model.</small>
+              </span>
+            </label>
+            <div id="sound-tag-field" class="wide default-text sound-tag-field">
+              <label for="sound-tag-prompt">Added to the system prompt</label>
+              <textarea id="sound-tag-prompt" rows="5" maxlength="2000"
+                        aria-describedby="sound-tag-state"></textarea>
+              <div class="default-text-row">
+                <button id="reset-sound-tags" type="button" class="button">Reset to default</button>
+                <small id="sound-tag-state" class="default-text-state"></small>
+              </div>
             </div>
           </div>
-          <div class="wide size-field">
-            <label for="stt-engine">Speech recognition</label>
-            <div class="size-row">
-              <select id="stt-engine" aria-describedby="stt-engine-hint"></select>
-              <small id="stt-engine-hint">Parakeet gets your words right more often in a
-                noisy room or from a distant microphone; English only. The first call with
-                it downloads its model. A change applies from the next call.</small>
+          <div id="panel-listening" class="settings-body" role="tabpanel"
+               aria-labelledby="tab-listening" hidden>
+            <div class="wide size-field">
+              <label for="stt-engine">Speech recognition</label>
+              <div class="size-row">
+                <select id="stt-engine" aria-describedby="stt-engine-hint"></select>
+                <small id="stt-engine-hint">Parakeet gets your words right more often in a
+                  noisy room or from a distant microphone; English only. The first call with
+                  it downloads its model. A change applies from the next call.</small>
+              </div>
+            </div>
+            <div class="wide size-field">
+              <label for="vad-stop">Pause that ends what you said</label>
+              <div class="size-row">
+                <select id="vad-stop" aria-describedby="vad-stop-hint">
+                  <option value="200">0.2 seconds (default)</option>
+                  <option value="400">0.4 seconds</option>
+                  <option value="600">0.6 seconds</option>
+                  <option value="800">0.8 seconds</option>
+                  <option value="1000">1 second</option>
+                </select>
+                <small id="vad-stop-hint">How long you must be quiet before what you said is
+                  written down. If background voices or a distant microphone cause misheard
+                  words, 0.6 to 0.8 seconds helps, but the bot then starts answering later
+                  by the time added: 0.6 seconds later at 0.8.</small>
+              </div>
+            </div>
+            <label class="wide check">
+              <input id="headset-mute" type="checkbox">
+              <span>Headset button mutes the microphone
+                <small>During a call, the play/pause button of your headset mutes or
+                  unmutes the microphone, with a short sound for each, if your phone and
+                  headset pass the button to the browser. Set for this browser only.</small>
+              </span>
+            </label>
+          </div>
+          <div id="panel-silence" class="settings-body" role="tabpanel"
+               aria-labelledby="tab-silence" hidden>
+            <div class="wide size-field">
+              <label for="silence-timeout">When you say nothing</label>
+              <div class="size-row">
+                <select id="silence-timeout" aria-describedby="silence-timeout-hint">
+                  <option value="0">Wait for me (default)</option>
+                  <option value="15">Go on after 15 seconds</option>
+                  <option value="30">Go on after 30 seconds</option>
+                  <option value="60">Go on after 1 minute</option>
+                  <option value="120">Go on after 2 minutes</option>
+                  <option value="300">Go on after 5 minutes</option>
+                </select>
+                <small id="silence-timeout-hint">If you stay quiet this long after the bot
+                  has spoken, the bot is told you said nothing and answers that. After three
+                  times in a row it waits until you speak again.</small>
+              </div>
+            </div>
+            <div id="silence-message-field" class="wide default-text">
+              <label for="silence-message">Said to the model for you</label>
+              <small id="silence-message-hint" class="default-text-hint">When the time is up,
+                this text goes to the model as if you had said it. Write what the model should
+                do when you go quiet, for example: Go on with the story.</small>
+              <textarea id="silence-message" rows="3" maxlength="2000"
+                        aria-describedby="silence-message-hint silence-message-state"></textarea>
+              <div class="default-text-row">
+                <button id="reset-silence-message" type="button" class="button">Reset to default</button>
+                <small id="silence-message-state" class="default-text-state"></small>
+              </div>
             </div>
           </div>
-          <div class="wide size-field">
-            <label for="vad-stop">Pause that ends what you said</label>
-            <div class="size-row">
-              <select id="vad-stop" aria-describedby="vad-stop-hint">
-                <option value="200">0.2 seconds (default)</option>
-                <option value="400">0.4 seconds</option>
-                <option value="600">0.6 seconds</option>
-                <option value="800">0.8 seconds</option>
-                <option value="1000">1 second</option>
-              </select>
-              <small id="vad-stop-hint">How long you must be quiet before what you said is
-                written down. If background voices or a distant microphone cause misheard
-                words, 0.6 to 0.8 seconds helps, but the bot then starts answering later
-                by the time added: 0.6 seconds later at 0.8.</small>
+          <div id="panel-compaction" class="settings-body" role="tabpanel"
+               aria-labelledby="tab-compaction" hidden>
+            <section class="wide compaction" aria-labelledby="compaction-heading">
+              <h3 id="compaction-heading">Earlier conversation</h3>
+              <div class="size-row">
+                <button id="compact-now" type="button" class="button"
+                        aria-describedby="compact-hint">Compact now</button>
+                <small id="compact-hint">Folds older messages into the summary now, instead
+                  of when the conversation outgrows the context size.</small>
+              </div>
+              <p id="compact-note" class="prompt-note" role="status"></p>
+            </section>
+            <div class="wide size-field">
+              <label for="compaction">How the summary is written</label>
+              <div class="size-row">
+                <select id="compaction" aria-describedby="compaction-hint">
+                  <option value="separate">In a request of its own</option>
+                  <option value="chat">At the end of the chat</option>
+                </select>
+                <small id="compaction-hint"></small>
+              </div>
+            </div>
+            <div class="wide size-field">
+              <label for="compaction-keep">Messages that stay word for word</label>
+              <div class="size-row">
+                <select id="compaction-keep" aria-describedby="compaction-keep-hint">
+                  <option value="-1">About the newer half</option>
+                  <option value="0">None</option>
+                  <option value="2">The last 2</option>
+                  <option value="4">The last 4</option>
+                  <option value="6">The last 6</option>
+                  <option value="8">The last 8</option>
+                  <option value="10">The last 10</option>
+                  <option value="16">The last 16</option>
+                  <option value="20">The last 20</option>
+                </select>
+                <small id="compaction-keep-hint">What the model still reads in full after a
+                  compaction, next to the summary. If they alone do not fit in the context
+                  size, fewer stay.</small>
+              </div>
+            </div>
+            <div id="compaction-prompt-field" class="wide default-text">
+              <label for="compaction-prompt">Asked at the end of the chat</label>
+              <small id="compaction-prompt-hint" class="default-text-hint">Sent to the model as
+                one more message when the summary is written at the end of the chat. It has to
+                tell the model firmly to write a summary instead of answering in its
+                role.</small>
+              <textarea id="compaction-prompt" rows="6" maxlength="2000"
+                        aria-describedby="compaction-prompt-hint compaction-prompt-state"></textarea>
+              <div class="default-text-row">
+                <button id="reset-compaction-prompt" type="button" class="button">Reset to default</button>
+                <small id="compaction-prompt-state" class="default-text-state"></small>
+              </div>
             </div>
           </div>
-          <label class="wide check">
-            <input id="headset-mute" type="checkbox">
-            <span>Headset button mutes the microphone
-              <small>During a call, the play/pause button of your headset mutes or
-                unmutes the microphone, with a short sound for each, if your phone and
-                headset pass the button to the browser. Set for this browser only.</small>
-            </span>
-          </label>
-        </div>
-        <div id="panel-sounds" class="settings-body" role="tabpanel"
-             aria-labelledby="tab-sounds" hidden>
-          <label class="wide check">
-            <input id="expressions" type="checkbox">
-            <span>Voice actions as sounds
-              <small>An action the model writes, like *laughs* or *sighs*, is heard as
-                the sound instead of being read out. Needs Chatterbox's Turbo
-                model.</small>
-            </span>
-          </label>
-          <label class="wide check">
-            <input id="sound-tags" type="checkbox" aria-controls="sound-tag-field">
-            <span>Ask the model for sound tags
-              <small>When on, the text below is added to the end of the system prompt,
-                and tags the voice cannot perform are fixed or left out before speaking.
-                Separate from the setting above. Needs Chatterbox's Turbo model.</small>
-            </span>
-          </label>
-          <div id="sound-tag-field" class="wide default-text sound-tag-field">
-            <label for="sound-tag-prompt">Added to the system prompt</label>
-            <textarea id="sound-tag-prompt" rows="5" maxlength="2000"
-                      aria-describedby="sound-tag-state"></textarea>
-            <div class="default-text-row">
-              <button id="reset-sound-tags" type="button" class="button">Reset to default</button>
-              <small id="sound-tag-state" class="default-text-state"></small>
-            </div>
+          <div id="panel-sessions" class="settings-body" role="tabpanel"
+               aria-labelledby="tab-sessions" hidden>
+            <label class="wide check">
+              <input id="name-sessions" type="checkbox">
+              <span>Name sessions by themselves
+                <small>After a call, the session's model gives a session without a name a
+                  short title, in the background and only while nothing else needs the
+                  model. For every session; a name you typed is never replaced.</small>
+              </span>
+            </label>
           </div>
-        </div>
-        <div id="panel-silence" class="settings-body" role="tabpanel"
-             aria-labelledby="tab-silence" hidden>
-          <div class="wide size-field">
-            <label for="silence-timeout">When you say nothing</label>
-            <div class="size-row">
-              <select id="silence-timeout" aria-describedby="silence-timeout-hint">
-                <option value="0">Wait for me (default)</option>
-                <option value="15">Go on after 15 seconds</option>
-                <option value="30">Go on after 30 seconds</option>
-                <option value="60">Go on after 1 minute</option>
-                <option value="120">Go on after 2 minutes</option>
-                <option value="300">Go on after 5 minutes</option>
-              </select>
-              <small id="silence-timeout-hint">If you stay quiet this long after the bot
-                has spoken, the bot is told you said nothing and answers that. After three
-                times in a row it waits until you speak again.</small>
+          <div id="panel-memory" class="settings-body" role="tabpanel"
+               aria-labelledby="tab-memory" hidden>
+            <h3 class="wide memory-section">Models in memory</h3>
+            <div class="wide size-field">
+              <div class="size-row">
+                <button id="unload-models" type="button" class="button"
+                        aria-describedby="unload-hint">Unload all models</button>
+                <small id="unload-hint">Frees the memory of every Ollama server now, also
+                  from models other programs loaded.</small>
+              </div>
+              <p id="unload-note" class="prompt-note" role="status"></p>
             </div>
+            <section class="wide memory-use" aria-labelledby="memory-heading">
+              <div class="memory-head">
+                <h3 id="memory-heading">Memory in use</h3>
+                <button id="refresh-memory" type="button" class="button small">Refresh</button>
+              </div>
+              <div id="memory" class="memory-list"></div>
+              <small class="memory-hint">Ollama does not say how much memory its own machine
+                has, so for an Ollama server only the models it holds are shown.</small>
+            </section>
           </div>
-          <div id="silence-message-field" class="wide default-text">
-            <label for="silence-message">Said to the model for you</label>
-            <small id="silence-message-hint" class="default-text-hint">When the time is up,
-              this text goes to the model as if you had said it. Write what the model should
-              do when you go quiet, for example: Go on with the story.</small>
-            <textarea id="silence-message" rows="3" maxlength="2000"
-                      aria-describedby="silence-message-hint silence-message-state"></textarea>
-            <div class="default-text-row">
-              <button id="reset-silence-message" type="button" class="button">Reset to default</button>
-              <small id="silence-message-state" class="default-text-state"></small>
-            </div>
-          </div>
-        </div>
-        <div id="panel-memory" class="settings-body" role="tabpanel"
-             aria-labelledby="tab-memory" hidden>
-          <section class="wide compaction" aria-labelledby="compaction-heading">
-            <h3 id="compaction-heading">Earlier conversation</h3>
-            <div class="size-row">
-              <button id="compact-now" type="button" class="button"
-                      aria-describedby="compact-hint">Compact now</button>
-              <small id="compact-hint">Folds older messages into the summary now, instead
-                of when the conversation outgrows the context size.</small>
-            </div>
-            <p id="compact-note" class="prompt-note" role="status"></p>
-          </section>
-          <div class="wide size-field">
-            <label for="compaction">How the summary is written</label>
-            <div class="size-row">
-              <select id="compaction" aria-describedby="compaction-hint">
-                <option value="separate">In a request of its own</option>
-                <option value="chat">At the end of the chat</option>
-              </select>
-              <small id="compaction-hint"></small>
-            </div>
-          </div>
-          <div class="wide size-field">
-            <label for="compaction-keep">Messages that stay word for word</label>
-            <div class="size-row">
-              <select id="compaction-keep" aria-describedby="compaction-keep-hint">
-                <option value="-1">About the newer half</option>
-                <option value="0">None</option>
-                <option value="2">The last 2</option>
-                <option value="4">The last 4</option>
-                <option value="6">The last 6</option>
-                <option value="8">The last 8</option>
-                <option value="10">The last 10</option>
-                <option value="16">The last 16</option>
-                <option value="20">The last 20</option>
-              </select>
-              <small id="compaction-keep-hint">What the model still reads in full after a
-                compaction, next to the summary. If they alone do not fit in the context
-                size, fewer stay.</small>
-            </div>
-          </div>
-          <div id="compaction-prompt-field" class="wide default-text">
-            <label for="compaction-prompt">Asked at the end of the chat</label>
-            <small id="compaction-prompt-hint" class="default-text-hint">Sent to the model as
-              one more message when the summary is written at the end of the chat. It has to
-              tell the model firmly to write a summary instead of answering in its
-              role.</small>
-            <textarea id="compaction-prompt" rows="6" maxlength="2000"
-                      aria-describedby="compaction-prompt-hint compaction-prompt-state"></textarea>
-            <div class="default-text-row">
-              <button id="reset-compaction-prompt" type="button" class="button">Reset to default</button>
-              <small id="compaction-prompt-state" class="default-text-state"></small>
-            </div>
-          </div>
-          <h3 class="wide memory-section">Sessions</h3>
-          <label class="wide check">
-            <input id="name-sessions" type="checkbox">
-            <span>Name sessions by themselves
-              <small>After a call, the session's model gives a session without a name a
-                short title, in the background and only while nothing else needs the
-                model. For every session; a name you typed is never replaced.</small>
-            </span>
-          </label>
-          <h3 class="wide memory-section">Models in memory</h3>
-          <div class="wide size-field">
-            <div class="size-row">
-              <button id="unload-models" type="button" class="button"
-                      aria-describedby="unload-hint">Unload all models</button>
-              <small id="unload-hint">Frees the memory of every Ollama server now, also
-                from models other programs loaded.</small>
-            </div>
-            <p id="unload-note" class="prompt-note" role="status"></p>
-          </div>
-          <section class="wide memory-use" aria-labelledby="memory-heading">
-            <div class="memory-head">
-              <h3 id="memory-heading">Memory in use</h3>
-              <button id="refresh-memory" type="button" class="button small">Refresh</button>
-            </div>
-            <div id="memory" class="memory-list"></div>
-            <small class="memory-hint">Ollama does not say how much memory its own machine
-              has, so for an Ollama server only the models it holds are shown.</small>
-          </section>
         </div>
       </div>
     </dialog>

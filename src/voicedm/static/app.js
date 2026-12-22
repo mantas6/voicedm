@@ -17,6 +17,8 @@ const els = {
   closeSettings: $("close-settings"),
   settingsSummary: $("settings-summary"),
   settingsTabs: $("settings-tabs"),
+  settingsHeading: $("settings-heading"),
+  settingsBack: $("settings-back"),
   modelName: $("model-name"),
   modelWhere: $("model-where"),
   changeModel: $("change-model"),
@@ -205,10 +207,16 @@ const state = {
   compactNote: null,
   // The last answer of /api/memory, or { error } if it could not be had; the number
   // of the latest request, so an older answer that comes late is dropped; and the
-  // timer that asks again while the Memory tab of Settings is shown.
+  // timer that asks again while Server memory is shown in Settings.
   memory: null,
   memoryRequest: 0,
   memoryTimer: null,
+  // The Settings section shown (or, on a phone, last opened), and whether a phone
+  // shows the list of sections instead of it.
+  settingsSection: "prompt",
+  settingsList: true,
+  // Whether sessions are named by themselves (of the app), once known.
+  nameSessions: null,
   naming: null, // "new" or "rename" while the name field is shown
   // A press (mouse button or finger) in the settings panel is held. The note at the
   // top of the panel waits for it to end: showing it moves everything below down,
@@ -558,7 +566,7 @@ function fillSelect(select, values, current, label) {
   select.value = current;
 }
 
-// -- the model: its row in the Model tab, and the model screen --
+// -- the model: its row in the Model section, and the model screen --
 
 // A model's full name, its source ("registry.example/org/") quieter than the rest.
 function modelNameNodes(name) {
@@ -575,14 +583,14 @@ function modelFacts(model) {
   return [model.parameter_size, model.quantization_level, size].filter(Boolean);
 }
 
-// The model and server the Model tab shows: a model picked in the model screen while
+// The model and server the Model section shows: a model picked in the model screen while
 // it is being saved, else the session's.
 function shownModel(s) {
   const pick = state.modelPick?.sessionId === s.id ? state.modelPick : null;
   return pick ? { server: pick.server, name: pick.model } : { server: sessionServer(s), name: s.model };
 }
 
-// The session's model in the Model tab: its name, its server and details, and
+// The session's model in the Model section: its name, its server and details, and
 // whether its server still lists it and can be reached.
 function renderModels(s) {
   const { server, name } = shownModel(s);
@@ -801,7 +809,7 @@ function modelListKey(event) {
   }
 }
 
-// A model chosen in the screen: saved at once, as any other setting. The Model tab
+// A model chosen in the screen: saved at once, as any other setting. The Model section
 // shows it while it is being saved, and the session's model again if that fails.
 async function pickModel(option) {
   const [server, model] = JSON.parse(option.dataset.key);
@@ -843,6 +851,7 @@ function renderSettings() {
   els.openSettings.title = `Settings: ${els.settingsSummary.textContent}`;
   renderSettingsNote();
   renderSettingsNotice();
+  renderSectionStates();
   // The session's Ollama server decides whether a call can start; it changes with
   // the session, the model picked, and once the model lists are known.
   renderAvailability();
@@ -880,9 +889,9 @@ function promptText(session) {
 // but looks inactive and says so (`describe`); Reset is offered while the text is not
 // the built-in one. `tidy` makes typed text what the server would use of it.
 //
-// The text is stored as for the system prompt: when the field loses focus, its tab is
-// left or the panel closes, if it differs from the text in use. Empty text, or the
-// built-in one, is stored as "use the built-in one".
+// The text is stored as for the system prompt: when the field loses focus, its
+// section is left or the panel closes, if it differs from the text in use. Empty text,
+// or the built-in one, is stored as "use the built-in one".
 function defaultText({ key, field, box, reset, status, active, describe, tidy }) {
   const text = {
     draft: null, // typed and not stored yet: { sessionId, text }
@@ -1027,6 +1036,7 @@ function renderCompactNote() {
   const note = busy ? { text: "Compacting…", error: false } : state.compactNote;
   els.compactNote.textContent = note?.text ?? "";
   els.compactNote.classList.toggle("error", Boolean(note?.error));
+  renderSectionStates();
 }
 
 // What a compaction did: how many messages went into the summary and how many stay.
@@ -1282,6 +1292,7 @@ function renderSavedPrompts() {
   }
   els.promptActions.hidden = state.naming !== null;
   els.nameForm.hidden = state.naming === null;
+  renderSectionStates();
 }
 
 async function loadPrompts() {
@@ -1435,90 +1446,210 @@ function openSettings() {
   if (!compactBusy()) state.compactNote = null;
   renderCompactNote();
   renderSavedPrompts();
+  // On a wider screen it opens on the section shown last; on a phone on the list,
+  // with each section's state, one press from any of them.
+  state.settingsList = true;
   els.settings.showModal();
-  showSettingsTab(storedSettingsTab() ?? shownSettingsTab());
+  showSection(storedSection() ?? state.settingsSection);
 }
 
-// -- settings tabs --
+// Settings opened at a section from elsewhere in the page (such as a notice's link):
+// that section in sight, on a phone too.
+function openSettingsAt(name) {
+  if (!els.settings.open) openSettings();
+  const left = state.settingsSection;
+  state.settingsList = false;
+  showSection(name);
+  if (left !== state.settingsSection) leaveSection(left);
+}
 
-// The tab last shown, so Settings opens on it again (also after a reload). Storage
+// -- settings sections --
+
+// Settings is a list of sections. On a wider screen the list is a column of tabs
+// (a vertical tablist) beside the section shown. On a phone the list is a screen of
+// its own, a row per section with its state in a line under the name; a row opens its
+// section in the whole sheet, with Back at the top, and Back, Escape (and the
+// system's back, which a browser that closes dialogs with it sends as Escape) go back
+// to the list.
+//
+// The section last shown, so Settings opens on it again (also after a reload). Storage
 // can be blocked; then it is only remembered until the page is loaded again.
-const SETTINGS_TAB_KEY = "voicedm-settings-tab";
-const settingsTabs = [...els.settingsTabs.querySelectorAll('[role="tab"]')];
+const SETTINGS_SECTION_KEY = "voicedm-settings-tab";
+// Sections remembered by the names of the tabs Settings had before.
+const OLD_SECTIONS = { speech: "voice", sounds: "voice" };
+const sectionRows = [...els.settingsTabs.querySelectorAll(".settings-tab")];
+const phoneLayout = window.matchMedia("(max-width: 720px)");
 
-function storedSettingsTab() {
+function sectionRow(name) {
+  return sectionRows.find((row) => row.dataset.section === name) ?? null;
+}
+
+function sectionName(name) {
+  return sectionRow(name).querySelector(".settings-tab-name").textContent;
+}
+
+function storedSection() {
+  let name = null;
   try {
-    return localStorage.getItem(SETTINGS_TAB_KEY);
+    name = localStorage.getItem(SETTINGS_SECTION_KEY);
   } catch {
     return null;
   }
+  name = OLD_SECTIONS[name] ?? name;
+  return sectionRow(name) ? name : null;
 }
 
-function shownSettingsTab() {
-  return settingsTabs.find((tab) => tab.getAttribute("aria-selected") === "true").dataset.tab;
+// Whether the list and a section are screens of their own (a phone).
+function onPhone() {
+  return phoneLayout.matches;
 }
 
-function showSettingsTab(name, { focus = false } = {}) {
-  const shown = settingsTabs.find((tab) => tab.dataset.tab === name) ?? settingsTabs[0];
-  for (const tab of settingsTabs) {
-    const selected = tab === shown;
-    tab.setAttribute("aria-selected", String(selected));
-    tab.tabIndex = selected ? 0 : -1;
-    $(tab.getAttribute("aria-controls")).hidden = !selected;
-  }
-  if (focus) shown.focus();
-  revealSettingsTab(shown);
+// Whether the section is in sight: Settings is open on it, and on a phone not on the
+// list.
+function sectionInSight(name) {
+  return (
+    els.settings.open &&
+    state.settingsSection === name &&
+    !(onPhone() && state.settingsList)
+  );
+}
+
+function showSection(name) {
+  const shown = sectionRow(name) ?? sectionRows[0];
+  state.settingsSection = shown.dataset.section;
+  for (const row of sectionRows) $(row.getAttribute("aria-controls")).hidden = row !== shown;
   try {
-    localStorage.setItem(SETTINGS_TAB_KEY, shown.dataset.tab);
+    localStorage.setItem(SETTINGS_SECTION_KEY, state.settingsSection);
   } catch {
     // Not remembered; nothing else changes.
   }
+  renderSettingsLayout();
+}
+
+// The roles follow the layout: tabs and tab panels beside each other on a wider
+// screen; on a phone, where the list and a section are never seen together, the rows
+// are plain buttons (described by their state line) and a section is plain content
+// under its name as the heading. What is out of sight is `display: none`, so it is
+// never reached.
+function renderSettingsLayout() {
+  const phone = onPhone();
+  const inSection = phone && !state.settingsList;
+  els.settings.dataset.view = phone ? (inSection ? "section" : "list") : "split";
+  if (phone) {
+    els.settingsTabs.removeAttribute("role");
+    els.settingsTabs.removeAttribute("aria-orientation");
+  } else {
+    els.settingsTabs.setAttribute("role", "tablist");
+    els.settingsTabs.setAttribute("aria-orientation", "vertical");
+  }
+  for (const row of sectionRows) {
+    const selected = row.dataset.section === state.settingsSection;
+    const panel = $(row.getAttribute("aria-controls"));
+    if (phone) {
+      row.removeAttribute("role");
+      row.removeAttribute("aria-selected");
+      row.setAttribute("aria-describedby", `${row.id}-state`);
+      row.tabIndex = 0;
+      panel.removeAttribute("role");
+      panel.removeAttribute("aria-labelledby");
+    } else {
+      row.setAttribute("role", "tab");
+      row.setAttribute("aria-selected", String(selected));
+      row.removeAttribute("aria-describedby");
+      row.tabIndex = selected ? 0 : -1;
+      panel.setAttribute("role", "tabpanel");
+      panel.setAttribute("aria-labelledby", row.id);
+    }
+  }
+  els.settingsBack.hidden = !inSection;
+  els.settingsHeading.textContent = inSection ? sectionName(state.settingsSection) : "Settings";
   watchMemory();
 }
 
-// On a narrow screen the tab row scrolls sideways; the tab shown is scrolled fully
-// into sight, also when Settings opens on a tab at the far end, with a little of the
-// tab beside it showing, so the row shows there is more. An edge with more beyond it
-// fades out (see `markSettingsTabEdges`); the peek is wider than the fade, so the tab
-// shown is never faded.
-const SETTINGS_TAB_PEEK = 32;
-
-function revealSettingsTab(tab) {
-  const scroller = els.settingsTabs;
-  const row = scroller.getBoundingClientRect();
-  const { left, right } = tab.getBoundingClientRect();
-  if (!tab.previousElementSibling) scroller.scrollLeft = 0;
-  else if (!tab.nextElementSibling) scroller.scrollLeft = scroller.scrollWidth;
-  else if (left < row.left + SETTINGS_TAB_PEEK) {
-    scroller.scrollLeft -= row.left + SETTINGS_TAB_PEEK - left;
-  } else if (right > row.right - SETTINGS_TAB_PEEK) {
-    scroller.scrollLeft += right - (row.right - SETTINGS_TAB_PEEK);
-  }
-  markSettingsTabEdges();
-}
-
-function markSettingsTabEdges() {
-  const row = els.settingsTabs;
-  const end = row.scrollWidth - row.clientWidth;
-  row.classList.toggle("more-before", row.scrollLeft > 1);
-  row.classList.toggle("more-after", row.scrollLeft < end - 1);
-}
-
-// A tab picked by a press or a key; picking the tab shown changes nothing.
-function pickSettingsTab(name) {
-  if (name === shownSettingsTab()) {
-    settingsTabs.find((tab) => tab.dataset.tab === name).focus();
+// A section picked by a press or a key. On a phone it opens over the list, the focus
+// on its heading; on a wider screen picking the section shown changes nothing.
+function pickSection(name) {
+  const left = state.settingsSection;
+  if (!onPhone() && name === left) {
+    sectionRow(name).focus();
     return;
   }
-  const left = shownSettingsTab();
-  showSettingsTab(name, { focus: true });
-  // A field hidden with its tab is not always left with a blur; store the prompt as
-  // if it was.
-  if (left === "prompt") savePrompt();
-  if (left === "sounds") soundTagText.save();
-  if (left === "silence") silenceText.save();
-  if (left === "model") savePhotoPrompt();
-  if (left === "memory") compactionText.save();
+  if (onPhone()) {
+    state.settingsList = false;
+    showSection(name);
+    els.settingsHeading.focus();
+    $(sectionRow(name).getAttribute("aria-controls")).scrollTop = 0;
+  } else {
+    showSection(name);
+    sectionRow(name).focus();
+  }
+  if (left !== name) leaveSection(left);
+}
+
+// Back to the list from a section on a phone, the focus on the section's row.
+function backToSections() {
+  if (!onPhone() || state.settingsList) return;
+  state.settingsList = true;
+  renderSettingsLayout();
+  sectionRow(state.settingsSection).focus();
+  leaveSection(state.settingsSection);
+}
+
+// A field hidden with its section is not always left with a blur; store what was
+// typed in it as if it was.
+function leaveSection(name) {
+  if (name === "prompt") savePrompt();
+  if (name === "voice") soundTagText.save();
+  if (name === "silence") silenceText.save();
+  if (name === "photos") savePhotoPrompt();
+  if (name === "compaction") compactionText.save();
+}
+
+// A turn of the phone or a resized window can change the layout while Settings is
+// open: a section that has the focus stays in sight on a phone.
+function changeSettingsLayout() {
+  if (onPhone() && els.settings.open) {
+    const panel = $(sectionRow(state.settingsSection).getAttribute("aria-controls"));
+    state.settingsList = !panel.contains(document.activeElement);
+  }
+  renderSettingsLayout();
+}
+
+// The line under each section's name in the phone's list: its state in a few words,
+// where there is something worth showing.
+function renderSectionStates() {
+  const s = state.session;
+  const lines = {};
+  if (s) {
+    const chosen = chosenPrompt();
+    const text = els.prompt.value.trim();
+    lines.prompt = chosen ? chosen.name : (text.split("\n")[0] || "None");
+    const size = els.contextSize.selectedOptions[0]?.textContent;
+    lines.model = `${shortModel(shownModel(s).name)}${size ? ` · ${size} context` : ""}`;
+    lines.voice = shortVoice(s.voice);
+    const engine = s.stt_engine[0].toUpperCase() + s.stt_engine.slice(1);
+    lines.listening = `${engine} · ${s.vad_stop_ms / 1000} s pause`;
+    lines.silence = s.silence_timeout ? `After ${duration(s.silence_timeout)}` : "Off";
+    lines.compaction = compactBusy()
+      ? "Compacting…"
+      : (els.compaction.selectedOptions[0]?.textContent ?? "");
+  }
+  if (state.photo) {
+    lines.photos = state.photo.model ? shortModel(state.photo.model) : "None";
+  }
+  if (state.nameSessions !== null) {
+    lines.sessions = state.nameSessions ? "Named by themselves" : "Not named by themselves";
+  }
+  for (const row of sectionRows) {
+    row.querySelector(".settings-tab-state").textContent = lines[row.dataset.section] ?? "";
+  }
+}
+
+// "15 seconds", "1 minute", "5 minutes"
+function duration(seconds) {
+  if (seconds < 60) return `${seconds} seconds`;
+  const minutes = Math.round(seconds / 60);
+  return minutes === 1 ? "1 minute" : `${minutes} minutes`;
 }
 
 // -- unloading models --
@@ -1573,10 +1704,10 @@ async function unloadModels() {
 const MEMORY_REFRESH_MS = 10000;
 
 function memoryShown() {
-  return els.settings.open && shownSettingsTab() === "memory";
+  return sectionInSight("memory");
 }
 
-// The figures are read while their tab is shown: at once (showing the last reading
+// The figures are read while their section is in sight: at once (showing the last reading
 // until the answer comes) and then every 10 seconds, and not at all otherwise.
 function watchMemory() {
   clearInterval(state.memoryTimer);
@@ -2871,20 +3002,24 @@ async function loadAppSettings() {
   try {
     const settings = await api("GET", "/api/app-settings");
     els.nameSessions.checked = settings.name_sessions;
+    state.nameSessions = settings.name_sessions;
   } catch {
     // Kept as shown.
   }
+  renderSectionStates();
 }
 
 async function setNameSessions(on) {
   try {
     const settings = await api("PATCH", "/api/app-settings", { name_sessions: on });
     els.nameSessions.checked = settings.name_sessions;
+    state.nameSessions = settings.name_sessions;
     setSettingsNote("Saved.");
   } catch (err) {
     els.nameSessions.checked = !on;
     setSettingsNote(`Not saved: ${err.message}`, true);
   }
+  renderSectionStates();
 }
 
 async function loadPhotoSettings() {
@@ -3042,8 +3177,7 @@ function pickPhoto() {
 
 function openPhotoSettings() {
   setNotice("photo");
-  if (!els.settings.open) openSettings();
-  showSettingsTab("model");
+  openSettingsAt("photos");
   els.photoModel.scrollIntoView({ block: "center" });
   els.photoModel.focus();
 }
@@ -3344,7 +3478,7 @@ async function recoverMic(lost) {
   }
 }
 
-// -- photo settings, at the end of the Model tab: of the app, not of the session --
+// -- photo settings, in their own section: of the app, not of the session --
 
 // The models that can see, by server: from /api/models (`vision` in a model's
 // capabilities).
@@ -3383,6 +3517,7 @@ function renderPhotoSettings() {
     els.photoPrompt.value = state.photoDraft ?? photo.prompt_effective;
   }
   renderPhotoPromptState();
+  renderSectionStates();
 }
 
 // What the choice costs, beside the chat model of the session shown.
@@ -3408,7 +3543,7 @@ function photoKeepAliveHint(photo) {
   const trade = "A longer time makes the next photo faster and holds the server's memory longer.";
   const s = state.session;
   if (photo.model && s && s.model === photo.model && sessionServer(s) === photo.server) {
-    return `${trade} Not with this session: its photo model is its own model, which stays loaded as “Keep the model loaded” above says.`;
+    return `${trade} Not with this session: its photo model is its own model, which stays loaded as “Keep the model loaded” in Model says.`;
   }
   return trade;
 }
@@ -3447,7 +3582,7 @@ async function choosePhotoModel() {
   return patchPhotoSettings({ model, server });
 }
 
-// Stored as the system prompt is: when the field is left, the tab changes or
+// Stored as the system prompt is: when the field is left, its section is left or
 // Settings closes, if it changed.
 async function savePhotoPrompt() {
   const photo = state.photo;
@@ -3694,28 +3829,36 @@ els.settings.addEventListener("close", silenceText.save);
 els.settings.addEventListener("close", savePhotoPrompt);
 els.settings.addEventListener("close", compactionText.save);
 els.settings.addEventListener("close", watchMemory);
-els.settingsTabs.addEventListener("scroll", markSettingsTabEdges, { passive: true });
-window.addEventListener("resize", markSettingsTabEdges);
+phoneLayout.addEventListener("change", changeSettingsLayout);
 els.settingsTabs.addEventListener("click", (event) => {
-  const tab = event.target.closest('[role="tab"]');
-  if (tab) pickSettingsTab(tab.dataset.tab);
+  const row = event.target.closest(".settings-tab");
+  if (row) pickSection(row.dataset.section);
 });
-// Left and right go to the tab before and after (round the ends), Home and End to the
-// first and last.
+els.settingsBack.addEventListener("click", backToSections);
+// On a wider screen Up and Down go to the section before and after (round the ends),
+// Home and End to the first and last.
 els.settingsTabs.addEventListener("keydown", (event) => {
-  const at = settingsTabs.indexOf(event.target);
-  const count = settingsTabs.length;
-  const to = { ArrowLeft: at - 1 + count, ArrowRight: at + 1, Home: 0, End: count - 1 }[event.key];
+  if (onPhone()) return;
+  const at = sectionRows.indexOf(event.target);
+  const count = sectionRows.length;
+  const to = { ArrowUp: at - 1 + count, ArrowDown: at + 1, Home: 0, End: count - 1 }[event.key];
   if (at < 0 || to === undefined) return;
   event.preventDefault();
-  pickSettingsTab(settingsTabs[to % count].dataset.tab);
+  pickSection(sectionRows[to % count].dataset.section);
 });
-// Escape in the name field closes the field, not the panel; on another tab, where
-// the field is out of sight, it closes the panel.
+// Escape in the name field closes the field, not the panel; in a section on a phone it
+// goes back to the list; otherwise it closes the panel. A browser stops letting a page
+// keep its dialog open after a few of these in a row with no press or key in between
+// (the event is then not cancelable), and Settings closes.
 els.settings.addEventListener("cancel", (event) => {
-  if (state.naming === null || shownSettingsTab() !== "prompt") return;
-  event.preventDefault();
-  stopNaming();
+  if (!event.cancelable) return;
+  if (state.naming !== null && sectionInSight("prompt")) {
+    event.preventDefault();
+    stopNaming();
+  } else if (onPhone() && !state.settingsList) {
+    event.preventDefault();
+    backToSections();
+  }
 });
 // A tap on the backdrop lands on the dialog itself (its content fills it); a press
 // that starts inside, such as selecting text, and ends outside does not count.

@@ -41,7 +41,7 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   (`VOICEDM_OLLAMA_URL=http://gpu.example.lan:11434,http://localhost:11434`). The model
   screen then shows the models of one server or of all of them (servers are named by
   host and port), and each session uses its model on the server it was picked from.
-- The model is chosen on its own screen: Settings, Model tab, **Change**. It lists the
+- The model is chosen on its own screen: Settings, Model, **Change**. It lists the
   models of the server picked at the top (with several servers), each with its
   parameter size, quantisation and size on disk, and marked when the server has it
   loaded now or when it reasons. Choosing one applies it at once.
@@ -53,8 +53,8 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   re-read of the conversation. Switching a session to another model unloads the one
   it left, and Settings has a button that unloads every model on every configured
   Ollama server, also models other programs loaded.
-- Each session picks whether its model reasons before it answers (Settings, Model
-  tab, "Reasoning"): Model default (the default; the model does as Ollama does for it),
+- Each session picks whether its model reasons before it answers (Settings, Model,
+  "Reasoning"): Model default (the default; the model does as Ollama does for it),
   On or Off. Reasoning is never spoken, but it makes the answer start later, often by
   many seconds; Off gives the fastest spoken reply. Some models reason whatever is
   asked. Summaries are asked not to reason only when it is Off. When the server does
@@ -65,9 +65,12 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   words it has reasoned, counting up, then "Reasoned 212 words" above the reply (only
   for that call; the count is not stored). A reply that goes on after a cough or a
   knock counts on from there, so the count is for the whole reply.
-- Settings is a dialog with six tabs: Prompt, Model, Speech, Sounds, Silence and
-  Memory; it opens on the tab used last. On a phone the row of tabs scrolls sideways.
-- The Memory tab of Settings shows the memory in use: each Ollama server's loaded
+- Settings is a dialog in sections: Prompt, Model, Photos, Voice, Listening, Silence,
+  Compaction, Sessions and Server memory. On a wider screen the sections are listed
+  down the left and the one picked is shown beside them; Settings opens on the
+  section used last. On a phone it opens on the list, each section with its state in
+  a line under its name, and a section opens full width with a Back button.
+- The Server memory section of Settings shows the memory in use: each Ollama server's loaded
   models (memory held, how much of it on the graphics card, context size, time until
   unloaded) with a total, and the RAM of the machine voicedm runs on and of voicedm
   itself. Ollama does not report its own machine's RAM, so none is shown for it.
@@ -95,7 +98,7 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   It works in current Chrome (also on Android), Firefox and Safari (iOS/iPadOS 16.4
   and later; from a home-screen icon only from iOS 18.4). Where it is missing or
   refused (some battery savers), the screen turns off as usual.
-- Each session can let the bot go on when you say nothing (Settings, Silence tab,
+- Each session can let the bot go on when you say nothing (Settings, Silence,
   "When you say nothing"; off by default): 15 seconds to 5 minutes after the bot has
   finished speaking, a message goes to the model as if you had said it, and the model
   answers that. By default it says you said nothing for a while; under "Said to the
@@ -110,7 +113,7 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   If it cut off a reply, the reply goes on from the start of the sentence that was cut
   and stays one message; otherwise the status says "(not understood)". Words that are
   still being recognised are waited for, so speaking over the bot still works.
-- Two separate settings in the Sounds tab let the bot make sounds such as a laugh or
+- Two separate settings in the Voice section of Settings let the bot make sounds such as a laugh or
   a sigh with Chatterbox's Turbo model, which performs nine tags such as `[laugh]`
   and reads any other bracket text aloud. "Voice actions as sounds" turns actions the
   model writes unasked, like `*laughs*`, into those tags. "Ask the model for sound
@@ -144,7 +147,7 @@ curl 'http://localhost:8780/api/health?chatterbox=true'
 Open the page, press **Call** and talk. During a call, **Type** sends a typed message
 to the model instead, as if you had said it; the bot answers by voice. **Photo** opens the
 camera in the page; the shutter sends the picture, a model that can see (chosen in Settings,
-on the Model tab) describes it, and the bot answers the description. The picture itself is
+under Photos) describes it, and the bot answers the description. The picture itself is
 never stored, and the camera is on only while that view is open. The first start downloads the Whisper model
 into `VOICEDM_DATA_DIR`. Outside the dev shell, the binary wheels in uv's `.venv` need
 `libstdc++` and `zlib` on `LD_LIBRARY_PATH` (the Nix package below does not).
