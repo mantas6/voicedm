@@ -108,3 +108,18 @@ def test_silence_is_long_enough_for_chrome_to_let_the_media_keys_control_it():
         script = c.get("/app.js").text
     seconds = int(re.search(r"const SILENCE_SECONDS = (\d+);", script).group(1))
     assert seconds > 5
+
+
+def test_the_system_media_player_shows_nothing_of_the_conversation():
+    """The lock screen shows the app's name and the mute alone: a session's title is
+    its last message."""
+    with client() as c:
+        script = c.get("/app.js").text
+    render = function_body(script, "renderHeadset")
+    metadata = render.split("new MediaMetadata({", 1)[1].split("});", 1)[0]
+    fields = dict(re.findall(r"^\s*(\w+): (.*?),?$", metadata, re.M))
+    assert fields.keys() == {"title", "artist", "artwork"}
+    assert fields["title"] == '"voicedm"'
+    assert fields["artist"] == 'state.muted ? "Microphone muted" : ""'
+    assert "icon.svg" in fields["artwork"]
+    assert "session" not in render and "message" not in render

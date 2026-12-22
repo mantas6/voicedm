@@ -1129,9 +1129,12 @@ passes that to the page, which depends on the phone, the browser and the headset
   on Call (or on the setting during a call) is handled, as Safari asks, and is
   suspended 2 seconds after each sound and closed at the end of the call. A sound
   that cannot start within half a second is left out; the mute still happens.
-- The system shows the session's title and "voicedm" (with "· microphone muted"
-  while muted) and the page's icon (`icon.svg`, which Chrome on Linux was seen to
-  take), and `playbackState` "paused" while muted.
+- The system (lock screen, media notification, desktop media controls) shows only
+  "voicedm" as the title, "Microphone muted" under it while muted (nothing while
+  not), and the page's icon (`icon.svg`, which Chrome on Linux was seen to take),
+  and `playbackState` "paused" while muted. Nothing of the session or the
+  conversation is in it: the session's title is its last message, and a lock screen
+  is seen by anyone near the phone.
 - Chrome leaves a call's own audio out: the `<audio>` playing the WebRTC stream is a
   "one-shot" player there, which the media keys and notification do not control
   (seen in a check here: a call with the setting off is not offered to the system's
@@ -1228,8 +1231,8 @@ How to try it on a phone:
    else). You should hear two falling notes, and the button on screen reads Unmute.
    Press again: two rising notes, and the bot hears you again.
 3. With the screen off, do the same; then look at the lock screen or the
-   notifications: a player with the session's title and "voicedm", saying
-   "microphone muted" while muted.
+   notifications: a player titled "voicedm", with "Microphone muted" under it while
+   muted.
 4. If nothing happens: on Android, try a wired headset (Bluetooth headsets send
    "hang up" in a call: see above); check that the media notification shows during
    the call (if not, the browser does not count the page as playing; pressing its

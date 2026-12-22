@@ -948,7 +948,6 @@ function renderTitle() {
   els.title.title = title ?? "";
   els.title.classList.toggle("untitled", !title);
   document.title = title ? `${title} · voicedm` : "voicedm";
-  renderHeadset();
 }
 
 function renderSession() {
@@ -2482,14 +2481,16 @@ async function playCue(notes) {
 }
 
 // What the system shows for the call (the lock screen, the media notification) and
-// whether its button reads play or pause: pause while the microphone is on.
+// whether its button reads play or pause: pause while the microphone is on. Only
+// the app's name and whether the microphone is muted: nothing of the session, as
+// its title is its last message and the lock screen is seen by anyone.
 function renderHeadset() {
   if (!headset.active) return;
   navigator.mediaSession.playbackState = state.muted ? "paused" : "playing";
   if (!window.MediaMetadata) return;
   navigator.mediaSession.metadata = new MediaMetadata({
-    title: state.session?.title ?? "Untitled session",
-    artist: state.muted ? "voicedm · microphone muted" : "voicedm",
+    title: "voicedm",
+    artist: state.muted ? "Microphone muted" : "",
     artwork: [{ src: new URL("icon.svg", location.href).href, sizes: "any", type: "image/svg+xml" }],
   });
 }
