@@ -1185,6 +1185,106 @@ textarea {
   }
 }
 
+/* -- photos: the button beside Type, the photo in the transcript, its settings -- */
+
+.message.photo {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.3rem;
+}
+
+.photo-preview {
+  display: block;
+  max-width: min(12rem, 100%);
+  max-height: 12rem;
+  border-radius: 8px;
+  object-fit: contain;
+}
+
+.photo-label {
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.message.photo.describing .body {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.message.photo.failed .body {
+  color: var(--danger);
+}
+
+.photo-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border);
+}
+
+.photo-heading {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.photo-heading small {
+  margin-left: 0.35rem;
+  font-size: 0.8rem;
+  font-weight: normal;
+  color: var(--muted);
+}
+
+/* What to do about a notice, as a link in it: such as choosing a photo model. */
+.link-button {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.link-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* On a phone the call controls are Type, Photo, Mute and Hang up beside the state:
+   a little less room around each keeps "Listening" whole on a 390 px screen. */
+@media (max-width: 720px) {
+  .controls {
+    gap: 0.4rem;
+  }
+
+  .controls .type-button {
+    padding-inline: 0.6rem;
+  }
+
+  .controls > .button:not(.type-button) {
+    padding-inline: 0.85rem;
+  }
+
+  .controls .button.call {
+    min-width: 5.5rem;
+  }
+
+  .state-text {
+    min-width: 0;
+    overflow: hidden;
+  }
+}
+
 /* -- the model: a row in the Model tab, and a screen with the list of models -- */
 
 .model-field {

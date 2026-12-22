@@ -142,7 +142,9 @@ curl 'http://localhost:8780/api/health?chatterbox=true'
 ```
 
 Open the page, press **Call** and talk. During a call, **Type** sends a typed message
-to the model instead, as if you had said it; the bot answers by voice. The first start downloads the Whisper model
+to the model instead, as if you had said it; the bot answers by voice. **Photo** sends a
+picture: a model that can see (chosen in Settings, on the Model tab) describes it, and the
+bot answers the description; the picture itself is never stored. The first start downloads the Whisper model
 into `VOICEDM_DATA_DIR`. Outside the dev shell, the binary wheels in uv's `.venv` need
 `libstdc++` and `zlib` on `LD_LIBRARY_PATH` (the Nix package below does not).
 

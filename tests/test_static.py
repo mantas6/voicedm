@@ -1,5 +1,7 @@
+import json
 import os
 import re
+from pathlib import Path
 
 import httpx
 import pytest
@@ -8,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from voicedm import app as app_module
 from voicedm.config import Config
+from voicedm.photos import PHOTO_END, PHOTO_INTRO
 
 CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
 
@@ -123,3 +126,11 @@ def test_the_system_media_player_shows_nothing_of_the_conversation():
     assert fields["artist"] == 'state.muted ? "Microphone muted" : ""'
     assert "icon.svg" in fields["artwork"]
     assert "session" not in render and "message" not in render
+
+
+def test_the_page_finds_photos_by_the_server_s_wording():
+    """The page tells a photo's description in the transcript and in stored messages
+    by the wording the chat model gets (``photos.PHOTO_INTRO``)."""
+    script = (Path(__file__).parent.parent / "src/voicedm/static/app.js").read_text()
+    assert f"const PHOTO_INTRO =\n  {json.dumps(PHOTO_INTRO)};" in script
+    assert f"const PHOTO_END = {json.dumps(PHOTO_END)};" in script

@@ -23,6 +23,7 @@ from voicedm.config import (
     DEFAULT_STT_ENGINE,
     DEFAULT_VAD_STOP_MS,
 )
+from voicedm.photos import shown
 
 T = TypeVar("T")
 
@@ -164,6 +165,18 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions ADD COLUMN silence_message TEXT;
     """,
+    # The model that describes the photos sent in a call, for every session: its
+    # Ollama server and name (null: none chosen, so photos cannot be sent), and the
+    # owner's prompt for it (null: the built-in one; see ``photos``). One row.
+    """
+    CREATE TABLE photo_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        server TEXT,
+        model TEXT,
+        prompt TEXT
+    );
+    INSERT INTO photo_settings (id) VALUES (1);
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -185,9 +198,14 @@ SESSION_FIELDS = (
 )
 
 # The kinds a message can have besides plain speech or reply (``kind`` null): a user
-# message that told the model the user said nothing (see ``silence``).
+# message that told the model the user said nothing (see ``silence``), and one that
+# holds the description of a photo the user sent (see ``photos``).
 SILENCE = "silence"
-MESSAGE_KINDS = (SILENCE,)
+PHOTO = "photo"
+MESSAGE_KINDS = (SILENCE, PHOTO)
+
+# The columns of ``photo_settings``.
+PHOTO_SETTINGS = ("server", "model", "prompt")
 
 # A session's columns (``s``) with its last message, from which its title is made.
 # Worked out on each read rather than stored, so it never goes stale. A silence is
@@ -222,8 +240,9 @@ def now() -> str:
 
 
 def auto_title(text: str) -> str:
-    """A session title from a message: its start, cut at a word."""
-    text = " ".join(text.split())
+    """A session title from a message: its start, cut at a word. A photo in it is
+    "Photo:" and its description."""
+    text = " ".join(shown(text).split())
     if len(text) <= TITLE_LENGTH:
         return text
     return text[: TITLE_LENGTH - 1].rsplit(" ", 1)[0].rstrip(",.;:") + "…"
@@ -544,6 +563,34 @@ class Storage:
                 )
 
         await self._run(update)
+
+    # -- the photo model, for every session --
+
+    async def photo_settings(self) -> dict[str, str | None]:
+        """The photo model's ``server`` and ``model`` and the owner's ``prompt``, each
+        None when not set."""
+
+        def read() -> dict[str, str | None]:
+            row = self._conn.execute("SELECT * FROM photo_settings WHERE id = 1").fetchone()
+            return {key: row[key] for key in PHOTO_SETTINGS}
+
+        return await self._run(read)
+
+    async def set_photo_settings(self, **values: str | None) -> None:
+        """Change some of the photo settings (``PHOTO_SETTINGS``); None clears one."""
+        unknown = set(values) - set(PHOTO_SETTINGS)
+        if unknown:
+            raise ValueError(f"unknown photo settings: {sorted(unknown)}")
+
+        def write() -> None:
+            if values:
+                assignments = ", ".join(f"{name} = ?" for name in values)
+                self._conn.execute(
+                    f"UPDATE photo_settings SET {assignments} WHERE id = 1",
+                    tuple(values.values()),
+                )
+
+        await self._run(write)
 
     # -- saved prompts --
 

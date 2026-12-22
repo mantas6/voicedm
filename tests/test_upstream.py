@@ -420,6 +420,8 @@ DETAILED_TAGS = {
     ]
 }
 PS = {"models": [{"name": "some-model:12b", "model": "some-model:12b", "size": 9_000_000_000}]}
+# What /api/show says of the model whose capabilities /api/tags leaves out.
+SHOW = {"details": {}, "capabilities": ["completion", "vision"]}
 
 
 def detailed(ps: httpx.Response | None) -> Callable[[httpx.Request], httpx.Response]:
@@ -429,6 +431,8 @@ def detailed(ps: httpx.Response | None) -> Callable[[httpx.Request], httpx.Respo
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/tags":
             return httpx.Response(200, json=DETAILED_TAGS)
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json=SHOW)
         if ps is None:
             raise httpx.ConnectError("connection refused", request=request)
         return ps
@@ -455,7 +459,7 @@ async def test_describe_models_gives_the_details_and_the_loaded_mark():
                 "parameter_size": None,
                 "quantization_level": None,
                 "family": None,
-                "capabilities": [],
+                "capabilities": ["completion", "vision"],  # from /api/show
                 "loaded": False,
             },
         ]
@@ -517,7 +521,9 @@ async def test_describe_models_asks_for_both_lists_at_the_same_time():
     ups = Upstreams(ONE, "http://tts.test", client)
     async with client:
         models = await ups.describe_models()
-    assert sorted(asked) == ["/api/ps", "/api/tags"]
+    assert sorted(asked[:2]) == ["/api/ps", "/api/tags"]
+    # Then what /api/tags left out of one model's capabilities.
+    assert asked[2:] == ["/api/show"]
     assert [m["loaded"] for m in models] == [True, False]
 
 

@@ -45,9 +45,10 @@ from voicedm.bot import (
 )
 from voicedm.memory import SUMMARY_HEADER, CallMemory, MemoryLLMService, build_context
 from voicedm.ollama_llm import ThinkOption
+from voicedm.photos import wrap
 from voicedm.replies import context_aggregators
 from voicedm.sound_tags import DEFAULT_SOUND_TAG_PROMPT, spoken_system_prompt
-from voicedm.storage import Storage
+from voicedm.storage import PHOTO, Storage
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.unheard import SegmentTranscribedFrame, SpeechStopStrategy
 from voicedm.upstream import Upstreams
@@ -689,6 +690,42 @@ async def test_messages_typed_in_quick_succession_are_one_turn(store):
         ("assistant", "Got both.", "model-a", False),
     ]
     assert len(call.ollama.requests) == 1
+
+
+async def test_a_photo_s_description_is_a_user_turn_stored_as_a_photo(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    photo = wrap("A yellow sign reads BRIDGE CLOSED.")
+    async with Call(store, session, [], [["Take the detour."], ["Sure."]]) as call:
+        call.recorder.expect(photo, PHOTO)
+        await call.type(photo)
+        await call.wait_for_messages(2)
+        await call.type("Which way is that?")
+        messages = await call.wait_for_messages(4)
+    assert [(m["role"], m["content"], m["kind"]) for m in messages] == [
+        ("user", photo, PHOTO),
+        ("assistant", "Take the detour.", None),
+        ("user", "Which way is that?", None),
+        ("assistant", "Sure.", None),
+    ]
+    # The model gets the description as the user's turn, as it is stored.
+    assert call.ollama.requests[0]["messages"][-1] == {"role": "user", "content": photo}
+
+
+async def test_a_photo_sent_while_the_user_speaks_joins_their_turn(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    photo = wrap("A bar chart of apples sold per day.")
+    async with Call(store, session, [], [["Tuesday sold most."]]) as call:
+        await call.worker.queue_frame(VADUserStartedSpeakingFrame())
+        await asyncio.sleep(0.05)
+        call.recorder.expect(photo, PHOTO)
+        await call.type(photo)
+        await call.worker.queue_frame(TranscriptionFrame("Which day was best?", "user", "t"))
+        await call.worker.queue_frame(VADUserStoppedSpeakingFrame())
+        messages = await call.wait_for_messages(2)
+    assert [(m["content"], m["kind"]) for m in messages] == [
+        (f"{photo} Which day was best?", PHOTO),
+        ("Tuesday sold most.", None),
+    ]
 
 
 async def test_settings_changes_apply_from_the_next_turn(store):

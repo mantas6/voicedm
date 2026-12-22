@@ -105,6 +105,7 @@ class SilenceTimer(BaseObserver):
         self._bot_speaking = False
         self._user_speaking = False
         self._held = False
+        self._photos = 0  # photos of the call being described
         self._closed = False
         self.silences = 0  # silence messages since the user last said something
         self._spawn = spawn
@@ -119,7 +120,7 @@ class SilenceTimer(BaseObserver):
             self.seconds > 0
             and self._replied
             and not (self._replying or self._bot_speaking or self._user_speaking)
-            and not (self._held or self._closed)
+            and not (self._held or self._photos or self._closed)
             and self.silences < self.limit
         )
 
@@ -162,6 +163,12 @@ class SilenceTimer(BaseObserver):
         """Stop the timer while a summary is written (a reply asked for meanwhile would
         wait for it), and let it count again from nothing after."""
         self._held = on
+        self._update()
+
+    def describing(self, on: bool) -> None:
+        """A photo the user sent is being described (it is not counted as a silence:
+        the user waits for it), or no longer."""
+        self._photos = self._photos + 1 if on else max(0, self._photos - 1)
         self._update()
 
     def user_spoke(self) -> None:

@@ -177,6 +177,8 @@ class Upstreams:
         self.chatterbox_url = chatterbox_url.rstrip("/")
         self.client = client
         self.tts_timeout = tts_timeout
+        # What ``/api/show`` said a model can do, by server, name and digest (``shown``).
+        self._shown: dict[tuple[str, str, str | None], list[str]] = {}
 
     @property
     def first_server(self) -> str:
@@ -262,15 +264,59 @@ class Upstreams:
         servers, voice = await asyncio.gather(self.ollama_health(), self.chatterbox_ok())
         return {"ollama": any(servers.values()), "chatterbox": voice}, servers
 
-    async def installed_models(self, server: str | None = None) -> list[dict[str, Any]]:
+    async def installed_models(
+        self, server: str | None = None, *, capabilities: bool = False
+    ) -> list[dict[str, Any]]:
         """The models installed on one Ollama server (``/api/tags``), in the order it
-        lists them, each as ``_installed_model`` gives it."""
+        lists them, each as ``_installed_model`` gives it. With ``capabilities``, those
+        of a model that ``/api/tags`` does not give (an Ollama from before they were
+        listed there) are asked of ``/api/show``."""
         url = f"{self.ollama_url(server)}/api/tags"
         body = await self._request("GET", url, LIST_TIMEOUT)
         try:
-            return [_installed_model(m) for m in body["models"]]
+            models = [_installed_model(m) for m in body["models"]]
+            missing = [
+                (model, entry.get("digest"))
+                for model, entry in zip(models, body["models"], strict=True)
+                if not isinstance(entry.get("capabilities"), list)
+            ]
         except (TypeError, KeyError, AttributeError) as e:
             raise UpstreamError(f"unexpected /api/tags response: {e!r}") from e
+        if capabilities and missing:
+            where = server or self.first_server
+            shown = await asyncio.gather(*(self.shown(m["name"], where, d) for m, d in missing))
+            for (model, _), found in zip(missing, shown, strict=True):
+                model["capabilities"] = found
+        return models
+
+    async def shown(self, model: str, server: str, digest: str | None = None) -> list[str]:
+        """What ``/api/show`` says ``model`` on ``server`` can do (such as "vision"),
+        kept for its digest; empty when it cannot be asked."""
+        key = (server, model, digest)
+        if key in self._shown:
+            return self._shown[key]
+        url = f"{self.ollama_url(server)}/api/show"
+        try:
+            body = await self._request("POST", url, LIST_TIMEOUT, json={"model": model})
+            found = body.get("capabilities")
+        except (UpstreamError, AttributeError) as e:
+            logger.info(f"Cannot tell what {model} on {server} can do: {e}")
+            return []
+        found = [c for c in found if isinstance(c, str)] if isinstance(found, list) else []
+        if digest:
+            self._shown[key] = found
+        return found
+
+    async def sees(self, model: str, server: str) -> bool | None:
+        """Whether ``model`` on ``server`` can see pictures (its capabilities have
+        ``vision``); None when it is not installed there or the server cannot be
+        asked."""
+        try:
+            models = await self.installed_models(server, capabilities=True)
+        except UpstreamError:
+            return None
+        found = next((m for m in models if m["name"] == model), None)
+        return None if found is None else "vision" in found["capabilities"]
 
     async def list_models(self, server: str | None = None) -> list[str]:
         """The names of the models installed on one Ollama server, in the order it
@@ -290,7 +336,9 @@ class Upstreams:
                 logger.info(f"Not marking the loaded models of {server}: {e}")
                 return set()
 
-        models, names = await asyncio.gather(self.installed_models(server), loaded())
+        models, names = await asyncio.gather(
+            self.installed_models(server, capabilities=True), loaded()
+        )
         return [{**m, "loaded": m["name"] in names} for m in models]
 
     async def list_all_models(
@@ -372,24 +420,28 @@ class Upstreams:
     async def chat(
         self,
         model: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         limit: float,
         server: str | None = None,
         *,
         context_size: int,
         keep_alive: int,
         think: bool | None,
+        reply_tokens: int | None = None,
     ) -> str:
         """A one-off chat completion on Ollama's native API, not streamed; the reply text.
 
         Used for side requests such as summarisation, apart from the call's own LLM.
         ``limit`` bounds the whole request, in seconds. Any reasoning comes apart from
-        the text (``message.thinking``) and is dropped.
+        the text (``message.thinking``) and is dropped. ``reply_tokens`` caps the reply
+        (Ollama's ``num_predict``).
         """
         url = f"{self.ollama_url(server)}/api/chat"
         body = ollama_body(
             model, context_size, keep_alive, think=think, messages=messages, stream=False
         )
+        if reply_tokens:
+            body["options"]["num_predict"] = reply_tokens
         reply = await self._request("POST", url, limit, json=body)
         try:
             content = reply["message"]["content"]

@@ -492,6 +492,22 @@ async def test_what_the_user_says_between_silences_starts_the_count_again():
     assert t.fired == 3
 
 
+async def test_no_silence_is_counted_while_a_photo_is_described():
+    t = Timer()
+    await t.turn()
+    t.timer.describing(True)
+    t.timer.describing(True)  # two at once
+    assert not t.timer.running
+    t.timer.describing(False)
+    await t.quiet()
+    assert t.fired == 0
+    t.timer.describing(False)
+    t.timer.describing(False)  # one too many changes nothing
+    assert t.timer.running
+    await t.quiet()
+    assert t.fired == 1
+
+
 async def test_a_message_sent_meanwhile_stops_the_timer_until_its_reply():
     t = Timer()
     await t.turn()

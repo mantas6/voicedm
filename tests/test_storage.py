@@ -32,6 +32,9 @@ def test_fresh_database_gets_the_schema(tmp_path):
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
     assert columns == {"id", "name", "text", "created_at", "updated_at"}
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(photo_settings)")}
+    assert columns == {"id", "server", "model", "prompt"}
+    assert conn.execute("SELECT * FROM photo_settings").fetchall() == [(1, None, None, None)]
     conn.close()
     s.close()
 

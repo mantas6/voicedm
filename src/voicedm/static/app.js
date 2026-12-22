@@ -77,6 +77,14 @@ const els = {
   messageNote: $("message-note"),
   sendMessage: $("send-message"),
   closeMessage: $("close-message"),
+  sendPhoto: $("send-photo"),
+  photoInput: $("photo-input"),
+  photoModel: $("photo-model"),
+  photoModelHint: $("photo-model-hint"),
+  photoPromptField: $("photo-prompt-field"),
+  photoPrompt: $("photo-prompt"),
+  resetPhotoPrompt: $("reset-photo-prompt"),
+  photoPromptState: $("photo-prompt-state"),
 };
 
 // Pause after "bot stopped speaking" before showing "Listening": the server reports
@@ -167,6 +175,14 @@ const state = {
   // the prompt field for one of its buttons saves the prompt, and shows "Saved.".
   pressing: false,
   sending: false, // a typed message is on its way to the server
+  // The photo settings of the app: { model, server, prompt, prompt_effective,
+  // prompt_default, max_bytes }; null until loaded.
+  photo: null,
+  photoDraft: null, // the photo prompt typed and not stored yet
+  photoSaving: null, // the photo prompt being sent
+  describing: false, // a photo is on its way to be described
+  // Each photo's preview, by its description, for as long as the page is open.
+  photoPreviews: new Map(),
 };
 
 // -- helpers --
@@ -294,8 +310,9 @@ function setWarming(pending) {
 
 // -- notices: upstream problems and call errors, shown above the call controls --
 
-function setNotice(key, kind, text) {
-  if (text) state.notices.set(key, { kind, text });
+// `action`, if any, is a button in the notice: { label, run }.
+function setNotice(key, kind, text, action = null) {
+  if (text) state.notices.set(key, { kind, text, action });
   else state.notices.delete(key);
   renderNotices();
 }
@@ -309,7 +326,7 @@ const COVERED_BY = {
 function renderNotices() {
   els.notices.replaceChildren();
   const shown = new Set();
-  for (const [key, { kind, text }] of state.notices) {
+  for (const [key, { kind, text, action }] of state.notices) {
     const covered = (COVERED_BY[key] ?? []).some((other) => state.notices.has(other));
     if (covered || shown.has(text)) continue;
     shown.add(text);
@@ -318,7 +335,14 @@ function renderNotices() {
     close.type = "button";
     close.setAttribute("aria-label", "Dismiss");
     close.addEventListener("click", () => setNotice(key));
-    item.append(el("p", null, text), close);
+    const words = el("p", null, text);
+    if (action) {
+      const button = el("button", "link-button", action.label);
+      button.type = "button";
+      button.addEventListener("click", action.run);
+      words.append(" ", button);
+    }
+    item.append(words, close);
     els.notices.append(item);
   }
 }
@@ -752,6 +776,7 @@ function renderSettings() {
   fillSelect(els.voice, state.voices ?? [s.voice], s.voice, shortVoice);
   els.voiceNote.textContent = state.voicesError ?? "";
   els.contextSize.value = String(s.context_size);
+  renderPhotoSettings();
   els.keepAlive.value = String(s.keep_alive);
   els.vadStop.value = String(s.vad_stop_ms);
   renderSttEngine(s);
@@ -1207,6 +1232,7 @@ async function deleteChosenPrompt() {
 function openSettings() {
   closeDrawer();
   loadPrompts(); // they may have been changed on another device
+  loadPhotoSettings(); // of the app: they may have been changed on another device
   // The only time the page asks Chatterbox anything by itself (see state.voices).
   loadVoices();
   // An outcome from the last time the panel was open is old news, unless the
@@ -1301,6 +1327,7 @@ function pickSettingsTab(name) {
   if (left === "prompt") savePrompt();
   if (left === "sounds") soundTagText.save();
   if (left === "silence") silenceText.save();
+  if (left === "model") savePhotoPrompt();
 }
 
 // -- unloading models --
@@ -1503,6 +1530,10 @@ function renderTranscript() {
   }
   if (state.session?.summary) els.transcript.append(summaryNode(state.session.summary));
   for (const m of messages) {
+    if (m.kind === "photo") {
+      els.transcript.append(...photoMessageNodes(m.content));
+      continue;
+    }
     els.transcript.append(
       m.kind === "silence"
         ? silenceNode()
@@ -1564,6 +1595,13 @@ function removeEmptyHint() {
 function addUserText(text) {
   const live = state.live;
   if (!live || !text.trim()) return;
+  if (text.includes(PHOTO_INTRO)) {
+    for (const part of photoParts(text)) {
+      if (part.photo) addPhotoText(part.text);
+      else addUserText(part.text);
+    }
+    return;
+  }
   if (live.bot) finishBotReply(false);
   live.cut = null;
   if (!live.user) {
@@ -2509,6 +2547,7 @@ function renderMessageControls() {
   els.messageText.disabled = state.sending;
   els.sendMessage.disabled = state.sending || !canType() || !els.messageText.value.trim();
   els.sendMessage.textContent = state.sending ? "Sending…" : "Send";
+  renderPhotoControls();
 }
 
 function setMessageNote(text, error = false) {
@@ -2552,6 +2591,312 @@ function followKeyboard() {
   const view = window.visualViewport;
   const covered = view ? Math.max(0, window.innerHeight - view.height - view.offsetTop) : 0;
   els.messageDialog.style.setProperty("--keyboard", `${Math.round(covered)}px`);
+}
+
+// -- photos: a picture described by the photo model goes to the call as the user's turn --
+
+// The longest side of the picture sent, in pixels, and its JPEG quality: as much as
+// models that see take in at once, and a few hundred kilobytes.
+const PHOTO_SIDE = 1568;
+const PHOTO_QUALITY = 0.85;
+// How the server wraps a description for the chat model (photos.PHOTO_INTRO): the
+// page finds it again in the transcript and in stored messages.
+const PHOTO_INTRO =
+  "[The user sent a photo. Another model looked at it and described it; this description is not the user's words: ";
+const PHOTO_END = "]";
+
+async function loadPhotoSettings() {
+  try {
+    state.photo = await api("GET", "/api/photo-settings");
+  } catch {
+    // Kept as they were; a photo sent without them gets the server's reason.
+  }
+  if (state.session) renderPhotoSettings();
+  renderMessageControls();
+}
+
+// `text` cut into the words around photos and the descriptions of photos, in order:
+// [{ photo: false, text }, { photo: true, text: description }, ...].
+function photoParts(text) {
+  const parts = [];
+  let rest = text;
+  for (;;) {
+    const start = rest.indexOf(PHOTO_INTRO);
+    const end = start < 0 ? -1 : rest.indexOf(PHOTO_END, start + PHOTO_INTRO.length);
+    if (end < 0) break;
+    if (rest.slice(0, start).trim()) parts.push({ photo: false, text: rest.slice(0, start).trim() });
+    parts.push({ photo: true, text: rest.slice(start + PHOTO_INTRO.length, end) });
+    rest = rest.slice(end + PHOTO_END.length);
+  }
+  if (rest.trim()) parts.push({ photo: false, text: rest.trim() });
+  return parts;
+}
+
+// A photo in the transcript, on the user's side: its preview while the page has it,
+// "Photo" and the description, or while it is described "Looking at the photo…".
+function photoNode(description, preview = state.photoPreviews.get(description)) {
+  const item = el("li", "message user photo");
+  if (preview) {
+    const image = el("img", "photo-preview");
+    image.src = preview;
+    image.alt = "";
+    item.append(image);
+  }
+  item.append(el("span", "photo-label", "Photo"), el("span", "body", description ?? ""));
+  if (description === null) {
+    item.classList.add("describing");
+    item.querySelector(".body").textContent = "Looking at the photo…";
+  }
+  return item;
+}
+
+// A stored user message with a photo in it: the photo, and any words said with it.
+function photoMessageNodes(content) {
+  return photoParts(content).map((part) =>
+    part.photo ? photoNode(part.text) : messageNode("user", part.text),
+  );
+}
+
+// A photo the server reports as the user's words: it fills the node of the photo
+// being described, else it is added as it comes (after a reconnect, say).
+function addPhotoText(description) {
+  const live = state.live;
+  if (live.bot) finishBotReply(false);
+  live.cut = null;
+  live.user = null;
+  const waiting = [...els.transcript.querySelectorAll(".photo.describing, .photo[data-sent]")];
+  const node =
+    waiting.find((item) => item.dataset.sent === description) ??
+    waiting.find((item) => item.classList.contains("describing"));
+  if (node) {
+    showDescribed(node, description);
+    delete node.dataset.sent;
+    node.dataset.heard = "";
+  } else {
+    removeEmptyHint();
+    els.transcript.append(photoNode(description));
+  }
+  scrollTranscript();
+}
+
+function showDescribed(node, description) {
+  node.classList.remove("describing", "failed");
+  node.querySelector(".body").textContent = description;
+  const preview = node.querySelector(".photo-preview");
+  if (preview) state.photoPreviews.set(description, preview.src);
+}
+
+function renderPhotoControls() {
+  els.sendPhoto.hidden = !inCall();
+  els.sendPhoto.disabled = !canType() || state.describing;
+  els.sendPhoto.title = state.photo && !state.photo.model
+    ? "No model is chosen to describe photos"
+    : "Send a photo: a model that can see describes it to the bot";
+}
+
+// The Photo button: the system's picker (camera or library), once a photo model is
+// chosen; without one, a notice that leads to the setting.
+function pickPhoto() {
+  if (!canType() || state.describing) return;
+  if (state.photo && !state.photo.model) {
+    setNotice("photo", "warn", "No model is chosen to describe photos.", {
+      label: "Choose one in Settings",
+      run: openPhotoSettings,
+    });
+    return;
+  }
+  setNotice("photo");
+  els.photoInput.value = "";
+  els.photoInput.click();
+}
+
+function openPhotoSettings() {
+  setNotice("photo");
+  if (!els.settings.open) openSettings();
+  showSettingsTab("model");
+  els.photoModel.scrollIntoView({ block: "center" });
+  els.photoModel.focus();
+}
+
+// The picture scaled down to PHOTO_SIDE on its longest side, as a JPEG, which also
+// turns any format the browser can show into one the server takes.
+async function scaledPhoto(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const scale = Math.min(1, PHOTO_SIDE / Math.max(image.naturalWidth, image.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const context = canvas.getContext("2d");
+    context.fillStyle = "#ffffff"; // under a transparent picture, as JPEG has none
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((done) => canvas.toBlob(done, "image/jpeg", PHOTO_QUALITY));
+    if (!blob) throw new Error("the picture could not be made smaller");
+    return blob;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function sendPhoto() {
+  const file = els.photoInput.files?.[0];
+  els.photoInput.value = "";
+  if (!file || !canType() || state.describing) return;
+  const call = state.call;
+  let blob;
+  try {
+    blob = await scaledPhoto(file);
+  } catch {
+    setNotice("photo", "error", "This browser cannot open that picture. Try a JPEG or PNG.");
+    return;
+  }
+  state.describing = true;
+  renderPhotoControls();
+  const preview = URL.createObjectURL(blob);
+  const node = photoNode(null, preview);
+  removeEmptyHint();
+  if (state.live?.bot) finishBotReply(false);
+  if (state.live) state.live.user = null;
+  els.transcript.append(node);
+  scrollTranscript();
+  try {
+    const response = await fetch(`/api/sessions/${call.sessionId}/photos`, {
+      method: "POST",
+      headers: { "Content-Type": "image/jpeg" },
+      body: blob,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const detail = data.detail;
+      throw Object.assign(new Error(detail?.message ?? detail ?? `HTTP ${response.status}`), {
+        status: response.status,
+      });
+    }
+    // The server answers once the call has the description; the transcript may have
+    // shown it already.
+    if (!("heard" in node.dataset)) {
+      showDescribed(node, data.description);
+      node.dataset.sent = data.description;
+    }
+  } catch (err) {
+    node.classList.remove("describing");
+    node.classList.add("failed");
+    node.querySelector(".body").textContent = `Not described: ${err.message}`;
+    if (err.status === 409 && /No model is chosen/.test(err.message)) {
+      state.photo = state.photo && { ...state.photo, model: null, server: null };
+      pickPhoto();
+    }
+  } finally {
+    state.describing = false;
+    renderPhotoControls();
+  }
+}
+
+// -- photo settings, at the end of the Model tab: of the app, not of the session --
+
+// The models that can see, by server: from /api/models (`vision` in a model's
+// capabilities).
+function seeingModels() {
+  return state.models
+    .map((entry) => ({
+      server: entry.server,
+      models: entry.models.filter((m) => m.capabilities?.includes("vision")),
+    }))
+    .filter((entry) => entry.models.length);
+}
+
+function renderPhotoSettings() {
+  const photo = state.photo;
+  els.photoModel.disabled = !photo;
+  if (!photo) return;
+  const chosen = photo.model ? modelKey(photo.server, photo.model) : "";
+  const none = new Option("None: photos cannot be sent", "");
+  const groups = seeingModels().map(({ server, models }) => {
+    const group = document.createElement("optgroup");
+    group.label = serverLabel(server) ?? "Ollama";
+    for (const m of models) group.append(new Option(shortModel(m.name), modelKey(server, m.name)));
+    return group;
+  });
+  els.photoModel.replaceChildren(none, ...groups);
+  if (chosen && ![...els.photoModel.options].some((o) => o.value === chosen)) {
+    const gone = new Option(`${modelLabel(photo.server, photo.model)} (not available)`, chosen);
+    els.photoModel.append(gone);
+  }
+  els.photoModel.value = chosen;
+  els.photoModelHint.textContent = photoHint(photo);
+  if (document.activeElement !== els.photoPrompt) {
+    els.photoPrompt.value = state.photoDraft ?? photo.prompt_effective;
+  }
+  renderPhotoPromptState();
+}
+
+// What the choice costs, beside the chat model of the session shown.
+function photoHint(photo) {
+  if (!photo.model) {
+    return seeingModels().length
+      ? "Choose a model that can see to send photos in a call. It describes each photo, and the bot answers the description."
+      : "None of the models listed can see. A model that can see describes each photo, and the bot answers the description.";
+  }
+  const s = state.session;
+  const server = s ? sessionServer(s) : null;
+  if (server !== photo.server) {
+    return "On another server than this session's model, so describing a photo does not touch the chat model's memory.";
+  }
+  if (s.model === photo.model) {
+    return "The chat model itself: describing a photo replaces what it has read of the conversation, so the next reply reads it all again.";
+  }
+  return "On the same server as this session's model: both must fit in its memory, or describing a photo pushes the chat model out, and the next reply waits for it to load and read the conversation again.";
+}
+
+function renderPhotoPromptState() {
+  const photo = state.photo;
+  const own = els.photoPrompt.value.trim() !== photo.prompt_default;
+  els.resetPhotoPrompt.disabled = !own;
+  els.photoPromptState.textContent = own ? "Your own text." : "The default text.";
+  els.photoPromptField.classList.toggle("inactive", !photo.model);
+}
+
+async function patchPhotoSettings(changes) {
+  try {
+    state.photo = await api("PATCH", "/api/photo-settings", changes);
+    setSettingsNote("Saved.");
+    setNotice("photo");
+    return true;
+  } catch (err) {
+    setSettingsNote(`Not saved: ${err.message}`, true);
+    return false;
+  } finally {
+    if (state.session) renderPhotoSettings();
+    renderPhotoControls();
+  }
+}
+
+async function choosePhotoModel() {
+  const value = els.photoModel.value;
+  if (!value) return patchPhotoSettings({ model: null });
+  const [server, model] = JSON.parse(value);
+  return patchPhotoSettings({ model, server });
+}
+
+// Stored as the system prompt is: when the field is left, the tab changes or
+// Settings closes, if it changed.
+async function savePhotoPrompt() {
+  const photo = state.photo;
+  const typed = els.photoPrompt.value;
+  if (!photo || state.photoDraft === null) return;
+  if (typed.trim() === photo.prompt_effective) {
+    state.photoDraft = null;
+    return;
+  }
+  if (typed === state.photoSaving) return;
+  state.photoSaving = typed;
+  const saved = await patchPhotoSettings({ prompt: typed });
+  state.photoSaving = null;
+  if (saved && state.photoDraft === typed) state.photoDraft = null;
 }
 
 // -- upstream health --
@@ -2758,6 +3103,7 @@ els.closeSettings.addEventListener("click", () => els.settings.close());
 els.settings.addEventListener("close", savePrompt);
 els.settings.addEventListener("close", soundTagText.save);
 els.settings.addEventListener("close", silenceText.save);
+els.settings.addEventListener("close", savePhotoPrompt);
 els.settings.addEventListener("close", watchMemory);
 els.settingsTabs.addEventListener("scroll", markSettingsTabEdges, { passive: true });
 window.addEventListener("resize", markSettingsTabEdges);
@@ -2806,6 +3152,19 @@ els.settings.addEventListener("click", (event) => {
 });
 
 els.openMessage.addEventListener("click", openMessage);
+els.sendPhoto.addEventListener("click", pickPhoto);
+els.photoInput.addEventListener("change", sendPhoto);
+els.photoModel.addEventListener("change", choosePhotoModel);
+els.photoPrompt.addEventListener("input", () => {
+  state.photoDraft = els.photoPrompt.value;
+  if (state.photo) renderPhotoPromptState();
+});
+els.photoPrompt.addEventListener("blur", savePhotoPrompt);
+els.resetPhotoPrompt.addEventListener("click", () => {
+  state.photoDraft = null;
+  els.photoPrompt.value = state.photo.prompt_default;
+  patchPhotoSettings({ prompt: null });
+});
 els.closeMessage.addEventListener("click", () => els.messageDialog.close());
 els.messageForm.addEventListener("submit", sendMessage);
 els.messageText.addEventListener("input", renderMessageControls);
@@ -2835,7 +3194,7 @@ window.addEventListener("hashchange", () => {
 
 async function init() {
   renderAvailability();
-  await Promise.all([loadModels(), loadPrompts(), refreshHealth()]);
+  await Promise.all([loadModels(), loadPrompts(), refreshHealth(), loadPhotoSettings()]);
   try {
     await openSession(Number(location.hash.slice(1)));
     renderAvailability();

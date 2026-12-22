@@ -54,6 +54,19 @@ from voicedm.config import (
     Config,
 )
 from voicedm.host_memory import host_memory
+from voicedm.photos import (
+    DEFAULT_PHOTO_PROMPT,
+    MAX_PHOTO_BYTES,
+    PHOTO_CONTEXT,
+    PHOTO_KEEP_ALIVE,
+    PHOTO_PROMPT_LENGTH,
+    describe,
+    effective_photo_prompt,
+    explain_photo,
+    picture_type,
+    stored_photo_prompt,
+    wrap,
+)
 from voicedm.silence import (
     DEFAULT_SILENCE_MESSAGE,
     SILENCE_MESSAGE_LENGTH,
@@ -66,7 +79,7 @@ from voicedm.sound_tags import (
     effective_sound_tag_prompt,
     stored_sound_tag_prompt,
 )
-from voicedm.storage import NameTaken, Storage
+from voicedm.storage import PHOTO, NameTaken, Storage
 from voicedm.upstream import CHATTERBOX, UpstreamError, Upstreams, explain
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -102,8 +115,11 @@ class PageFiles(StaticFiles):
 SettingsHandler = Callable[[dict[str, Any]], Awaitable[None]]
 # (reason, message for the page, whether the page should call again)
 EndHandler = Callable[[str, str | None, bool], Awaitable[None]]
-# Text the user typed, to go to the model as their turn
-TextHandler = Callable[[str], Awaitable[None]]
+# Text that goes to the model as the user's turn: typed, or (with the message kind
+# ``storage.PHOTO``) the description of a photo
+TextHandler = Callable[[str, str | None], Awaitable[None]]
+# A photo of the call is being described (True), or no longer (False)
+PhotoHandler = Callable[[bool], None]
 
 # Seconds a call has to end once asked to (shutdown, replaced by a reconnect) before
 # its task is cancelled outright.
@@ -153,6 +169,7 @@ class ActiveCall:
         self._handler: SettingsHandler | None = None
         self._end: EndHandler | None = None
         self._text: TextHandler | None = None
+        self._photo: PhotoHandler | None = None
         self._pending: dict[str, Any] = {}
 
     async def update_settings(self, changes: dict[str, Any]) -> None:
@@ -166,11 +183,13 @@ class ActiveCall:
         handler: SettingsHandler,
         end: EndHandler | None = None,
         text: TextHandler | None = None,
+        photo: PhotoHandler | None = None,
     ) -> None:
         """Called by the bot once its pipeline can take settings changes."""
         self._handler = handler
         self._end = end
         self._text = text
+        self._photo = photo
         pending, self._pending = self._pending, {}
         if pending:
             await handler(pending)
@@ -179,14 +198,27 @@ class ActiveCall:
         self._handler = None
         self._end = None
         self._text = None
+        self._photo = None
 
-    async def send_text(self, text: str) -> bool:
-        """Give typed text to the call as the user's turn; False if it cannot take
-        it (still being set up, or over)."""
+    @property
+    def takes_text(self) -> bool:
+        """Whether the call can take text as the user's turn now (it is not being set
+        up, and not over)."""
+        return self._text is not None
+
+    async def send_text(self, text: str, kind: str | None = None) -> bool:
+        """Give text to the call as the user's turn, typed or (``kind``) of another
+        kind; False if it cannot take it (still being set up, or over)."""
         if self._text is None:
             return False
-        await self._text(text)
+        await self._text(text, kind)
         return True
+
+    def describing(self, on: bool) -> None:
+        """A photo for the call is being described (the silence timer waits), or no
+        longer."""
+        if self._photo is not None:
+            self._photo(on)
 
     async def end(self, reason: str, message: str | None = None, retry: bool = False) -> None:
         """End the call and wait for it to be over: through the pipeline, which tells
@@ -348,6 +380,18 @@ class TypedMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     text: TypedText
+
+
+class PhotoSettings(BaseModel):
+    """The photo settings to change, of the app (not of a session). ``model`` null
+    chooses none (photos cannot be sent); one sent needs its Ollama ``server``.
+    ``prompt`` null, empty or the built-in text is stored as null, the built-in one."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+    server: str = Field(default=None, min_length=1, max_length=200)
+    prompt: str | None = Field(default=None, max_length=PHOTO_PROMPT_LENGTH)
 
 
 class NewSession(BaseModel):
@@ -732,6 +776,142 @@ def create_app(
         if call is None or not await call.send_text(body.text):
             raise HTTPException(status_code=409, detail="No call is running on this session.")
         return Response(status_code=204)
+
+    # -- photos --
+
+    async def photo_settings(request: Request) -> dict:
+        """The photo settings as the page gets them: the photo model and its Ollama
+        server (null for none), the owner's prompt (null for the built-in one), the
+        prompt in use and the built-in one, and the largest photo taken (bytes)."""
+        stored = await store_of(request).photo_settings()
+        return {
+            "model": stored["model"],
+            "server": stored["server"],
+            "prompt": stored["prompt"],
+            "prompt_effective": effective_photo_prompt(stored["prompt"]),
+            "prompt_default": DEFAULT_PHOTO_PROMPT,
+            "max_bytes": MAX_PHOTO_BYTES,
+        }
+
+    @app.get("/api/photo-settings")
+    async def get_photo_settings(request: Request) -> dict:
+        return await photo_settings(request)
+
+    @app.patch("/api/photo-settings")
+    async def patch_photo_settings(request: Request, body: PhotoSettings) -> dict:
+        """Choose the photo model (only one that can see), or none, and change the
+        photo prompt. A model on a server that cannot be asked right now is taken."""
+        changes = body.model_dump(exclude_unset=True)
+        values: dict[str, str | None] = {}
+        upstreams = upstreams_of(request)
+        if "server" in changes and "model" not in changes:
+            raise HTTPException(status_code=422, detail="Send the model with its server.")
+        model = changes.get("model")
+        if "model" in changes and model is None:
+            values.update(model=None, server=None)
+        elif model is not None:
+            server = changes.get("server")
+            if server is None:
+                raise HTTPException(status_code=422, detail="Send the server the model is on.")
+            if server not in upstreams.ollama:
+                raise HTTPException(
+                    status_code=422, detail=f"No Ollama server is called “{server}”."
+                )
+            sees = await upstreams.sees(model, server)
+            if sees is False:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"The model “{model}” cannot see pictures, so it cannot describe "
+                    "photos.",
+                )
+            if sees is None:
+                problem = await upstreams.check_model(model, server)
+                if problem:
+                    raise HTTPException(status_code=422, detail=problem)
+            values.update(model=model, server=server)
+        if "prompt" in changes:
+            values["prompt"] = stored_photo_prompt(changes["prompt"])
+        await store_of(request).set_photo_settings(**values)
+        return await photo_settings(request)
+
+    async def read_picture(request: Request) -> bytes:
+        """The picture in the request's body: a JPEG or PNG of at most
+        ``MAX_PHOTO_BYTES``. It is only ever held in memory."""
+        too_big = HTTPException(
+            status_code=413,
+            detail=f"The picture is too big: at most {MAX_PHOTO_BYTES // (1024 * 1024)} MB "
+            "is taken.",
+        )
+        length = request.headers.get("content-length", "")
+        if length.isdigit() and int(length) > MAX_PHOTO_BYTES:
+            raise too_big
+        data = bytearray()
+        async for chunk in request.stream():
+            data += chunk
+            if len(data) > MAX_PHOTO_BYTES:
+                raise too_big
+        if picture_type(bytes(data[:8])) is None:
+            raise HTTPException(
+                status_code=415,
+                detail="That is not a picture that can be sent: send a JPEG or PNG.",
+            )
+        return bytes(data)
+
+    @app.post("/api/sessions/{session_id}/photos")
+    async def send_photo(request: Request, session_id: int) -> dict:
+        """A photo sent during a call (the body: a JPEG or PNG): the photo model
+        describes it, and the call takes the description as the user's turn, as for
+        a typed message, marked as a photo (see ``photos``). The description is
+        answered with.
+
+        A photo model that is the call's own model on its server keeps the call's
+        context size and keep-alive time, so the model is not reloaded; another one
+        gets ``PHOTO_CONTEXT`` and ``PHOTO_KEEP_ALIVE``."""
+        session = await existing_session(request, session_id)
+        call = active_call(session_id)
+        if call is None or not call.takes_text:
+            raise HTTPException(status_code=409, detail="No call is running on this session.")
+        settings = await photo_settings(request)
+        model, server = settings["model"], settings["server"]
+        upstreams = upstreams_of(request)
+        if model is None or server not in upstreams.ollama:
+            raise HTTPException(
+                status_code=409,
+                detail="No model is chosen to describe photos. Choose one in Settings, "
+                "on the Model tab.",
+            )
+        picture = await read_picture(request)
+        chat_server = await upstreams.resolve_server(session["model"], session["ollama_server"])
+        own = (server, model) == (chat_server, session["model"])
+        call.describing(True)
+        try:
+            description = await describe(
+                upstreams,
+                server,
+                model,
+                settings["prompt_effective"],
+                picture,
+                context_size=session["context_size"] if own else PHOTO_CONTEXT,
+                keep_alive=session["keep_alive"] if own else PHOTO_KEEP_ALIVE,
+            )
+        except UpstreamError as e:
+            logger.warning(f"Describing a photo with {model} on {server} failed: {e}")
+            raise HTTPException(
+                status_code=502, detail=explain_photo(e, upstreams.service(server), model)
+            ) from None
+        finally:
+            call.describing(False)
+        if not description:
+            raise HTTPException(
+                status_code=502, detail=f"The model “{model}” gave no description of the photo."
+            )
+        # A call that reconnected meanwhile is another one, on the same session.
+        call = active_call(session_id)
+        if call is None or not await call.send_text(wrap(description), PHOTO):
+            raise HTTPException(
+                status_code=409, detail="The call ended before the photo was described."
+            )
+        return {"description": description}
 
     @app.post("/api/models/unload")
     async def unload_models(request: Request) -> list[dict]:

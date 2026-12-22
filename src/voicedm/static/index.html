@@ -61,6 +61,16 @@
             </svg>
             <span class="type-label">Type</span>
           </button>
+          <button id="send-photo" type="button" class="button type-button" hidden
+                  aria-label="Send a photo">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+              <path d="M3 8.5A1.5 1.5 0 0 1 4.5 7H8l1.5-2.5h5L16 7h3.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"
+                    fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+              <circle cx="12" cy="13" r="3.5" fill="none" stroke="currentColor" stroke-width="2"/>
+            </svg>
+            <span class="type-label">Photo</span>
+          </button>
+          <input id="photo-input" type="file" accept="image/*" hidden>
           <button id="mute" type="button" class="button" aria-pressed="false" disabled>Mute</button>
           <button id="call" type="button" class="button call">Call</button>
         </footer>
@@ -171,6 +181,26 @@
                 later, often by many seconds; Off gives the fastest spoken reply. Some
                 models reason whatever is asked, and some reason by default although
                 their server does not take On.</small>
+            </div>
+          </div>
+          <div class="wide photo-settings" role="group" aria-labelledby="photo-heading">
+            <h3 id="photo-heading" class="photo-heading">Photos
+              <small>for every session</small></h3>
+            <div class="size-field">
+              <label for="photo-model">Describe photos with</label>
+              <div class="size-row">
+                <select id="photo-model" aria-describedby="photo-model-hint"></select>
+                <small id="photo-model-hint"></small>
+              </div>
+            </div>
+            <div id="photo-prompt-field" class="default-text">
+              <label for="photo-prompt">Asked with each photo</label>
+              <textarea id="photo-prompt" rows="5" maxlength="2000"
+                        aria-describedby="photo-prompt-state"></textarea>
+              <div class="default-text-row">
+                <button id="reset-photo-prompt" type="button" class="button">Reset to default</button>
+                <small id="photo-prompt-state" class="default-text-state"></small>
+              </div>
             </div>
           </div>
         </div>

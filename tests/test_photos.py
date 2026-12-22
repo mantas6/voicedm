@@ -1,0 +1,459 @@
+"""Photos sent into a call: the photo settings, the request to the photo model on
+an Ollama server (the picture and the prompt, nothing of the conversation),
+its errors in plain words, the description going into the call as the user's turn
+marked as a photo, and the picture never kept or logged."""
+
+import base64
+import json
+import logging
+import struct
+import zlib
+from pathlib import Path
+
+import httpx
+import pytest
+from fakes import FakeBot, make_offer
+from fastapi.testclient import TestClient
+from loguru import logger
+
+from voicedm.app import create_app
+from voicedm.config import Config
+from voicedm.photos import (
+    DEFAULT_PHOTO_PROMPT,
+    MAX_PHOTO_BYTES,
+    PHOTO_CONTEXT,
+    PHOTO_KEEP_ALIVE,
+    PHOTO_REPLY_TOKENS,
+    picture_type,
+    shown,
+    stored_photo_prompt,
+    tidy,
+    wrap,
+)
+from voicedm.storage import PHOTO, Storage, auto_title
+
+
+def tiny_png() -> bytes:
+    """A 2 by 2 picture, red and blue, as a real PNG."""
+
+    def part(kind: bytes, data: bytes) -> bytes:
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    rows = b"\x00\xff\x00\x00\x00\x00\xff" * 2  # each row: no filter, red, blue
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + part(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+        + part(b"IDAT", zlib.compress(rows))
+        + part(b"IEND", b"")
+    )
+
+
+PICTURE = tiny_png()
+JPEG = b"\xff\xd8\xff\xe0" + b"made-up picture data" * 10
+DESCRIPTION = "A red square beside a blue one, on nothing else."
+
+# An Ollama with a chat model, a model that can see, and one whose capabilities only
+# /api/show tells (as an Ollama from before /api/tags listed them).
+TAGS = {
+    "models": [
+        {"name": "chat-model:8b", "digest": "d1", "capabilities": ["completion", "tools"]},
+        {"name": "eyes:4b", "digest": "d2", "capabilities": ["completion", "vision"]},
+        {"name": "older-eyes:7b", "digest": "d3"},
+    ]
+}
+VOICES = {"voices": ["Alpha.wav"]}
+
+
+class FakeOllama:
+    """Lists ``TAGS``, answers ``/api/show`` and each chat request with the next of
+    ``replies`` (a description, or an ``httpx.Response`` such as an error), and
+    records every request."""
+
+    def __init__(self, replies: list | None = None) -> None:
+        self.replies = list(replies if replies is not None else [DESCRIPTION])
+        self.requests: list[tuple[str, dict | None]] = []
+        self.chat_hosts: list[str] = []
+
+    @property
+    def chats(self) -> list[dict]:
+        return [body for path, body in self.requests if path == "/api/chat"]
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content) if request.content else None
+        self.requests.append((path, body))
+        if path == "/api/chat":
+            self.chat_hosts.append(request.url.host)
+        if path == "/api/tags":
+            return httpx.Response(200, json=TAGS)
+        if path == "/api/show":
+            caps = ["completion", "vision"] if body["model"] == "older-eyes:7b" else []
+            return httpx.Response(200, json={"capabilities": caps})
+        if path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        if path == "/v1/audio/voices":
+            return httpx.Response(200, json=VOICES)
+        if path == "/api/chat":
+            reply = self.replies.pop(0)
+            if isinstance(reply, httpx.Response):
+                return reply
+            if isinstance(reply, Exception):
+                raise reply
+            return httpx.Response(
+                200,
+                json={"model": body["model"], "message": {"role": "assistant", "content": reply}},
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+
+@pytest.fixture(scope="module")
+def offer() -> dict:
+    return make_offer()
+
+
+def client_for(
+    tmp_path: Path,
+    ollama: FakeOllama,
+    bot: FakeBot | None = None,
+    servers: tuple[str, ...] = ("http://ollama.test",),
+) -> TestClient:
+    """The app on the Ollama servers ``servers``, each answered by ``ollama``."""
+    config = Config(
+        ollama_urls=servers,
+        chatterbox_url="http://tts.test",
+        data_dir=tmp_path / "data",
+    )
+    app = create_app(config, transport=httpx.MockTransport(ollama), bot=bot or FakeBot())
+    return TestClient(app)
+
+
+def in_call(client: TestClient, offer: dict) -> int:
+    """A session (on the chat model) with a call running on it."""
+    sid = client.post("/api/sessions").json()["id"]
+    assert client.post("/api/offer", json={**offer, "session_id": sid}).status_code == 200
+    return sid
+
+
+def choose(client: TestClient, model: str | None, server: str = "ollama.test") -> httpx.Response:
+    body = {"model": model, "server": server} if model else {"model": None}
+    return client.patch("/api/photo-settings", json=body)
+
+
+def send(client: TestClient, sid: int, picture: bytes = PICTURE, media: str = "image/png"):
+    return client.post(
+        f"/api/sessions/{sid}/photos", content=picture, headers={"content-type": media}
+    )
+
+
+# -- the parts --
+
+
+def test_only_jpeg_and_png_count_as_pictures():
+    assert picture_type(PICTURE) == "image/png"
+    assert picture_type(JPEG) == "image/jpeg"
+    for data in (b"", b"GIF89a....", b"RIFF....WEBP", b"<svg>", b"%PDF-1.7"):
+        assert picture_type(data) is None
+
+
+def test_the_description_is_wrapped_on_one_line_and_found_again():
+    described = tidy("<think>A plan.</think>  A sign [yellow]\n reads\tSTOP. ")
+    assert described == "A sign (yellow) reads STOP."
+    wrapped = wrap(described)
+    assert wrapped == (
+        "[The user sent a photo. Another model looked at it and described it; this "
+        "description is not the user's words: A sign (yellow) reads STOP.]"
+    )
+    assert shown(f"Look at this. {wrapped}") == "Look at this. Photo: A sign (yellow) reads STOP."
+    assert auto_title(wrapped) == "Photo: A sign (yellow) reads STOP."
+
+
+def test_the_owner_s_prompt_is_stored_only_when_it_is_their_own():
+    assert stored_photo_prompt(None) is None
+    assert stored_photo_prompt("  ") is None
+    assert stored_photo_prompt(f" {DEFAULT_PHOTO_PROMPT}\n") is None
+    assert stored_photo_prompt(" Say what is in it. ") == "Say what is in it."
+
+
+# -- settings --
+
+
+def test_the_photo_model_is_a_setting_of_the_app(tmp_path):
+    with client_for(tmp_path, FakeOllama()) as client:
+        settings = client.get("/api/photo-settings").json()
+        assert settings == {
+            "model": None,
+            "server": None,
+            "prompt": None,
+            "prompt_effective": DEFAULT_PHOTO_PROMPT,
+            "prompt_default": DEFAULT_PHOTO_PROMPT,
+            "max_bytes": MAX_PHOTO_BYTES,
+        }
+        chosen = choose(client, "eyes:4b")
+        assert chosen.status_code == 200
+        assert (chosen.json()["model"], chosen.json()["server"]) == ("eyes:4b", "ollama.test")
+        own = client.patch("/api/photo-settings", json={"prompt": " Read the text. "})
+        assert own.json()["prompt"] == own.json()["prompt_effective"] == "Read the text."
+        assert own.json()["model"] == "eyes:4b"  # unchanged
+    # Kept across a restart.
+    with client_for(tmp_path, FakeOllama()) as client:
+        settings = client.get("/api/photo-settings").json()
+        assert (settings["model"], settings["prompt"]) == ("eyes:4b", "Read the text.")
+        back = client.patch("/api/photo-settings", json={"prompt": DEFAULT_PHOTO_PROMPT})
+        assert back.json()["prompt"] is None
+        none = choose(client, None)
+        assert (none.json()["model"], none.json()["server"]) == (None, None)
+
+
+def test_only_a_model_that_can_see_can_be_chosen(tmp_path):
+    with client_for(tmp_path, FakeOllama()) as client:
+        refused = choose(client, "chat-model:8b")
+        assert (refused.status_code, refused.json()["detail"]) == (
+            422,
+            "The model “chat-model:8b” cannot see pictures, so it cannot describe photos.",
+        )
+        missing = choose(client, "gone:1b")
+        assert missing.status_code == 422
+        assert missing.json()["detail"] == "The model “gone:1b” is not available on Ollama."
+        nowhere = choose(client, "eyes:4b", "elsewhere.test")
+        assert (nowhere.status_code, nowhere.json()["detail"]) == (
+            422,
+            "No Ollama server is called “elsewhere.test”.",
+        )
+        for half in ({"server": "ollama.test"}, {"model": "eyes:4b"}):
+            assert client.patch("/api/photo-settings", json=half).status_code == 422
+        # Asked of /api/show when /api/tags does not say.
+        assert choose(client, "older-eyes:7b").status_code == 200
+        assert client.get("/api/photo-settings").json()["model"] == "older-eyes:7b"
+
+
+def test_the_model_list_says_which_models_can_see(tmp_path):
+    ollama = FakeOllama()
+    with client_for(tmp_path, ollama) as client:
+        listed = client.get("/api/models").json()[0]["models"]
+        listed = client.get("/api/models").json()[0]["models"]
+    seeing = [m["name"] for m in listed if "vision" in m["capabilities"]]
+    assert seeing == ["eyes:4b", "older-eyes:7b"]
+    # /api/show is asked once for the model, then known by its digest.
+    assert [body["model"] for path, body in ollama.requests if path == "/api/show"] == [
+        "older-eyes:7b"
+    ]
+
+
+# -- sending a photo --
+
+
+def test_a_photo_is_described_and_goes_to_the_call_as_a_photo(tmp_path, offer):
+    bot, ollama = FakeBot(), FakeOllama()
+    with client_for(tmp_path, ollama, bot) as client:
+        sid = in_call(client, offer)
+        choose(client, "eyes:4b")
+        sent = send(client, sid)
+        assert sent.status_code == 200
+        assert sent.json() == {"description": DESCRIPTION}
+    assert bot.typed == [wrap(DESCRIPTION)] and bot.kinds == [PHOTO]
+    (request,) = ollama.chats
+    # The prompt and the picture, and nothing of the conversation.
+    assert request["messages"] == [
+        {
+            "role": "user",
+            "content": DEFAULT_PHOTO_PROMPT,
+            "images": [base64.b64encode(PICTURE).decode()],
+        }
+    ]
+    assert request["model"] == "eyes:4b" and request["stream"] is False
+    assert request["think"] is False
+    # Another model than the call's: its own context size and a short keep-alive.
+    assert request["options"] == {"num_ctx": PHOTO_CONTEXT, "num_predict": PHOTO_REPLY_TOKENS}
+    assert request["keep_alive"] == PHOTO_KEEP_ALIVE
+
+
+def test_the_call_s_own_model_keeps_the_call_s_settings(tmp_path, offer):
+    """Describing with the model the call talks to must not reload it."""
+    ollama = FakeOllama()
+    with client_for(tmp_path, ollama) as client:
+        sid = in_call(client, offer)
+        client.patch(
+            f"/api/sessions/{sid}",
+            json={"model": "eyes:4b", "context_size": 16384, "keep_alive": 28800},
+        )
+        choose(client, "eyes:4b")
+        client.patch("/api/photo-settings", json={"prompt": "Read it out."})
+        assert send(client, sid).status_code == 200
+    (request,) = ollama.chats
+    assert request["options"]["num_ctx"] == 16384 and request["keep_alive"] == 28800
+    assert request["messages"][0]["content"] == "Read it out."
+
+
+def test_the_photo_model_can_be_on_another_ollama_server(tmp_path, offer):
+    ollama = FakeOllama()
+    servers = ("http://ollama.test", "http://eyes.test:11434")
+    with client_for(tmp_path, ollama, servers=servers) as client:
+        sid = in_call(client, offer)
+        assert client.get(f"/api/sessions/{sid}").json()["ollama_server"] == "ollama.test"
+        assert choose(client, "eyes:4b", "eyes.test:11434").status_code == 200
+        assert send(client, sid).status_code == 200
+    assert ollama.chat_hosts == ["eyes.test"]
+    assert ollama.chats[0]["keep_alive"] == PHOTO_KEEP_ALIVE
+
+
+def test_a_refused_reasoning_option_is_left_out(tmp_path, offer):
+    refusal = httpx.Response(400, json={"error": '"eyes:4b" does not support thinking'})
+    ollama = FakeOllama([refusal, DESCRIPTION])
+    with client_for(tmp_path, ollama) as client:
+        sid = in_call(client, offer)
+        choose(client, "eyes:4b")
+        assert send(client, sid).status_code == 200
+    first, second = ollama.chats
+    assert first["think"] is False and "think" not in second
+
+
+def test_a_photo_needs_a_call_and_a_photo_model(tmp_path, offer):
+    bot, ollama = FakeBot(), FakeOllama()
+    with client_for(tmp_path, ollama, bot) as client:
+        sid = client.post("/api/sessions").json()["id"]
+        choose(client, "eyes:4b")
+        no_call = send(client, sid)
+        assert (no_call.status_code, no_call.json()["detail"]) == (
+            409,
+            "No call is running on this session.",
+        )
+        assert send(client, 999).status_code == 404
+        client.post("/api/offer", json={**offer, "session_id": sid})
+        choose(client, None)
+        no_model = send(client, sid)
+        assert no_model.status_code == 409
+        assert no_model.json()["detail"] == (
+            "No model is chosen to describe photos. Choose one in Settings, on the Model tab."
+        )
+        assert client.get(f"/api/sessions/{sid}").json()["messages"] == []
+    assert ollama.chats == [] and bot.typed == []
+
+
+def test_only_a_picture_within_the_limit_is_taken(tmp_path, offer):
+    bot, ollama = FakeBot(), FakeOllama([DESCRIPTION])
+    with client_for(tmp_path, ollama, bot) as client:
+        sid = in_call(client, offer)
+        choose(client, "eyes:4b")
+        for data in (b"", b"GIF89a, a moving picture", b"<svg xmlns='...'/>"):
+            refused = send(client, sid, data, "image/gif")
+            assert refused.status_code == 415
+            assert refused.json()["detail"] == (
+                "That is not a picture that can be sent: send a JPEG or PNG."
+            )
+        big = send(client, sid, JPEG + b"x" * MAX_PHOTO_BYTES, "image/jpeg")
+        assert (big.status_code, big.json()["detail"]) == (
+            413,
+            "The picture is too big: at most 10 MB is taken.",
+        )
+        assert ollama.chats == []
+        # A JPEG, whatever the request says it is.
+        assert send(client, sid, JPEG, "application/octet-stream").status_code == 200
+    assert ollama.chats[0]["messages"][0]["images"] == [base64.b64encode(JPEG).decode()]
+    assert len(bot.typed) == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "detail"),
+    [
+        (
+            httpx.ConnectError("connection refused"),
+            "The photo could not be described. Cannot reach the language model server (Ollama).",
+        ),
+        (
+            httpx.ReadTimeout("timed out"),
+            "The photo could not be described. The language model server (Ollama) did not "
+            "answer in time.",
+        ),
+        (
+            httpx.Response(400, json={"error": '"eyes:4b" does not support vision'}),
+            "The model “eyes:4b” cannot see pictures. Choose another photo model in Settings.",
+        ),
+        (
+            httpx.Response(404, json={"error": 'model "eyes:4b" not found, try pulling it'}),
+            "The photo could not be described. The model “eyes:4b” is not available on the "
+            "language model server (Ollama). Pick another in Settings.",
+        ),
+        (
+            "   ",
+            "The model “eyes:4b” gave no description of the photo.",
+        ),
+    ],
+)
+def test_a_photo_that_cannot_be_described_says_why_and_the_call_goes_on(
+    tmp_path, offer, reply, detail
+):
+    bot = FakeBot()
+    with client_for(tmp_path, FakeOllama([reply]), bot) as client:
+        sid = in_call(client, offer)
+        choose(client, "eyes:4b")
+        failed = send(client, sid)
+        assert (failed.status_code, failed.json()["detail"]) == (502, detail)
+        # The call is still there and takes a typed message.
+        typed = client.post(f"/api/sessions/{sid}/messages", json={"text": "Never mind."})
+        assert typed.status_code == 204
+        assert bot.ended == []
+    assert bot.typed == ["Never mind."]
+
+
+# -- privacy --
+
+
+def test_the_picture_is_never_logged_or_stored(tmp_path, offer):
+    """Every log line (loguru and the standard logging, at DEBUG), every answer and the
+    database files, through a photo described, one refused and one that failed."""
+    lines: list[str] = []
+    sink = logger.add(lambda message: lines.append(str(message)), level="DEBUG")
+
+    class Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            lines.append(self.format(record))
+
+    handler = Collect(level=logging.DEBUG)
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    failure = httpx.Response(500, json={"error": "the runner crashed"})
+    answers: list[str] = []
+    try:
+        with client_for(tmp_path, FakeOllama([DESCRIPTION, failure])) as client:
+            sid = in_call(client, offer)
+            choose(client, "eyes:4b")
+            answers.append(send(client, sid).text)
+            answers.append(send(client, sid).text)
+            answers.append(send(client, sid, b"not a picture" + PICTURE).text)
+            answers.append(client.get(f"/api/sessions/{sid}").text)
+    finally:
+        logger.remove(sink)
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+    assert any("Described a photo" in line for line in lines)
+    encoded = base64.b64encode(PICTURE).decode()
+    for text in answers + lines:
+        assert encoded not in text and encoded[:40] not in text
+    for found in (tmp_path / "data").rglob("*"):
+        if found.is_file():
+            data = found.read_bytes()
+            assert PICTURE not in data and encoded.encode() not in data
+
+
+# -- storage --
+
+
+async def test_photo_settings_and_messages_are_stored(tmp_path):
+    store = Storage(tmp_path / "test.db")
+    try:
+        assert await store.photo_settings() == {"server": None, "model": None, "prompt": None}
+        await store.set_photo_settings(model="eyes:4b", server="a:1", prompt="Look.")
+        await store.set_photo_settings(model="eyes:7b", prompt=None)
+        assert await store.photo_settings() == {"server": "a:1", "model": "eyes:7b", "prompt": None}
+        with pytest.raises(ValueError):
+            await store.set_photo_settings(colour="red")
+        session = await store.create_session("m", "v", "p")
+        await store.add_message(session["id"], "user", wrap(DESCRIPTION), kind=PHOTO)
+        (message,) = await store.messages(session["id"])
+        assert message["kind"] == PHOTO
+        assert (await store.get_session(session["id"]))["title"] == f"Photo: {DESCRIPTION}"
+    finally:
+        store.close()

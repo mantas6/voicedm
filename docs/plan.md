@@ -195,6 +195,79 @@ turn starts would drop a second message sent right behind it. So:
   spoken one does (see Memory).
 - **No call, or a call still being set up:** 409; nothing is stored.
 
+### Photos
+
+A photo sent during a call (`POST /api/sessions/{id}/photos`, `photos.py`) becomes
+the user's turn as a description of it. The model the user talks to usually cannot
+see, so the photo goes, alone, to a model that can: the **photo model**, a setting of
+the app (not of a session: it suits every session) on one of the Ollama servers.
+Only a model whose capabilities have `vision` can be chosen (from `/api/tags`, or
+`/api/show` for an Ollama that does not list them there). The request is one-off and
+not streamed: the photo prompt and the picture (base64, in the message's `images`)
+and nothing of the conversation, with `think: false` (dropped once if the model
+refuses it, as for summaries), at most 600 tokens of reply (`num_predict`) and 180 s
+to answer. The description, without any reasoning written into it, on one line and
+with round brackets for square ones, then goes into the call the way a typed message
+does (`UserTextInput`, see Typed messages, with the same rules for a bot that is
+speaking, a user who is speaking, and no call: 409), wrapped in one fixed wording so
+the chat model knows it is not the user's words:
+
+```
+[The user sent a photo. Another model looked at it and described it; this description is not the user's words: <description>]
+```
+
+The user message that holds it is stored with `kind` `'photo'` (`TurnRecorder.expect`
+names the text on its way; a photo sent while the user speaks joins their turn, and
+that message is a photo). It is in the context, the summary and the folds as any user
+message; a title made from it reads "Photo: <description>". While a photo is being
+described, the silence timer waits (the user is waiting for it, not silent).
+
+- **The photo prompt** is the owner's, with a built-in default (it asks for the main
+  subject, the setting, people, colours, any writing word for word, plain sentences
+  under 120 words) and Reset to go back to it; stored as null while it is the default,
+  as the silence message is.
+- **Limits:** a JPEG or PNG (told by its first bytes, whatever the request says), at
+  most 10 MB: 415 or 413 with the reason otherwise. The page scales the picture first
+  (long side 1568 pixels, JPEG at quality 0.85, on white), which is enough for small
+  writing and keeps it to a few hundred kilobytes.
+- **Errors** are said in plain words on the page and the call goes on: the photo
+  model's server cannot be reached or did not answer in time, the model is gone, or it
+  "cannot see pictures" (Ollama's refusal of a model without `vision`): 502. With no
+  photo model chosen: 409, and the page says so and leads to the setting.
+- **Privacy:** the picture is held in memory for the one request, never stored, never
+  logged (not even at debug level: the log has its size in KB and the time taken) and
+  never put into the conversation; only the description is kept. The page keeps a
+  preview of each photo for as long as it is open.
+
+**What each choice costs on the model server.** Ollama keeps a model loaded with one
+context size and its cache of what it has read last.
+
+- **Another Ollama server than the chat model's:** nothing for the chat model. The
+  photo model is loaded there with an 8192-token context (a picture takes a few
+  hundred to a few thousand tokens by model) and kept for 5 minutes (`keep_alive`
+  300): photos tend to come a few at a time, so the next one does not wait for it to
+  load, and after that its memory is free again.
+- **The same server, another model:** both must fit in its memory. If they do, the
+  chat model is not touched. If not, loading the photo model pushes the chat model
+  out, and the next reply waits for it to load again and to read the whole
+  conversation again. The 5 minutes then also bound how long the photo model takes
+  the chat model's room (Ollama would unload it sooner, but only once the chat model
+  is asked for, and that reply waits).
+- **The chat model itself:** no second model, no reload: the request keeps the
+  session's own context size and keep-alive time, as a summary does. But it replaces
+  the model's cache of the conversation with the photo, so the next reply reads the
+  whole conversation again.
+
+The Model tab says which of these applies to the session shown. Measured on a server
+without a graphics card, with a small model that can see (about 6 GB): a description
+took 18 to 27 s with the model loaded (about 375 tokens of prompt read in 12 s, 70 to
+90 words written), 35 s with loading it; it named the shapes, colours, the writing on
+a sign word for word and a bar chart's title and values, though once it called a bar
+the shortest that was not. That model loaded beside a 4 GB chat model on the same
+server did not push it out there. With the photo model as the chat model, the reply
+after a photo read all 508 tokens of the conversation again (7 s) instead of only the
+new turn.
+
 ### Settings and mid-call changes
 
 Each session stores its own model, context size, keep-alive time, speech pause, voice,
@@ -667,7 +740,15 @@ messages (
   model       TEXT,              -- model that produced an assistant message
   interrupted INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL,
-  kind        TEXT               -- 'silence': stood for the user saying nothing; else NULL
+  kind        TEXT               -- 'silence': stood for the user saying nothing;
+                                 -- 'photo': holds a photo's description; else NULL
+)
+
+photo_settings (                 -- the photo model, for every session; one row
+  id     INTEGER PRIMARY KEY CHECK (id = 1),
+  server TEXT,                   -- Ollama server of the photo model; NULL: none chosen
+  model  TEXT,                   -- the photo model; NULL: photos cannot be sent
+  prompt TEXT                    -- the owner's photo prompt; NULL: built-in
 )
 
 prompts (                        -- saved system prompts, never pruned
@@ -861,6 +942,9 @@ The summary prompt is a config value; the budget follows each session's context 
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
 | `DELETE` | `/api/prompts/{id}` | Delete a saved prompt (204) |
 | `POST` | `/api/sessions/{id}/messages` | A message typed during a call: `{"text": ...}` goes to the call running on the session as the user's turn (see Typed messages); 204, 409 if no call runs on it, 422 for text that is empty after trimming or over 2000 characters |
+| `POST` | `/api/sessions/{id}/photos` | A photo sent during a call (the body: a JPEG or PNG, at most 10 MB): the photo model describes it and the call takes the description as the user's turn (see Photos); `{"description": ...}`, 409 if no call runs on it or no photo model is chosen, 413, 415, 502 when it could not be described |
+| `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "max_bytes"}` (model and server null for none, prompt null for the built-in one) |
+| `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none) and the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null) |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
 | `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, and the speech recognisers offered (`stt_engines`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null) |
 
@@ -1069,6 +1153,16 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   the transcript when the server reports it as the user's words, as speech does. On a
   phone the sheet sits above the on-screen keyboard: the page lifts it by the part of
   the screen the visual viewport says is covered. Hanging up closes it.
+- Photo: a button beside Type, there only during a call, opens the device's picker
+  (`accept="image/*"`, which on a phone also offers the camera). With no photo model
+  chosen it says so in a notice whose link opens Settings at the choice. The page
+  scales the picture and sends it; the transcript shows the photo with "Looking at the
+  photo…" until the description comes, then the description marked PHOTO (and the
+  reply follows), or "Not described:" and the reason. The preview stays for as long as
+  the page is open; a stored photo shows its description alone. The Model tab has a
+  Photos section, for every session: the photo model (the models that can see, by
+  server, or none), what that choice costs on the model server for the session shown,
+  and the photo prompt with Reset.
 - Works on a phone-width screen. Pinch and double-tap zoom are off, as an accidental
   zoom during a call breaks the single-screen layout: the viewport limits zooming,
   `touch-action: pan-x pan-y` on the page covers iOS Safari (which ignores those
@@ -1334,6 +1428,7 @@ src/voicedm/
   expressions.py           actions such as *laughs* to Chatterbox sound tags
   sound_tags.py            the instruction asking for sound tags, and their cleaning
   silence.py               the silence timer and the message it sends
+  photos.py                photos sent in a call: described by a model that can see
   storage.py               SQLite access and migrations
   memory.py                prompt layout, summary folding
   upstream.py              Ollama and Chatterbox listing, health, warm-up
@@ -1450,8 +1545,8 @@ service to a faster host; only the URLs change.
   the Chatterbox service (WAV parsing, errors, timeouts) against a fake HTTP server, the
   API routes with fake upstreams.
 - **Pipeline:** a Pipecat pipeline test with fake STT/LLM/TTS services to check turn
-  persistence and interruption handling, by speech and by typed messages, and speech
-  without words (asks nothing, lets a cut-off reply go on, waits for late words).
+  persistence and interruption handling, by speech, by typed messages and by photos'
+  descriptions, and speech without words (asks nothing, lets a cut-off reply go on, waits for late words).
 - **End to end (manual, recorded in the PR):** a call from a desktop browser and from a
   phone; time from end of speech to first audio, from the metrics log; barge-in;
   changing voice and model mid-call; a cold start of both upstreams.

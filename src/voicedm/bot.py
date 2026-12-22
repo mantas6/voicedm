@@ -63,7 +63,7 @@ from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOpt
 from voicedm.replies import context_aggregators, continued, resume_point
 from voicedm.silence import SilenceTimer, effective_silence_message
 from voicedm.sound_tags import spoken_system_prompt
-from voicedm.storage import SILENCE, Storage
+from voicedm.storage import PHOTO, SILENCE, Storage
 from voicedm.stt import (
     PARAKEET_SIZES,
     SAMPLE_RATE,
@@ -246,7 +246,9 @@ class TurnRecorder:
     after each message is saved, so the page can show the session's new title.
 
     ``add_user_turn`` puts a user message into the call that is not the user's words
-    (a silence); those, spoken or typed, come as transcriptions.
+    (a silence); those, spoken or typed, come as transcriptions. So does the
+    description of a photo: ``expect`` names text that is on its way, and the user
+    message that holds it is stored as of its kind.
 
     After ``resume`` (a reply cut off by speech without words goes on), the next reply
     is the rest of the last one: it joins that stored message, which counts as
@@ -275,6 +277,8 @@ class TurnRecorder:
         self._last: tuple[int, str, str] | None = None
         # The stored reply that the next one goes on with: (id, content).
         self._resuming: tuple[int, str] | None = None
+        # Text on its way into the call as a user turn of another kind: (text, kind).
+        self._expected: list[tuple[str, str]] = []
 
     def attach(self, aggregators: LLMContextAggregatorPair) -> None:
         user, assistant = aggregators.user(), aggregators.assistant()
@@ -282,7 +286,7 @@ class TurnRecorder:
 
         @user.event_handler("on_user_turn_message_added")
         async def on_user_turn(aggregator, message: UserTurnMessageAddedMessage) -> None:
-            await self._save("user", message.content)
+            await self._save("user", message.content, kind=self._kind_of(message.content))
 
         @assistant.event_handler("on_assistant_turn_started")
         async def on_assistant_started(aggregator) -> None:
@@ -299,6 +303,20 @@ class TurnRecorder:
                 await self._save("assistant", message.content, model, message.interrupted)
             if self._after_reply:
                 self._after_reply()
+
+    def expect(self, text: str, kind: str) -> None:
+        """``text`` is on its way as (part of) a user turn: the message it ends up in
+        is of ``kind``."""
+        self._expected.append((" ".join(text.split()), kind))
+
+    def _kind_of(self, content: str) -> str | None:
+        """The kind of a user message: that of the text expected in it, if any (taken
+        off the list), else none."""
+        content = " ".join(content.split())
+        found = [(text, kind) for text, kind in self._expected if text in content]
+        for entry in found:
+            self._expected.remove(entry)
+        return found[0][1] if found else None
 
     async def resume(self) -> None:
         """The next reply goes on with the last one, if that was a reply: it was cut
@@ -921,12 +939,15 @@ class Bot:
                 memory.request_fold()
             send({"type": "notice", "key": "context", "message": message})
 
-        async def type_text(text: str) -> None:
-            logger.info(f"Call {pc_id}: a typed message of {len(text)} characters")
+        async def type_text(text: str, kind: str | None = None) -> None:
+            what = "a photo's description" if kind == PHOTO else "a typed message"
+            logger.info(f"Call {pc_id}: {what} of {len(text)} characters")
+            if kind:
+                recorder.expect(text, kind)
             await typed.send(text)
 
         # Settings changed while the pipeline was being set up are applied now.
-        await call.attach(update_settings, end_call, type_text)
+        await call.attach(update_settings, end_call, type_text, silence.describing)
 
         connected = asyncio.Event()
 
