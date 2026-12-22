@@ -120,6 +120,8 @@ async def test_a_reply_cut_off_by_speech_without_words_goes_on(store):
         ("user", "Thanks", None, False),
         ("assistant", "You're welcome.", "model-a", False),
     ]
+    # Stored as the context holds it, for the next call to start from.
+    assert messages[1]["context_text"] == third["messages"][n]["content"]
 
 
 async def test_a_reply_that_goes_on_stays_cut_off_when_the_client_leaves(store):
@@ -144,6 +146,7 @@ async def test_a_reply_that_goes_on_stays_cut_off_when_the_client_leaves(store):
         ("user", "Tell me a story", None, False),
         ("assistant", "Well. The first sentence. The second sentence.", "model-a", True),
     ]
+    assert messages[1]["context_text"] == SPOKEN_TEXT
 
 
 async def test_a_reply_cut_off_before_anything_was_spoken_is_asked_for_again(store):
@@ -220,6 +223,7 @@ async def test_a_reply_that_goes_on_can_be_cut_off_again(store):
         ("assistant", "Well. The third sentence.", "model-a", True),
         ("user", "Stop", None, False),
     ]
+    assert messages[1]["context_text"] == "Well.\n\nThe third sentence."
 
 
 async def test_a_model_that_starts_the_reply_over_replaces_it(store):
@@ -241,6 +245,7 @@ async def test_a_model_that_starts_the_reply_over_replaces_it(store):
     n = len(call.ollama.requests[0]["messages"])
     assert third["messages"][n] == {"role": "assistant", "content": "".join(again)}
     assert messages[1]["content"] == "Well. The first sentence. The second sentence. The end."
+    assert messages[1]["context_text"] == "".join(again)
     assert not messages[1]["interrupted"]
 
 

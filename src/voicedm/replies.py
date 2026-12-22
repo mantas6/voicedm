@@ -27,6 +27,10 @@ Once the client has hung up or gone away, the output transport has nowhere to pl
 the reply, so it lets the rest of it through at once, as if played. None of that was
 heard: a reply that ends after the client is gone counts as cut off where the client
 left (``connected``).
+
+The text the context holds of each reply when its turn ends (``kept_text``) is stored
+with the message, so that the next call on the session starts from the same text and
+Ollama's cache holds across calls too (see ``memory.build_context``).
 """
 
 from __future__ import annotations
@@ -106,6 +110,9 @@ class WrittenReplyAggregator(LLMAssistantAggregator):
 
     ``connected`` says whether the client is still there to hear the reply; text
     released after it has gone is not kept, and the reply counts as interrupted.
+
+    ``kept_text`` is the text of the last reply kept, as the context held it then: the
+    whole message, also when the reply went on from an earlier one.
     """
 
     def __init__(
@@ -122,6 +129,7 @@ class WrittenReplyAggregator(LLMAssistantAggregator):
         # The last reply kept, and the whitespace the model wrote after it.
         self._kept: dict | None = None
         self._space = ""
+        self.kept_text = ""
 
     async def _handle_llm_end(self, frame: LLMFullResponseEndFrame) -> None:
         # The reply has been played to its end.
@@ -168,6 +176,7 @@ class WrittenReplyAggregator(LLMAssistantAggregator):
         rest = written[len(aggregation) :] if written.startswith(aggregation) else ""
         self._kept = message
         self._space = rest[: len(rest) - len(rest.lstrip())]
+        self.kept_text = message["content"]
 
     def resume(self) -> None:
         """Ready the context for the cut-off reply to go on, if it ends with that reply:

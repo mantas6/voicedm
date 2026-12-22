@@ -467,7 +467,8 @@ text). What happens next (`unheard.py`):
   What the voice then speaks joins the same message: in the context, as the model
   wrote it (the next request starts with the continuation request, its last message
   extended); in the database, the stored message is updated in place
-  (`Storage.update_message`) and is marked interrupted only if the rest is cut off
+  (`Storage.update_message`, with the whole message as the context holds it for the
+  next call) and is marked interrupted only if the rest is cut off
   too; on the page, the reply's bubble opens again without its "interrupted" mark.
   A model can start the reply over instead of continuing it; if the continuation
   repeats the first 40 letters of what was spoken, it takes the place of the old text
@@ -788,8 +789,9 @@ messages (
   model       TEXT,              -- model that produced an assistant message
   interrupted INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL,
-  kind        TEXT               -- 'silence': stood for the user saying nothing;
+  kind        TEXT,              -- 'silence': stood for the user saying nothing;
                                  -- 'photo': holds a photo's description; else NULL
+  context_text TEXT              -- what the call's context held, if not content; else NULL
 )
 
 photo_settings (                 -- the photo model, for every session; one row
@@ -828,8 +830,19 @@ prompts (                        -- saved system prompts, never pruned
   seconds for a long reply on a slow server). So the aggregator matches the spoken text
   against the model's text, ignoring whitespace, and keeps the matching start of the
   model's text: all of it for a reply played to the end, the played sentences for an
-  interrupted one. The database still stores the spoken text; a new call reads the
-  whole conversation from the start anyway.
+  interrupted one.
+- Each message is stored twice over where the two differ: `content` is the text shown,
+  with runs of whitespace made one space (the page, the session title, the history and
+  the summary's transcript use it); `context_text` is the text the call's context held
+  for it, which the next call starts from (see Memory). For a reply that is the
+  model's own text as far as it was heard (`WrittenReplyAggregator.kept_text`), for
+  speech the user aggregator's text (the speech recogniser's pieces joined with
+  spaces, each with its own leading space), for a typed message or a photo's
+  description the text as sent. A
+  reply that goes on after it was cut off, or is started over, is stored in its final
+  form in both. `context_text` is null when it is the same as `content`, and for
+  messages stored before it was kept, which fall back to `content`. The API returns it
+  with the messages; the page does not use it.
 - Each assistant message stores the model that was set when its reply started.
 - A session has no stored title. Its title is its most recent message, from the user or
   the bot, cut to about 60 characters at a word; it is worked out each time sessions are
@@ -961,9 +974,24 @@ prompt, so the prompt layout is designed to keep that start stable:
 - Changing the system prompt or model also invalidates the cache. That is expected and
   only costs the next turn.
 - A new call starts from the summary and the messages after `summary_upto`
-  (`memory.build_context`); after a fold the live context is the same as what a new
-  call would start from (apart from whitespace: the call keeps each reply as the
-  model wrote it, the database as it was spoken).
+  (`memory.build_context`), each as the last call's context held it (`context_text`),
+  so its first request starts exactly as the last call's last request did, followed
+  by the reply to it as far as it was heard, and Ollama reads only the new turn
+  (as long as it still has the model and the conversation cached: see Keeping models
+  loaded). After a fold the live context is the same as what a new call would start
+  from. Before that text was kept, a new call started from the stored text with its
+  whitespace tidied, so its prompt differed from the cache at the first paragraph
+  break in a reply (or speech in several pieces, or a typed line break), and Ollama
+  read everything from there again: in a measured call of four turns on a small model
+  on CPU, the first request of the next call took 17.4 s to read its prompt
+  (`prompt_eval_duration`) where the last request of the call before had taken 0.7 s.
+  With it, the same scenario took 2.1 s: only the last reply and the new turn, as
+  between two turns of a call (that model reasons, and Ollama's cache holds the
+  reasoning in front of the reply). On a model asked not to reason, the first request
+  of the next call took about 0.5 s, as any turn in the call did, also after a reply
+  that was interrupted, cut off by the hang-up or answered a silence, and after a
+  fold. Messages stored before that have only the tidied text: the first call after
+  the change reads them again once, and later calls start from that same text.
 
 `GET /api/sessions/{id}` returns `summary` and `summary_upto`; the page shows the
 summary as a collapsed "Earlier conversation summary" block above the history. During

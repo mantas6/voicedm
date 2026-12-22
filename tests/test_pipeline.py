@@ -366,11 +366,14 @@ class Call:
         await self.memory.close()
         await self.http.aclose()
 
-    async def say(self, text: str) -> None:
-        """A user turn: speech starts, is transcribed, and stops."""
+    async def say(self, text: str, *more: str) -> None:
+        """A user turn: speech starts, is transcribed (in pieces, with ``more``), and
+        stops."""
         await self.worker.queue_frame(VADUserStartedSpeakingFrame())
         await asyncio.sleep(0.05)
-        await self.worker.queue_frame(TranscriptionFrame(text, "user", "2026-01-01T00:00:00Z"))
+        for piece in (text, *more):
+            frame = TranscriptionFrame(piece, "user", "2026-01-01T00:00:00Z")
+            await self.worker.queue_frame(frame)
         await self.worker.queue_frame(VADUserStoppedSpeakingFrame())
         await self.worker.queue_frame(SegmentTranscribedFrame())
 
@@ -606,6 +609,132 @@ async def test_hang_up_with_the_whole_reply_queued_saves_the_spoken_part(store):
         ("user", "Tell me a story", None, False),
         ("assistant", "The first sentence.", "model-a", True),
     ]
+
+
+# -- the next call on the session --
+
+
+def ended_with(request: dict, reply: str | None = None) -> list[dict]:
+    """The messages a call's context held after ``request`` and its ``reply``."""
+    kept = [{"role": "assistant", "content": reply}] if reply else []
+    return [*request["messages"], *kept]
+
+
+async def next_call(store: Storage, session: dict, say: str = "Go on") -> dict:
+    """A new call on ``session`` with one user turn: its first request."""
+    history = await store.messages(session["id"])
+    async with Call(store, session, history, [["Fine."]]) as call:
+        await call.say(say)
+        await call.wait_for_messages(len(history) + 2)
+    return call.ollama.requests[0]
+
+
+async def test_the_next_call_starts_with_the_text_the_last_call_ended_with(store):
+    session = await store.create_session("model-a", "Alpha.wav", "Be brief.")
+    # The speech recogniser gives a long utterance in pieces, each with a space in
+    # front; the model writes paragraphs and quotes.
+    first_reply = ["*Nods.*", "\n\nThe keeper", ' said, "Come in."', "\n\nThe end."]
+    second_reply = ["Biscuit\nbarks.", '\n\n"Quiet!"', " he says."]
+    async with Call(store, session, [], [first_reply, second_reply]) as call:
+        await call.say(" The keeper has a dog.", " It is called Biscuit.")
+        await call.wait_for_messages(2)
+        await call.type("Lovely.  Now,\nwhat does it do?")
+        messages = await call.wait_for_messages(4)
+    last = call.ollama.requests[-1]
+    assert last["messages"][1] == {"role": "assistant", "content": "".join(first_reply)}
+    # The history shows each message with its spacing tidied.
+    assert [m["content"] for m in messages] == [
+        "The keeper has a dog. It is called Biscuit.",
+        '*Nods.* The keeper said, "Come in." The end.',
+        "Lovely. Now, what does it do?",
+        'Biscuit barks. "Quiet!" he says.',
+    ]
+    first = await next_call(store, session)
+    assert first["system"] == last["system"]
+    assert first["messages"] == [
+        *ended_with(last, "".join(second_reply)),
+        {"role": "user", "content": "Go on"},
+    ]
+
+
+async def test_after_an_interruption_and_a_hang_up_the_next_call_goes_on_from_there(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    hold = asyncio.Event()  # never set
+    replies = [[*WRITTEN_REPLY, hold, " third."], [hold]]
+    async with Call(store, session, [], replies) as call:
+        await call.say("Tell me a story")
+
+        async def speaking() -> bool:
+            return bool(call.tts_requests)
+
+        await eventually(speaking)
+        await asyncio.sleep(3.5 * SENTENCE_SECONDS)  # three sentences have been played
+        await call.say("Stop, something else")
+        messages = await call.wait_for_messages(3)
+
+        async def asked() -> bool:
+            return len(call.ollama.requests) == 2
+
+        await eventually(asked)
+    # Hung up before any of the answer to "Stop" was heard.
+    last = call.ollama.requests[-1]
+    assert last["messages"][1] == {"role": "assistant", "content": WRITTEN_TEXT}
+    assert messages[1]["interrupted"]
+    first = await next_call(store, session)
+    assert first["messages"] == [*ended_with(last), {"role": "user", "content": "Go on"}]
+
+
+@pytest.mark.parametrize("gone", [False, True])
+async def test_after_a_hang_up_mid_reply_the_next_call_has_it_as_far_as_it_was_heard(store, gone):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    hold = asyncio.Event()  # never set
+    # Stalled in its fourth sentence, or written to the end and waiting to be played.
+    reply = [*WRITTEN_REPLY, " third."] if gone else [*WRITTEN_REPLY, hold, " third."]
+    async with Call(store, session, [], [reply]) as call:
+        await call.say("Tell me a story")
+
+        async def speaking() -> bool:
+            return bool(call.tts_requests)
+
+        await eventually(speaking)
+        await asyncio.sleep(3.5 * SENTENCE_SECONDS)  # three sentences have been played
+        if gone:
+            call.output.gone = True  # hung up: the rest goes through unheard
+            await call.wait_for_messages(2)
+    last = call.ollama.requests[-1]
+    messages = await store.messages(session["id"])
+    assert messages[1]["interrupted"]
+    first = await next_call(store, session)
+    assert first["messages"] == [
+        *ended_with(last, WRITTEN_TEXT),
+        {"role": "user", "content": "Go on"},
+    ]
+
+
+async def test_after_a_fold_the_next_call_starts_as_the_last_one_went_on(store):
+    session = await store.create_session("model-a", "Alpha.wav", "Be brief.")
+    sid = session["id"]
+    summarise = Summariser()
+    replies = [[FIRST[1]], ["Answer two,\n\nwith", " some more words."], ["Three."]]
+    async with Call(store, session, [], replies, summarise=summarise, budget=200) as call:
+        await call.say(FIRST[0])
+        await call.wait_for_messages(2)
+        await call.say(SECOND[0])
+        await call.wait_for_messages(4)
+
+        async def folded() -> bool:
+            return await stored_summary(store, sid) == "S1"
+
+        await eventually(folded)
+        await call.memory.wait()
+        await call.say("Third?")
+        await call.wait_for_messages(6)
+    last = call.ollama.requests[-1]
+    assert last["system"].endswith("\nS1")
+    session = await store.get_session(sid)
+    first = await next_call(store, session)
+    assert first["system"] == last["system"]
+    assert first["messages"] == [*ended_with(last, "Three."), {"role": "user", "content": "Go on"}]
 
 
 # -- typed messages --

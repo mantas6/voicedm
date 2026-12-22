@@ -111,16 +111,26 @@ def recent_messages(session: dict, messages: list[dict]) -> list[dict]:
     ]
 
 
+def context_text(message: dict) -> str:
+    """The text a call's context held for a stored message: as the model wrote a reply
+    and as the speech recogniser gave speech, where that is not the text shown; else
+    (and for messages stored before that was kept) the text shown."""
+    return message.get("context_text") or message["content"]
+
+
 def build_context(session: dict, messages: list[dict]) -> list[dict[str, str]]:
     """The chat messages a call on ``session`` starts from: those after the summary.
 
     The system prompt and the summary are not part of them: they make up the LLM
-    service's system instruction (see ``MemoryLLMService``). An interrupted reply is
-    replayed as far as it was spoken, which is all that is stored of it. A tail over
-    the budget is folded by the call's ``CallMemory`` once the call has connected.
+    service's system instruction (see ``MemoryLLMService``). Each message is the text
+    the last call's context held for it (``context_text``), so that the new call's
+    first request starts exactly as that call's last one did and Ollama reads only
+    the new turn. An interrupted reply is replayed as far as it was spoken, which is
+    all that is stored of it. A tail over the budget is folded by the call's
+    ``CallMemory`` once the call has connected.
     """
     return [
-        {"role": m["role"], "content": m["content"]} for m in recent_messages(session, messages)
+        {"role": m["role"], "content": context_text(m)} for m in recent_messages(session, messages)
     ]
 
 
@@ -231,9 +241,10 @@ def live_prefix(live: list, folded: list[dict]) -> int | None:
     """How many leading messages of the live context hold the stored ``folded`` ones.
 
     Live messages that are never stored (empty ones, or the prompts Pipecat adds for
-    an empty user turn) go along with the stored ones around them. The live context
-    keeps the transcript's raw whitespace, which the stored copy has tidied. None if
-    the live context does not start with ``folded``.
+    an empty user turn) go along with the stored ones around them. Each is compared
+    with the stored text the context held for it, with whitespace tidied on both
+    sides (older messages have only the tidied text). None if the live context does
+    not start with ``folded``.
     """
 
     def stored_kind(message: Any) -> bool:
@@ -250,9 +261,8 @@ def live_prefix(live: list, folded: list[dict]) -> int | None:
         if i == len(live):
             return None
         message = live[i]
-        if (
-            message["role"] != stored["role"]
-            or _normalised(message["content"]) != stored["content"]
+        if message["role"] != stored["role"] or _normalised(message["content"]) != _normalised(
+            context_text(stored)
         ):
             return None
         i += 1

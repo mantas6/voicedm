@@ -29,6 +29,7 @@ def test_fresh_database_gets_the_schema(tmp_path):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     assert columns == {
         "id", "session_id", "role", "content", "model", "interrupted", "kind", "created_at",
+        "context_text",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
     assert columns == {"id", "name", "text", "created_at", "updated_at"}
@@ -129,6 +130,47 @@ async def test_a_reply_that_went_on_is_updated_in_place(store):
     stored = await store.get_session(sid)
     assert stored["title"] == "Once upon a time. The end."
     assert stored["updated_at"] >= before
+
+
+async def test_a_message_keeps_the_text_the_context_held_where_it_differs(store):
+    session = await store.create_session("m1", "v.wav", "")
+    sid = session["id"]
+    await store.add_message(sid, "user", "Hi there.", context_text=" Hi  there.")
+    await store.add_message(sid, "assistant", "Same.", model="m1", context_text="Same.")
+    await store.add_message(sid, "user", "Older.")
+    cut = await store.add_message(
+        sid, "assistant", "Once upon", model="m1", interrupted=True, context_text="Once\nupon"
+    )
+    messages = await store.messages(sid)
+    assert [m["context_text"] for m in messages] == [" Hi  there.", None, None, "Once\nupon"]
+    await store.update_message(
+        cut["id"], "Once upon a time.", interrupted=False, context_text="Once\nupon a time."
+    )
+    assert (await store.messages(sid))[-1]["context_text"] == "Once\nupon a time."
+    await store.update_message(cut["id"], "The end.", interrupted=False, context_text="The end.")
+    assert (await store.messages(sid))[-1]["context_text"] is None
+
+
+def test_messages_from_before_have_no_context_text(tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    added = next(i for i, m in enumerate(MIGRATIONS) if "context_text" in m)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:added])
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn)
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, voice, system_prompt)"
+        " VALUES ('t', 't', 'm', 'v', 'p')"
+    )
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, created_at)"
+        " VALUES (1, 'assistant', 'Hello there.', 't')"
+    )
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS)
+    assert migrate(conn) == len(MIGRATIONS)
+    assert conn.execute("SELECT content, context_text FROM messages").fetchall() == [
+        ("Hello there.", None)
+    ]
+    conn.close()
 
 
 async def test_the_last_message_is_the_title(store):

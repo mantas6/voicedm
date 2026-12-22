@@ -25,7 +25,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.workers.runner import WorkerRunner
-from test_pipeline import Call, eventually
+from test_pipeline import Call, ended_with, eventually, next_call
 
 from voicedm import app as app_module
 from voicedm import bot as bot_module
@@ -744,6 +744,22 @@ async def test_an_own_message_is_what_the_model_gets_and_what_is_kept(store):
     ]
     (listed,) = await store.list_sessions()
     assert (listed["title"], listed["message_count"]) == ("The end.", 6)
+
+
+async def test_after_a_silence_the_next_call_starts_with_the_text_the_last_one_ended_with(store):
+    session = await store.create_session("model-a", "Alpha.wav", "Be brief.")
+    replies = [["Hello.\n\nHow are", " you?"], ["Still\nthere?"]]
+    async with SilentCall(store, session, [], replies, silence=0.3, limit=1) as call:
+        await call.say("Hi.")
+        messages = await call.wait_for_messages(4)
+    assert messages[2]["kind"] == SILENCE
+    last = call.ollama.requests[-1]
+    assert last["messages"][-1] == {"role": "user", "content": DEFAULT_SILENCE_MESSAGE}
+    first = await next_call(store, session)
+    assert first["messages"] == [
+        *ended_with(last, "Still\nthere?"),
+        {"role": "user", "content": "Go on"},
+    ]
 
 
 def test_the_page_offers_exactly_the_allowed_times():

@@ -139,6 +139,22 @@ def test_build_context_starts_after_the_summary():
     ]
 
 
+def test_build_context_takes_the_text_the_context_held_where_it_was_kept():
+    history = [
+        {"id": 1, "role": "user", "content": "Hi there.", "context_text": " Hi  there."},
+        {"id": 2, "role": "assistant", "content": "Well. Yes.", "context_text": "Well.\n\nYes."},
+        # Stored before that text was kept, or the same as shown.
+        {"id": 3, "role": "user", "content": "And?"},
+        {"id": 4, "role": "assistant", "content": "Done.", "context_text": None},
+    ]
+    assert build_context({"summary_upto": None}, history) == [
+        {"role": "user", "content": " Hi  there."},
+        {"role": "assistant", "content": "Well.\n\nYes."},
+        {"role": "user", "content": "And?"},
+        {"role": "assistant", "content": "Done."},
+    ]
+
+
 def test_summary_goes_after_the_system_prompt():
     assert summary_instruction("  ") == ""
     llm = MemoryLLMService(
@@ -189,6 +205,10 @@ def test_live_prefix_matches_raw_whitespace_and_skips_unstored_messages():
     assert live_prefix(live, folded[:1]) == 1
     assert live_prefix(live[:1], folded) is None
     assert live_prefix(live[2:], folded) is None
+    # Compared with the text the context held, where it was kept: the model wrote no
+    # space after the quote mark that the spoken sentences put there.
+    stored = {"role": "assistant", "content": 'He said. "Go!"', "context_text": 'He said."Go!"'}
+    assert live_prefix([{"role": "assistant", "content": 'He said."Go!"'}], [stored]) == 1
 
 
 def test_apply_fold_keeps_messages_added_since():

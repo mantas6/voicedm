@@ -177,6 +177,12 @@ MIGRATIONS: list[str] = [
     );
     INSERT INTO photo_settings (id) VALUES (1);
     """,
+    # The text a call's context held for a message, where it is not the text shown: a
+    # reply as the model wrote it, speech as the speech recogniser gave it (see
+    # ``memory.build_context``). Null when it is the same, and for older messages.
+    """
+    ALTER TABLE messages ADD COLUMN context_text TEXT;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -246,6 +252,11 @@ def auto_title(text: str) -> str:
     if len(text) <= TITLE_LENGTH:
         return text
     return text[: TITLE_LENGTH - 1].rsplit(" ", 1)[0].rstrip(",.;:") + "…"
+
+
+def other_text(context_text: str | None, content: str) -> str | None:
+    """What to store as a message's context text: None when it is its content."""
+    return None if context_text == content else context_text
 
 
 def session_from(row: sqlite3.Row) -> dict:
@@ -488,6 +499,7 @@ class Storage:
         model: str | None,
         interrupted: bool,
         kind: str | None,
+        context_text: str | None,
     ) -> dict:
         if role not in ("user", "assistant"):
             raise ValueError(f"invalid role {role!r}")
@@ -498,9 +510,18 @@ class Storage:
             self._conn.execute("BEGIN")
             cursor = self._conn.execute(
                 "INSERT INTO messages"
-                " (session_id, role, content, model, interrupted, kind, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (session_id, role, content, model, int(interrupted), kind, stamp),
+                " (session_id, role, content, model, interrupted, kind, created_at,"
+                " context_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    role,
+                    content,
+                    model,
+                    int(interrupted),
+                    kind,
+                    stamp,
+                    other_text(context_text, content),
+                ),
             )
             self._conn.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?", (stamp, session_id)
@@ -537,24 +558,36 @@ class Storage:
         model: str | None = None,
         interrupted: bool = False,
         kind: str | None = None,
+        context_text: str | None = None,
     ) -> dict:
         """Append a message and mark the session as used; it is now the session's
-        title, unless it is a silence (``kind``, one of ``MESSAGE_KINDS``)."""
+        title, unless it is a silence (``kind``, one of ``MESSAGE_KINDS``).
+        ``context_text`` is the text the call's context holds for it, if not
+        ``content``."""
         return await self._run(
-            self._add_message, session_id, role, content, model, interrupted, kind
+            self._add_message, session_id, role, content, model, interrupted, kind, context_text
         )
 
-    async def update_message(self, message_id: int, content: str, *, interrupted: bool) -> None:
-        """Change a message's text and whether it was interrupted (a reply that went
-        on after it was cut off), and mark its session as used."""
+    async def update_message(
+        self,
+        message_id: int,
+        content: str,
+        *,
+        interrupted: bool,
+        context_text: str | None = None,
+    ) -> None:
+        """Change a message's text (and the text the call's context holds for it, if
+        not ``content``) and whether it was interrupted (a reply that went on after it
+        was cut off), and mark its session as used."""
 
         def update() -> None:
             stamp = now()
             with self._conn:
                 self._conn.execute("BEGIN")
                 self._conn.execute(
-                    "UPDATE messages SET content = ?, interrupted = ? WHERE id = ?",
-                    (content, int(interrupted), message_id),
+                    "UPDATE messages SET content = ?, interrupted = ?, context_text = ?"
+                    " WHERE id = ?",
+                    (content, int(interrupted), other_text(context_text, content), message_id),
                 )
                 self._conn.execute(
                     "UPDATE sessions SET updated_at = ? WHERE id ="

@@ -253,6 +253,12 @@ class TurnRecorder:
     After ``resume`` (a reply cut off by speech without words goes on), the next reply
     is the rest of the last one: it joins that stored message, which counts as
     interrupted only if the rest is interrupted too.
+
+    Each message is shown with its whitespace tidied, and stored also with the text
+    the call's context holds for it: the user's words as the user aggregator wrote
+    them, a reply as the assistant aggregator kept it (``kept_text``, the whole
+    message when it went on). The next call starts from that text (see
+    ``memory.build_context``).
     """
 
     def __init__(
@@ -296,11 +302,15 @@ class TurnRecorder:
         @assistant.event_handler("on_assistant_turn_stopped")
         async def on_assistant_turn(aggregator, message: AssistantTurnStoppedMessage) -> None:
             model = self._reply_model or self._llm_model()
+            # The whole reply as the context holds it, taken before anything is awaited.
+            context = getattr(aggregator, "kept_text", "") or message.content
             resuming, self._resuming = self._resuming, None
             if resuming:
-                await self._save_rest(resuming, message.content, message.interrupted)
+                await self._save_rest(resuming, message.content, message.interrupted, context)
             else:
-                await self._save("assistant", message.content, model, message.interrupted)
+                await self._save(
+                    "assistant", message.content, model, message.interrupted, context=context
+                )
             if self._after_reply:
                 self._after_reply()
 
@@ -348,8 +358,11 @@ class TurnRecorder:
         model: str | None = None,
         interrupted: bool = False,
         kind: str | None = None,
+        context: str | None = None,
     ) -> None:
-        # The aggregators join transcript segments and sentences with runs of spaces.
+        # The context holds ``context`` (by default the text as it came); the
+        # aggregators join transcript segments and sentences with runs of spaces.
+        context = content if context is None else context
         content = " ".join(content.split())
         async with self._lock:
             # A reply interrupted before any of it was spoken leaves nothing to keep.
@@ -357,7 +370,13 @@ class TurnRecorder:
                 return
             try:
                 saved = await self.store.add_message(
-                    self.session_id, role, content, model=model, interrupted=interrupted, kind=kind
+                    self.session_id,
+                    role,
+                    content,
+                    model=model,
+                    interrupted=interrupted,
+                    kind=kind,
+                    context_text=context,
                 )
             except Exception:
                 # The call goes on; the page is told the history has a gap.
@@ -369,9 +388,12 @@ class TurnRecorder:
             if self._on_saved:
                 self._on_saved()
 
-    async def _save_rest(self, resuming: tuple[int, str], rest: str, interrupted: bool) -> None:
+    async def _save_rest(
+        self, resuming: tuple[int, str], rest: str, interrupted: bool, context: str | None = None
+    ) -> None:
         """Join the rest of a cut-off reply to the stored message (or put it in its
-        place, if the model started the reply over)."""
+        place, if the model started the reply over); ``context`` is the whole message
+        as the context now holds it."""
         rest = " ".join(rest.split())
         # Cut off again before any of it was spoken: the message stays as it was.
         if not rest:
@@ -380,7 +402,9 @@ class TurnRecorder:
         content = " ".join(continued(resume_point(before) + " ", rest).split())
         async with self._lock:
             try:
-                await self.store.update_message(message_id, content, interrupted=interrupted)
+                await self.store.update_message(
+                    message_id, content, interrupted=interrupted, context_text=context
+                )
             except Exception:
                 logger.exception(f"Session {self.session_id}: could not save a reply's rest")
                 if self._on_save_error:
