@@ -222,3 +222,51 @@ def test_the_photo_model_keep_alive_is_offered_as_the_server_takes_it():
     values = [int(v) for v in re.findall(r'<option value="(-?\d+)"', field)]
     assert values == list(PHOTO_KEEP_ALIVES)
     assert re.search(r'<option value="300"[^>]*>5 minutes<', field)
+
+
+# -- a photo in the transcript: one small item; its description in a dialog
+
+
+def test_a_photo_in_the_transcript_is_a_button_without_its_description():
+    with client() as c:
+        script = c.get("/app.js").text
+    node = function_body(script, "photoNode")
+    assert 'el("button", "photo-item")' in node and 'button.type = "button"' in node
+    assert "openPhotoDialog(item)" in node
+    # The description is kept on the item for the dialog, never written into it.
+    assert not re.search(r"el\([^)]*description", node)
+    assert "textContent" not in node
+    state_ = function_body(script, "setPhotoState")
+    assert '"Photo: read the description"' in state_ and '"Looking at the photo…"' in state_
+    assert "item.dataset.description = text" in state_
+    assert 'button.disabled = kind !== "described"' in state_
+    # A failure keeps its reason in sight.
+    assert 'el("p", "photo-reason", text)' in state_
+    described = function_body(script, "showDescribed")
+    assert 'setPhotoState(node, "described", description)' in described
+    assert "textContent = description" not in described
+
+
+def test_the_photo_dialog_shows_the_picture_if_kept_and_the_description():
+    with client() as c:
+        page = c.get("/").text
+        script = c.get("/app.js").text
+    dialog = page.split('<dialog id="photo-dialog"', 1)[1].split("</dialog>", 1)[0]
+    for part in ('id="close-photo"', 'id="photo-dialog-image"', 'id="photo-dialog-text"'):
+        assert part in dialog
+    opened = function_body(script, "openPhotoDialog")
+    assert "els.photoDialogText.textContent = description" in opened
+    assert "els.photoDialogImage.hidden = !thumb" in opened
+    assert "els.photoDialogNote.hidden = Boolean(thumb)" in opened
+    assert "els.photoDialog.showModal()" in opened
+    # Close, and a press on the backdrop (Escape is the dialog's own).
+    assert 'els.closePhoto.addEventListener("click", () => els.photoDialog.close())' in script
+    assert "photoPressedOutside && event.target === els.photoDialog" in script
+
+
+def test_a_photo_taken_while_the_bot_speaks_leaves_its_reply_going():
+    """The call interrupts the reply only when the description arrives."""
+    with client() as c:
+        script = c.get("/app.js").text
+    assert "finishBotReply" not in function_body(script, "sendPhoto")
+    assert "if (live.bot) finishBotReply(false);" in function_body(script, "addPhotoText")

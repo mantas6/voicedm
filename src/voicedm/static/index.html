@@ -460,6 +460,20 @@
         </footer>
       </div>
     </dialog>
+    <dialog id="photo-dialog" class="settings photo-dialog" aria-labelledby="photo-dialog-heading">
+      <div class="settings-frame">
+        <header class="settings-head">
+          <h2 id="photo-dialog-heading">Photo</h2>
+          <button id="close-photo" type="button" class="button">Close</button>
+        </header>
+        <div class="photo-dialog-body">
+          <img id="photo-dialog-image" class="photo-dialog-image" alt="The photo" hidden>
+          <p id="photo-dialog-note" class="photo-dialog-note" hidden>The picture is kept only
+            while the page is open; this is what the photo model saw in it.</p>
+          <p id="photo-dialog-text" class="photo-dialog-text"></p>
+        </div>
+      </div>
+    </dialog>
     <dialog id="take-over-dialog" class="settings take-over-dialog"
             aria-labelledby="take-over-heading" aria-describedby="take-over-text">
       <form method="dialog" class="settings-frame">

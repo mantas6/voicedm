@@ -1411,9 +1411,22 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
 - Photo: a button beside Type, there only during a call, opens the camera view (see
   The camera); there is no file picker. With no photo model chosen it says so in a
   notice whose link opens Settings at the choice. The shutter sends the photo; the
-  transcript shows it with "Looking at the photo…" until the description comes, then the description marked PHOTO (and the
-  reply follows), or "Not described:" and the reason. The preview stays for as long as
-  the page is open; a stored photo shows its description alone. The Model tab has a
+  transcript shows it as one small item, never the description itself: the picture's
+  thumbnail while the page still has it (a camera sign otherwise, as after a reload),
+  "Photo" and a short state. While it is looked at the state reads "Looking at the
+  photo…" and the item cannot be pressed; once described it reads "Read the
+  description" and the item is a button (named "Photo: read the description" for a
+  screen reader) that opens a dialog with the picture, larger, and the description
+  (the description alone, not the sentence the call wraps it in). Close, Escape and a
+  press beside the dialog close it, and the focus goes back to the item; on a phone it
+  is a sheet from the bottom that scrolls when the description is long. A stored photo
+  has no picture: the dialog then shows the description with a line saying the picture
+  is kept only while the page is open. A photo that could not be described stays an
+  item that cannot be pressed, with "Not described:" and the reason under it in the
+  transcript. A photo taken while the bot speaks leaves its reply going: the reply ends
+  when the description arrives, as one the user talks over, and the photo comes after
+  it. The title made from a photo is unchanged ("Photo: " and the start of the
+  description, cut to about 60 characters at a word as any title). The Model tab has a
   Photos section, for every session: the photo model (the models that can see, by
   server, or none), what that choice costs on the model server for the session shown,
   how long the photo model stays loaded, and the photo prompt with Reset.

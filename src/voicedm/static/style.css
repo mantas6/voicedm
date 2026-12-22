@@ -1208,36 +1208,171 @@ textarea {
 
 /* -- photos: the button beside Type, the photo in the transcript, its settings -- */
 
+/* A photo in the transcript: one small item in the user's bubble, pressed to read
+   the description; a thin edge and a chevron say it can be pressed. */
 .message.photo {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 0.3rem;
+  align-items: flex-end;
+  gap: 0.35rem;
+  padding: 0.35rem;
+  white-space: normal;
 }
 
-.photo-preview {
-  display: block;
-  max-width: min(12rem, 100%);
-  max-height: 12rem;
-  border-radius: 8px;
-  object-fit: contain;
+.photo-item {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 44px;
+  padding: 0.3rem 0.7rem 0.3rem 0.3rem;
+  border: 1px solid rgb(0 0 0 / 0.12);
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.55);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.photo-item::after {
+  content: "›";
+  margin-left: 0.2rem;
+  font-size: 1.2rem;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.photo-item:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.85);
+}
+
+.photo-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.photo-item:disabled {
+  cursor: default;
+}
+
+.photo-item:disabled::after {
+  content: none;
+}
+
+.photo-thumb,
+.photo-sign {
+  flex: none;
+  width: 3rem;
+  height: 3rem;
+  border-radius: 7px;
+}
+
+.photo-thumb {
+  object-fit: cover;
+  background: #fff;
+}
+
+.photo-sign {
+  display: grid;
+  place-items: center;
+  background: rgb(0 0 0 / 0.06);
+  color: var(--muted);
+}
+
+.photo-words {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
 }
 
 .photo-label {
-  font-size: 0.7rem;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+}
+
+.photo-state {
+  font-size: 0.8rem;
   color: var(--muted);
 }
 
-.message.photo.describing .body {
-  color: var(--muted);
+.message.photo.describing .photo-state {
   font-style: italic;
 }
 
-.message.photo.failed .body {
+@media (prefers-color-scheme: dark) {
+  .photo-item {
+    border-color: rgb(255 255 255 / 0.16);
+    background: rgb(255 255 255 / 0.06);
+  }
+
+  .photo-item:hover:not(:disabled) {
+    background: rgb(255 255 255 / 0.12);
+  }
+
+  .photo-sign {
+    background: rgb(255 255 255 / 0.08);
+  }
+}
+
+.photo-reason {
+  margin: 0 0.35rem 0.2rem;
   color: var(--danger);
+  line-height: 1.4;
+}
+
+/* The description of a photo: the picture, larger, above it while the page has it.
+   A sheet from the bottom on a phone, as the other dialogs; it scrolls when long. */
+.photo-dialog {
+  width: min(34rem, calc(100vw - 2rem));
+  height: fit-content;
+}
+
+.photo-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1rem;
+}
+
+.photo-dialog-image {
+  display: block;
+  max-width: 100%;
+  max-height: 50dvh;
+  margin: 0 auto;
+  border-radius: 10px;
+  object-fit: contain;
+}
+
+.photo-dialog-note {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.photo-dialog-text {
+  margin: 0;
+  font-size: 1.05rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .photo-dialog {
+    width: 100%;
+    height: fit-content;
+    max-height: calc(100dvh - env(safe-area-inset-top) - 2.5rem);
+    margin: auto 0 0;
+  }
+
+  .photo-dialog-body {
+    padding: 1rem calc(1rem + env(safe-area-inset-right))
+      calc(1rem + env(safe-area-inset-bottom)) calc(1rem + env(safe-area-inset-left));
+  }
+
+  .photo-dialog-image {
+    max-height: 40dvh;
+  }
 }
 
 .photo-settings {

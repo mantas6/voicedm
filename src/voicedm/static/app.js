@@ -87,6 +87,11 @@ const els = {
   sendMessage: $("send-message"),
   closeMessage: $("close-message"),
   sendPhoto: $("send-photo"),
+  photoDialog: $("photo-dialog"),
+  photoDialogImage: $("photo-dialog-image"),
+  photoDialogNote: $("photo-dialog-note"),
+  photoDialogText: $("photo-dialog-text"),
+  closePhoto: $("close-photo"),
   cameraDialog: $("camera-dialog"),
   cameraVideo: $("camera-video"),
   cameraNote: $("camera-note"),
@@ -2830,22 +2835,72 @@ function photoParts(text) {
   return parts;
 }
 
-// A photo in the transcript, on the user's side: its preview while the page has it,
-// "Photo" and the description, or while it is described "Looking at the photo…".
+// A photo in the transcript, on the user's side: one small item, the picture's
+// thumbnail while the page has it (else a camera sign) and "Photo". Its description
+// is not shown there: pressing the item opens it (`openPhotoDialog`). Being described
+// (`description` null), it says "Looking at the photo…" and cannot be pressed yet.
 function photoNode(description, preview = state.photoPreviews.get(description)) {
   const item = el("li", "message user photo");
+  const button = el("button", "photo-item");
+  button.type = "button";
+  button.setAttribute("aria-haspopup", "dialog");
   if (preview) {
-    const image = el("img", "photo-preview");
+    const image = el("img", "photo-thumb");
     image.src = preview;
     image.alt = "";
-    item.append(image);
+    button.append(image);
+  } else {
+    const sign = el("span", "photo-sign");
+    sign.setAttribute("aria-hidden", "true");
+    sign.innerHTML = PHOTO_SIGN;
+    button.append(sign);
   }
-  item.append(el("span", "photo-label", "Photo"), el("span", "body", description ?? ""));
-  if (description === null) {
-    item.classList.add("describing");
-    item.querySelector(".body").textContent = "Looking at the photo…";
-  }
+  const words = el("span", "photo-words");
+  words.append(el("span", "photo-label", "Photo"), el("span", "photo-state"));
+  button.append(words);
+  button.addEventListener("click", () => openPhotoDialog(item));
+  item.append(button);
+  if (description === null) setPhotoState(item, "describing");
+  else setPhotoState(item, "described", description);
   return item;
+}
+
+// A camera, drawn as on the Photo button, for a photo whose picture the page has not.
+const PHOTO_SIGN =
+  '<svg viewBox="0 0 24 24" width="22" height="22"><path d="M3 8.5A1.5 1.5 0 0 1 4.5 7H8l1.5-2.5h5L16 7h3.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="13" r="3.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
+
+// A photo item "describing", "described" (`text`: the description, kept on the item
+// for the dialog) or "failed" (`text`: why, shown in the transcript under it).
+function setPhotoState(item, kind, text = "") {
+  const button = item.querySelector(".photo-item");
+  item.classList.toggle("describing", kind === "describing");
+  item.classList.toggle("failed", kind === "failed");
+  item.querySelector(".photo-reason")?.remove();
+  button.disabled = kind !== "described";
+  const words = {
+    describing: ["Looking at the photo…", "Photo: being looked at"],
+    described: ["Read the description", "Photo: read the description"],
+    failed: ["Not described", "Photo: not described"],
+  }[kind];
+  item.querySelector(".photo-state").textContent = words[0];
+  button.setAttribute("aria-label", words[1]);
+  if (kind === "described") item.dataset.description = text;
+  if (kind === "failed") item.append(el("p", "photo-reason", text));
+}
+
+// The dialog of a described photo: the picture, larger, while the page has it, and
+// the description as the photo model wrote it.
+function openPhotoDialog(item) {
+  const description = item.dataset.description;
+  if (description === undefined) return;
+  const thumb = item.querySelector(".photo-thumb");
+  els.photoDialogImage.hidden = !thumb;
+  if (thumb) els.photoDialogImage.src = thumb.src;
+  else els.photoDialogImage.removeAttribute("src");
+  els.photoDialogNote.hidden = Boolean(thumb);
+  els.photoDialogText.textContent = description;
+  els.photoDialog.showModal();
+  els.photoDialog.querySelector(".photo-dialog-body").scrollTop = 0;
 }
 
 // A stored user message with a photo in it: the photo, and any words said with it.
@@ -2878,10 +2933,9 @@ function addPhotoText(description) {
 }
 
 function showDescribed(node, description) {
-  node.classList.remove("describing", "failed");
-  node.querySelector(".body").textContent = description;
-  const preview = node.querySelector(".photo-preview");
-  if (preview) state.photoPreviews.set(description, preview.src);
+  setPhotoState(node, "described", description);
+  const thumb = node.querySelector(".photo-thumb");
+  if (thumb) state.photoPreviews.set(description, thumb.src);
 }
 
 function renderPhotoControls() {
@@ -2941,7 +2995,8 @@ async function sendPhoto(blob) {
   const preview = URL.createObjectURL(blob);
   const node = photoNode(null, preview);
   removeEmptyHint();
-  if (state.live?.bot) finishBotReply(false);
+  // A reply being spoken goes on until the description reaches the call, which then
+  // interrupts it as words would (`addPhotoText`); its node keeps filling above this.
   if (state.live) state.live.user = null;
   els.transcript.append(node);
   scrollTranscript();
@@ -2965,9 +3020,8 @@ async function sendPhoto(blob) {
       node.dataset.sent = data.description;
     }
   } catch (err) {
-    node.classList.remove("describing");
-    node.classList.add("failed");
-    node.querySelector(".body").textContent = `Not described: ${err.message}`;
+    setPhotoState(node, "failed", `Not described: ${err.message}`);
+    if (els.transcript.lastElementChild === node) scrollTranscript();
     if (err.status === 409 && /No model is chosen/.test(err.message)) {
       state.photo = state.photo && { ...state.photo, model: null, server: null };
       pickPhoto();
@@ -3592,6 +3646,17 @@ els.settings.addEventListener("click", (event) => {
 });
 
 els.openMessage.addEventListener("click", openMessage);
+els.closePhoto.addEventListener("click", () => els.photoDialog.close());
+// A press on the backdrop lands on the dialog itself; one that starts inside (on the
+// text, selecting it) does not count.
+let photoPressedOutside = false;
+els.photoDialog.addEventListener("pointerdown", (event) => {
+  photoPressedOutside = event.target === els.photoDialog;
+});
+els.photoDialog.addEventListener("click", (event) => {
+  if (photoPressedOutside && event.target === els.photoDialog) els.photoDialog.close();
+  photoPressedOutside = false;
+});
 els.sendPhoto.addEventListener("click", pickPhoto);
 els.takePhoto.addEventListener("click", takePhoto);
 els.cameraVideo.addEventListener("loadedmetadata", () => {
