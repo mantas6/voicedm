@@ -167,16 +167,39 @@ body {
   flex: 1;
   min-width: 0;
   margin: 0;
-  padding: 0.35rem 0.5rem;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
   font-size: 1.05rem;
   font-weight: 600;
 }
 
-.title.untitled {
+/* The title is a button that renames the session, and looks like the heading. */
+.title-text {
+  display: block;
+  width: 100%;
+  padding: 0.35rem 0.5rem;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: text;
+}
+
+.title-text:hover {
+  background: rgba(127, 127, 127, 0.12);
+}
+
+.title-text.untitled {
   color: var(--muted);
+}
+
+.title .title-input {
+  min-height: 38px;
+  padding: 0.3rem 0.45rem;
+  font-weight: 600;
 }
 
 /* -- settings: a button in the top bar opens them as a panel over the chat -- */

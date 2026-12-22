@@ -27,7 +27,11 @@
                     stroke-linecap="round"/>
             </svg>
           </button>
-          <h1 id="title" class="title"></h1>
+          <h1 class="title">
+            <button id="title" type="button" class="title-text"></button>
+            <input id="title-input" class="title-input" type="text" maxlength="100"
+                   aria-label="Session name" autocomplete="off" hidden>
+          </h1>
           <button id="open-settings" type="button" class="settings-button"
                   aria-haspopup="dialog" aria-controls="settings" aria-label="Settings">
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
@@ -374,6 +378,15 @@
               <small id="compaction-prompt-state" class="default-text-state"></small>
             </div>
           </div>
+          <h3 class="wide memory-section">Sessions</h3>
+          <label class="wide check">
+            <input id="name-sessions" type="checkbox">
+            <span>Name sessions by themselves
+              <small>After a call, the session's model gives a session without a name a
+                short title, in the background and only while nothing else needs the
+                model. For every session; a name you typed is never replaced.</small>
+            </span>
+          </label>
           <h3 class="wide memory-section">Models in memory</h3>
           <div class="wide size-field">
             <div class="size-row">

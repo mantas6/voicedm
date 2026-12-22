@@ -11,6 +11,7 @@ const els = {
   sessions: $("sessions"),
   newSession: $("new-session"),
   title: $("title"),
+  titleInput: $("title-input"),
   settings: $("settings"),
   openSettings: $("open-settings"),
   closeSettings: $("close-settings"),
@@ -33,6 +34,7 @@ const els = {
   sttHint: $("stt-engine-hint"),
   silenceTimeout: $("silence-timeout"),
   unloadModels: $("unload-models"),
+  nameSessions: $("name-sessions"),
   unloadNote: $("unload-note"),
   compactNow: $("compact-now"),
   compactNote: $("compact-note"),
@@ -129,6 +131,9 @@ const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
 const HEALTH_POLL_MS = 30000;
 const HEALTH_POLL_DOWN_MS = 10000;
 const HEALTH_POLL_ELSEWHERE_MS = 5000;
+// How often to check while the server is still ending the call that ended here, or
+// naming its session.
+const NAMING_POLL_MS = 2000;
 
 const state = {
   session: null, // current session, with messages
@@ -176,6 +181,9 @@ const state = {
   rereadNext: false, // the next reply asked for will be
   health: null, // last /api/health answer
   healthTimer: null,
+  // The session of the call that ended here, while it has no name: the server may
+  // name it now. Cleared once the server is done with it.
+  awaitingName: null,
   notices: new Map(), // key -> { kind, text }
   // What became of the last settings change, shown in the panel: { text, error }.
   settingsNote: null,
@@ -1097,11 +1105,12 @@ function renderSettingsNotice() {
   setNotice("settings", "warn", text);
 }
 
-// The title is the session's last message, as the server shortens it.
+// The title is the session's name, else its last message, as the server shortens it.
+// Pressing it renames the session.
 function renderTitle() {
   const title = state.session.title;
   els.title.textContent = title ?? "Untitled session";
-  els.title.title = title ?? "";
+  els.title.title = title ? `${title} (press to rename)` : "Press to name this session";
   els.title.classList.toggle("untitled", !title);
   document.title = title ? `${title} · voicedm` : "voicedm";
 }
@@ -1112,8 +1121,54 @@ function renderSession() {
   renderTranscript();
 }
 
-// The server stored a message of `call`: it is now the session's title, and the
-// session's entry in the list has a new count and time.
+// -- the session's name: one the person types, else one the model gives after a call --
+
+function startRename() {
+  if (!state.session) return;
+  els.titleInput.value = state.session.name ?? "";
+  els.titleInput.placeholder = state.session.title ?? "Name this session";
+  els.title.hidden = true;
+  els.titleInput.hidden = false;
+  els.titleInput.focus();
+  els.titleInput.select();
+}
+
+// Store the name typed (`save`), or leave it as it was. An empty name clears it: the
+// title is then the last message again, until the model names the session.
+async function finishRename(save) {
+  if (els.titleInput.hidden) return;
+  els.titleInput.hidden = true;
+  els.title.hidden = false;
+  const name = els.titleInput.value.trim().replace(/\s+/g, " ");
+  if (!save || !state.session || name === (state.session.name ?? "")) return;
+  const id = state.session.id;
+  try {
+    const updated = await api("PATCH", `/api/sessions/${id}`, { name });
+    if (state.session?.id === id) {
+      state.session.name = updated.name;
+      state.session.title = updated.title;
+      renderTitle();
+    }
+    await loadSessions().catch(() => {});
+  } catch (err) {
+    if (!sessionGone(err)) setNotice("sessions", "error", `Not renamed: ${err.message}`);
+  }
+}
+
+// The server is done with the session of the call that ended here: show the name it
+// may have given it.
+async function showName(id) {
+  await loadSessions();
+  const entry = state.sessions.find((s) => s.id === id);
+  if (entry && state.session?.id === id && !inCall()) {
+    state.session.name = entry.name;
+    state.session.title = entry.title;
+    renderTitle();
+  }
+}
+
+// The server stored a message of `call`: it is now the session's title unless the
+// session has a name, and the session's entry in the list has a new count and time.
 async function showSaved(call) {
   try {
     await loadSessions();
@@ -1364,6 +1419,7 @@ function openSettings() {
   closeDrawer();
   loadPrompts(); // they may have been changed on another device
   loadPhotoSettings(); // of the app: they may have been changed on another device
+  loadAppSettings(); // the same
   // The only time the page asks Chatterbox anything by itself (see state.voices).
   loadVoices();
   // An outcome from the last time the panel was open is old news, unless the
@@ -2457,6 +2513,8 @@ function endCall(message = "Call ended", stateName = "idle") {
   // The server lets go of the call in a moment; until the next check, the last one
   // would still show it as running elsewhere.
   if (call && state.health?.call) state.health = { ...state.health, call: null };
+  // Then it may name the session: the page checks more often until it is done.
+  if (call && !state.session?.name) state.awaitingName = call.sessionId;
   if (state.pc) {
     const peer = state.pc;
     state.pc = null;
@@ -2807,6 +2865,27 @@ const PHOTO_QUALITY = 0.85;
 const PHOTO_INTRO =
   "[The user sent a photo. Another model looked at it and described it; this description is not the user's words: ";
 const PHOTO_END = "]";
+
+// The settings of the app as a whole (not of a session): whether sessions are named.
+async function loadAppSettings() {
+  try {
+    const settings = await api("GET", "/api/app-settings");
+    els.nameSessions.checked = settings.name_sessions;
+  } catch {
+    // Kept as shown.
+  }
+}
+
+async function setNameSessions(on) {
+  try {
+    const settings = await api("PATCH", "/api/app-settings", { name_sessions: on });
+    els.nameSessions.checked = settings.name_sessions;
+    setSettingsNote("Saved.");
+  } catch (err) {
+    els.nameSessions.checked = !on;
+    setSettingsNote(`Not saved: ${err.message}`, true);
+  }
+}
 
 async function loadPhotoSettings() {
   try {
@@ -3407,9 +3486,16 @@ async function refreshHealth() {
   renderAvailability();
   if (state.session) renderSttEngine(state.session);
   if (h.call && !inCall()) loadSessions().catch(() => {});
+  // The session of the call that ended here, while the server still ends the call
+  // or names the session; once it is done, its name (if it got one) is shown.
+  const waiting = state.awaitingName;
+  const busy = waiting !== null && [h.call, h.naming].some((s) => s?.session_id === waiting);
+  if (inCall() || (waiting !== null && !busy)) state.awaitingName = null;
+  if (waiting !== null && !busy && !inCall()) showName(waiting).catch(() => {});
   const down = h.status !== "ok" || !sessionServerUp(h);
   let pause = down ? HEALTH_POLL_DOWN_MS : HEALTH_POLL_MS;
   if (h.call && !inCall()) pause = Math.min(pause, HEALTH_POLL_ELSEWHERE_MS);
+  if (state.awaitingName !== null) pause = NAMING_POLL_MS;
   state.healthTimer = setTimeout(refreshHealth, pause);
 }
 
@@ -3512,6 +3598,14 @@ function closeDrawer() {
 // -- wiring --
 
 els.call.addEventListener("click", () => (inCall() ? hangUp() : pressCall()));
+els.title.addEventListener("click", startRename);
+els.titleInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" || event.key === "Escape") {
+    event.preventDefault();
+    finishRename(event.key === "Enter");
+  }
+});
+els.titleInput.addEventListener("blur", () => finishRename(true));
 els.mute.addEventListener("click", () => {
   state.muted = !state.muted;
   applyMute();
@@ -3565,6 +3659,7 @@ els.silenceTimeout.addEventListener("change", () =>
 );
 els.reasoning.addEventListener("change", () => patchSession({ reasoning: els.reasoning.value }));
 els.unloadModels.addEventListener("click", unloadModels);
+els.nameSessions.addEventListener("change", () => setNameSessions(els.nameSessions.checked));
 els.compactNow.addEventListener("click", compactNow);
 els.compaction.addEventListener("change", () => patchSession({ compaction: els.compaction.value }));
 els.compactionKeep.addEventListener("change", () =>

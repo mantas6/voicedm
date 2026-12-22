@@ -847,7 +847,8 @@ sessions (
                                  -- saved prompt the text was picked from or saved as
   compaction    TEXT NOT NULL DEFAULT 'separate', -- how the summary is written: separate, chat
   compaction_keep INTEGER NOT NULL DEFAULT -1, -- messages a compaction keeps; -1: about half
-  compaction_prompt TEXT         -- what is asked at the end of the chat; NULL: built-in
+  compaction_prompt TEXT,        -- what is asked at the end of the chat; NULL: built-in
+  name          TEXT             -- given by its model after a call, or typed; NULL: none
 )
 
 messages (
@@ -870,6 +871,11 @@ photo_settings (                 -- the photo model, for every session; one row
   prompt TEXT,                   -- the owner's photo prompt; NULL: built-in
   keep_alive INTEGER NOT NULL DEFAULT 300 -- seconds it stays loaded after a description,
                                  -- when it is not the call's own model; 0: unloaded at once
+)
+
+app_settings (                   -- settings of the app as a whole, set in the page; one row
+  id     INTEGER PRIMARY KEY CHECK (id = 1),
+  name_sessions INTEGER NOT NULL DEFAULT 1 -- whether the model names sessions after a call
 )
 
 prompts (                        -- saved system prompts, never pruned
@@ -915,10 +921,14 @@ prompts (                        -- saved system prompts, never pruned
   messages stored before it was kept, which fall back to `content`. The API returns it
   with the messages; the page does not use it.
 - Each assistant message stores the model that was set when its reply started.
-- A session has no stored title. Its title is its most recent message, from the user or
-  the bot, cut to about 60 characters at a word; it is worked out each time sessions are
-  read, so it cannot go stale. A session without messages has none. It cannot be
-  edited.
+- A session's title is its name (`name`), else its most recent message, from the user
+  or the bot, cut to about 60 characters at a word; the last message is worked out each
+  time sessions are read, so it cannot go stale. A session without messages or a name
+  has none. The name is given by the session's model after a call (see "Naming
+  sessions" under Memory), which does not count as using the session, or typed by the
+  person (a PATCH, which does), and stays until the person changes or clears it. An
+  earlier version stored a title column filled in once from the first message, which
+  went stale; it was dropped, and older sessions start without a name.
 - Schema changes go through numbered migrations, applied at startup. The applied
   version is SQLite's `user_version`; each migration runs in its own transaction.
 - "New session" never deletes anything, and there is no way to delete a session from
@@ -1151,6 +1161,78 @@ prompt, so the prompt layout is designed to keep that start stable:
   fold. Messages stored before that have only the tidied text: the first call after
   the change reads them again once, and later calls start from that same text.
 
+### Naming sessions
+
+A session without a name gets one from its own model after a call (`naming.py`),
+asked for so that it costs the chat nothing of its prompt cache:
+
+- **The request** is the call's chat exactly as a reply request on the context the
+  call ended with would send it (same model, same server, the system instruction with
+  the summary, the messages as the model wrote them, the same `num_ctx`, `keep_alive`
+  and `think`), plus one more user message, `VOICEDM_TITLE_PROMPT`, which tells the
+  model to write a title and not to answer in its role. Ollama has the start cached,
+  so it reads only that message; the next request of the chat (a later call) shares
+  the start too and is still read from the cache. Nothing of the exchange is stored as
+  messages or goes into a later call's context.
+- **Taken as the call ends:** the LLM service's context itself, with the system
+  instruction and summary as its last request had them, not rebuilt from storage. Only while Ollama's cache is known to hold it
+  (`chat_cached`): a reply request ended, and no summary request, summary switch, or
+  change of model, server, context size, system prompt or reasoning came after it.
+  The last reply's token counts and an estimate at 3 characters a token tell how much
+  of the window the chat takes.
+- **The same `think`:** some model families render the reasoning setting into the
+  start of the prompt (one turns reasoning on with a token at the start of the system
+  message), so the title request sends the replies' value even though a title needs
+  no reasoning. Reasoning the model writes is dropped from the answer.
+- **Skipped** (logged, tried again after a later call) when the session has a name,
+  when it has fewer than two user messages and two replies (silences left out; a first
+  exchange is often only a greeting), when the model is no longer loaded or is loaded
+  with another context size than the call had (`/api/ps`; asking would load it just
+  for a title), and when the chat, the instruction and 48 tokens for the title do not
+  fit in the window (Ollama would cut the prompt at its start). What the request may
+  write is capped (`num_predict`) to the room left, at most 48 tokens with reasoning off
+  and 1024 when the model may reason first, so the window never shifts. A model that is
+  unloaded between the check and the request is loaded by it; that is not guarded
+  against.
+- **Never in the way:** it runs in the background after the call has ended (hang-up,
+  lost connection, ended by the server). A call that starts, on any session, stops it
+  at once (the request is cancelled, which makes Ollama stop writing), and the session
+  is named after a later call. "Compact now" without a call stops it the same way.
+- **The answer** is cleaned: reasoning in the text, everything after the first line,
+  markdown, a "Title:" label, quotes and a final full stop go; a title over about 60
+  characters is cut at a word. An empty answer, or one of more than 12 words (the model
+  answered in its role), names nothing.
+- **Once:** a session is named once. The name is not renewed as the session grows (a
+  name that changes under the person is harder to find in the list, and each renaming
+  would cost a request); the person can rename it, and clearing the name lets the model
+  name it again after the next call. A name the person typed is never replaced, also
+  not when it is typed while the title is being written.
+- Failures (Ollama down, a timeout of two minutes, an error) are only logged.
+- **Off:** "Name sessions by themselves" under Sessions in Settings (the Memory tab
+  for now) turns naming off for every session (`app_settings.name_sessions`, on by
+  default); turning it off stops a title being written.
+
+Measured with Ollama's `prompt_eval_duration` on a CPU-only server, on a chat of
+about 1600 tokens (read from scratch in 9 to 16 seconds), two small models, each
+order several times (the server was shared, so single readings vary):
+
+| Model, reasoning | Next turn read, after the last reply | Title read, after the last reply | Next turn read, after the title / after nothing |
+| --- | --- | --- | --- |
+| A, off | 0.24 s | 0.57 to 0.61 s | 0.21 to 0.22 s / 0.22 s |
+| A, on | 0.73 s | 0.57 to 0.95 s | 0.21 to 0.22 s / 0.22 s |
+| B, reasons always | 1.96 s | 0.91 to 1.73 s | 0.54 to 0.55 s / 0.55 to 0.57 s |
+
+The title request reads about as much as one more turn, and the turn after it is read
+as quickly as without it. (Model B's template renders its last reply differently once
+it is history, so the turn after a reply re-reads that reply; the title request does
+that once, and the turn after it does not have to.) Sent with reasoning off after
+replies with it on, one reading was slower (title 1.57 s, next turn 1.19 s against
+0.75 s) and a repeat was not; the title request keeps the replies' setting anyway.
+Writing the title took 0.6 s with reasoning off and 20 to 32 s when the model
+reasoned first (370 to 430 tokens), all in the background. In the page, with the
+real model, a call that started while the title was being written cancelled it, its
+first reply was read as fast as the first call's, and the session was named after it.
+
 `GET /api/sessions/{id}` returns `summary` and `summary_upto`; the page shows the
 summary as a collapsed "Earlier conversation summary" block above the history. During
 a call the block is replaced in place (kept open if it was) or added when a fold's
@@ -1172,7 +1254,7 @@ are settings of each session; the budget follows each session's context size.
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules) or `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null). Sessions come with `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default`; `compaction` (`separate` or `chat`), `compaction_keep` (-1, 0, 2, 4, 6, 8, 10, 16 or 20) and `compaction_prompt` (the rules of `sound_tag_prompt`), with `compaction_prompt_effective` and `compaction_prompt_default`, and `compacting` (a compaction asked for without a call runs on it) |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules), `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) or `name` (at most 100 characters, whitespace tidied; null or empty clears it). Sessions come with `name` and `title` (the name, else the last message), `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default`; `compaction` (`separate` or `chat`), `compaction_keep` (-1, 0, 2, 4, 6, 8, 10, 16 or 20) and `compaction_prompt` (the rules of `sound_tag_prompt`), with `compaction_prompt_effective` and `compaction_prompt_default`, and `compacting` (a compaction asked for without a call runs on it) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -1180,10 +1262,12 @@ are settings of each session; the budget follows each session's context size.
 | `POST` | `/api/sessions/{id}/compact` | Compact now (see Memory): during a call 202 `{"state": "started"}`, and the call tells how it goes; without one 200 `{"state": "done", "summary", "summary_upto", "folded", "kept"}` once stored; 409 with a plain-words `detail` for too little to compact, one running already, the call still starting, or a call that started meanwhile; 502 when the model failed |
 | `POST` | `/api/sessions/{id}/messages` | A message typed during a call: `{"text": ...}` goes to the call running on the session as the user's turn (see Typed messages); 204, 409 if no call runs on it, 422 for text that is empty after trimming or over 2000 characters |
 | `POST` | `/api/sessions/{id}/photos` | A photo sent during a call (the body: a JPEG or PNG, at most 10 MB): the photo model describes it and the call takes the description as the user's turn (see Photos); `{"description": ...}`, 409 if no call runs on it or no photo model is chosen, 413, 415, 502 when it could not be described |
+| `GET` | `/api/app-settings` | Settings of the app as a whole: `{"name_sessions": true or false}` |
+| `PATCH` | `/api/app-settings` | Change them: `name_sessions` (a boolean, else 422); turning it off stops a title being written |
 | `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "max_bytes"}` (model and server null for none, prompt null for the built-in one; `keep_alives` the times that can be chosen) |
 | `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none) the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null) and `keep_alive` (one of 0, 300, 1800, 7200, 28800 and -1, else 422) |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
-| `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, and the speech recognisers offered (`stt_engines`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null) |
+| `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, the running call (`call`), the session being named after a call (`naming`: `{"session_id": ...}` or null), and the speech recognisers offered (`stt_engines`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null) |
 
 Only one call runs at a time. A second offer while a call is active gets HTTP 409 with
 `{"detail": {"message": ..., "session_id": ..., "title": ...}}` (the title of the
@@ -1223,15 +1307,26 @@ Plain HTML, CSS and JavaScript served by the app, with no build step. It talks t
 `RTCPeerConnection` and the RTVI data-channel messages directly. If that gets awkward, it
 can switch to Pipecat's JS client SDK vendored as ES modules.
 
-- Session list, new session. The session's title (its last message, silences left out) shows in the top
-  bar as plain text, "Untitled session" while it has no messages. During a call the
-  server sends `{"type": "saved"}` after storing each message, and the page reloads the
-  session list and the title from it.
+- Session list, new session. The session's title (its name, else its last message,
+  silences left out) shows in the top bar, "Untitled session" while it has neither.
+  During a call the server sends `{"type": "saved"}` after storing each message, and the
+  page reloads the session list and the title from it.
   Each entry in the list says how many messages it has and when it was last used,
   "kept" when it is long enough never to be deleted for not being used (`kept` from
   the API; its tooltip says why), and "in a call" while one runs on it. When the
   session shown has been deleted for not being used, a notice says so and the page
   moves on to another.
+- Pressing the title renames the session: it turns into a text field with the name (or
+  the title as a hint); Enter or leaving the field saves it, Escape leaves it as it
+  was, and an empty name clears it. A failure shows as a notice.
+- A name the model gives after a call reaches the page without a reload: when a call
+  of its own ends on a session without a name, the page checks `/api/health` every two
+  seconds (instead of every thirty) while the server still shows that call or names
+  that session (`naming`), then reloads the session list and the title once. A name
+  given to a session called from another device shows with the next reload of the list.
+- "Name sessions by themselves", under a Sessions heading in the Memory tab of
+  Settings, turns naming on or off for the whole app (`/api/app-settings`), read again
+  each time Settings opens.
 - Model, voice, context size, system prompt, "voice actions as sounds" and "ask the
   model for sound tags" controls for
   the current session, in a Settings panel over the chat (a modal `<dialog>`): a
@@ -1670,12 +1765,13 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_TTS_TIMEOUT` | `120` | Seconds; allows for a TTS cold start |
 | `VOICEDM_SUMMARY_PROMPT` | built in | Instructions for writing the summary in a request of its own (the instruction in the chat is a session setting) |
 | `VOICEDM_SUMMARY_TIMEOUT` | `300` | Seconds for one summarisation request |
+| `VOICEDM_TITLE_PROMPT` | built in | What the model is asked, at the end of the chat, for a session's name |
 | `VOICEDM_SESSION_MAX_AGE_DAYS` | `14` | Sessions not used for this many days are deleted; `0` keeps them all |
 | `VOICEDM_SESSION_KEEP_MESSAGES` | `200` | Sessions with at least this many messages (silences not counted) are never deleted for their age; `0` lets them go too |
 | `VOICEDM_LOG_LEVEL` | `INFO` | Log level; `DEBUG` adds Pipecat's per-frame detail, including conversation text |
 
-The summary settings have no dedicated NixOS module options; set them through the
-module's `environment` option. The context size is a setting of each session, not of
+The summary settings and the title prompt have no dedicated NixOS module options; set
+them through the module's `environment` option. The context size is a setting of each session, not of
 the server.
 
 ## Repository layout
@@ -1701,6 +1797,7 @@ src/voicedm/
   photos.py                photos sent in a call: described by a model that can see
   storage.py               SQLite access and migrations
   memory.py                prompt layout, summary folding
+  naming.py                naming a session after a call, at the end of its chat
   upstream.py              Ollama and Chatterbox listing, health, warm-up
   host_memory.py           RAM of the machine and of voicedm, from /proc
   static/                  index.html, app.js, style.css

@@ -72,6 +72,7 @@ from voicedm.memory import (
     session_instruction,
     stored_compaction_prompt,
 )
+from voicedm.naming import ChatEnd, SessionNamer
 from voicedm.ollama_llm import Dropped, ThinkOption
 from voicedm.photos import (
     DEFAULT_PHOTO_PROMPT,
@@ -185,11 +186,15 @@ class ActiveCall:
     """The running call: which session it is on, and a way into its pipeline.
 
     Settings changed while the pipeline is still being set up are kept and applied
-    once the bot attaches.
+    once the bot attaches. ``chat_ended`` gets the chat the call ended with, for
+    naming the session.
     """
 
-    def __init__(self, session_id: int) -> None:
+    def __init__(
+        self, session_id: int, chat_ended: Callable[[ChatEnd | None], None] | None = None
+    ) -> None:
         self.session_id = session_id
+        self.chat_ended = chat_ended or (lambda end: None)
         self.pc_id: str | None = None
         self.task: asyncio.Task | None = None
         self._handler: SettingsHandler | None = None
@@ -383,6 +388,8 @@ class Offer(BaseModel):
 
 # Characters of a system prompt, for a session's and a saved one alike.
 PROMPT_LENGTH = 20000
+# Characters of a session's name.
+NAME_LENGTH = 100
 # Characters of a message typed during a call; spaces around it are dropped, and
 # something must be left.
 MESSAGE_LENGTH = 2000
@@ -503,6 +510,15 @@ class TypedMessage(BaseModel):
     text: TypedText
 
 
+class AppSettings(BaseModel):
+    """The settings of the app as a whole to change: ``name_sessions``, whether the
+    model names a session without a name after a call."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name_sessions: StrictBool | None = None
+
+
 class PhotoSettings(BaseModel):
     """The photo settings to change, of the app (not of a session). ``model`` null
     chooses none (photos cannot be sent); one sent needs its Ollama ``server``.
@@ -581,6 +597,9 @@ class SessionPatch(BaseModel):
     # The session's own instruction for a summary in the chat; null, empty or the
     # built-in text is stored as null, which stands for the built-in one.
     compaction_prompt: str | None = Field(default=None, max_length=COMPACTION_PROMPT_LENGTH)
+    # The session's name, as the person typed it; null or empty clears it, and the
+    # title is then the last message until the model names the session again.
+    name: str | None = Field(default=None, max_length=NAME_LENGTH)
 
 
 def create_app(
@@ -639,11 +658,15 @@ def create_app(
                     client,
                     tts_timeout=config.tts_timeout,
                 )
+                app.state.namer = SessionNamer(
+                    app.state.store, app.state.upstreams, config.title_prompt
+                )
                 yield
                 # Shutting down: end a running call (the page is told to call again
                 # once the server is back) and wait a bounded time for it.
                 if slot.call:
                     await slot.call.end("shutdown", "The server is restarting.", retry=True)
+                await app.state.namer.close()
                 await webrtc.close()
         finally:
             if pruning:
@@ -660,6 +683,9 @@ def create_app(
 
     def store_of(request: Request) -> Storage:
         return request.app.state.store
+
+    def namer_of(request: Request) -> SessionNamer:
+        return request.app.state.namer
 
     def active_call(session_id: int) -> ActiveCall | None:
         call = slot.call
@@ -692,8 +718,8 @@ def create_app(
 
     @app.get("/api/health")
     async def health(request: Request, chatterbox: bool = False) -> dict:
-        """Liveness, whether Ollama answers, the running call, and the speech
-        recognisers this server runs.
+        """Liveness, whether Ollama answers, the running call, the session being
+        named after a call (``naming``), and the speech recognisers this server runs.
 
         ``upstreams.ollama`` is true while at least one Ollama server answers;
         ``ollama_servers`` has each server's answer, by name. Whether Chatterbox
@@ -702,12 +728,14 @@ def create_app(
         is stopped when left alone running.
         """
         call = {"session_id": slot.call.session_id} if slot.call else None
+        named = namer_of(request).naming
         upstreams, servers = await upstreams_of(request).health(chatterbox)
         return {
             "status": "ok",
             "upstreams": upstreams,
             "ollama_servers": servers,
             "call": call,
+            "naming": {"session_id": named} if named is not None else None,
             "stt_engines": list(config.stt_engines),
         }
 
@@ -860,6 +888,8 @@ def create_app(
             changes["silence_message"] = stored_silence_message(changes["silence_message"])
         if "compaction_prompt" in changes:
             changes["compaction_prompt"] = stored_compaction_prompt(changes["compaction_prompt"])
+        if "name" in changes:
+            changes["name"] = " ".join((changes["name"] or "").split()) or None
         problem = None
         if "model" in changes or server is not None:
             problem = await upstreams.check_model(changes.get("model", current["model"]), server)
@@ -886,9 +916,10 @@ def create_app(
             changes["prompt_id"] = None
             session = await store.update_session(session_id, **changes)
         call = active_call(session_id)
-        # Which saved prompt the text came from is nothing to the call, and the speech
-        # recogniser is the one it started with.
+        # Which saved prompt the text came from and the name are nothing to the call,
+        # and the speech recogniser is the one it started with.
         changes.pop("prompt_id", None)
+        changes.pop("name", None)
         changes.pop("stt_engine", None)
         if switching:
             # A new model goes with the server it is on (found now if none was sent),
@@ -945,6 +976,18 @@ def create_app(
             "keep_alives": list(PHOTO_KEEP_ALIVES),
             "max_bytes": MAX_PHOTO_BYTES,
         }
+
+    @app.get("/api/app-settings")
+    async def get_app_settings(request: Request) -> dict:
+        return await store_of(request).app_settings()
+
+    @app.patch("/api/app-settings")
+    async def patch_app_settings(request: Request, body: AppSettings) -> dict:
+        changes = body.model_dump(exclude_none=True)
+        await store_of(request).set_app_settings(**changes)
+        if changes.get("name_sessions") is False:
+            namer_of(request).cancel()  # a title being written is not wanted any more
+        return await store_of(request).app_settings()
 
     @app.get("/api/photo-settings")
     async def get_photo_settings(request: Request) -> dict:
@@ -1103,6 +1146,8 @@ def create_app(
         )
         in_chat = session_chat_summariser(upstreams, session, server, think, config.summary_timeout)
         budget = memory_budget(session["context_size"], session_instruction(session))
+        # A title being written would hold the model up: named after a later call.
+        namer_of(request).cancel()
         task = compactions.start(
             session_id,
             lambda stop: compact_session(
@@ -1205,7 +1250,15 @@ def create_app(
         if body.replaces and slot.call and slot.call.pc_id == body.replaces:
             logger.info(f"Call {body.replaces} is replaced by a reconnecting client")
             await slot.call.end("replaced")
-        call = ActiveCall(body.session_id)
+        namer = namer_of(request)
+
+        def chat_ended(end: ChatEnd | None) -> None:
+            # Not if another call has started meanwhile (or taken this one over): it
+            # wants the model.
+            if slot.call in (None, call):
+                namer.call_ended(end)
+
+        call = ActiveCall(body.session_id, chat_ended)
         if body.take_over:
             await take_over(store, call)
         else:
@@ -1214,6 +1267,9 @@ def create_app(
             except CallBusy as busy:
                 detail = await busy_detail(store, busy, body.replaces)
                 raise HTTPException(status_code=409, detail=detail) from None
+        # A title being written would hold the model up: the session is named after a
+        # later call instead.
+        namer.cancel()
 
         async def start_call(connection: SmallWebRTCConnection) -> None:
             if slot.call is not call:

@@ -99,6 +99,7 @@ pkgs.testers.runNixOSTest {
                 "127.0.0.1:11434": True, "127.0.0.1:11435": True, "127.0.0.1:11439": False
             },
             "call": None,
+            "naming": None,
             # Parakeet is offered (as by default), though nothing of it is loaded yet.
             "stt_engines": ["whisper", "parakeet"],
         }, health
@@ -288,6 +289,17 @@ pkgs.testers.runNixOSTest {
             "journalctl -u voicedm | grep -q 'model second-model:latest on 127.0.0.1:11435'"
         )
 
+    with subtest("after the call the session's model names it, at the end of the chat"):
+        # The fake model answers every request that is not streamed with its one reply;
+        # the title is that, cleaned of its full stop.
+        server.wait_until_succeeds(
+            f"curl -sf http://localhost:8780/api/sessions/{created['id']} "
+            "| grep -q '\"name\":\"Paris is the capital of France\"'",
+            timeout=60,
+        )
+        requests = server.succeed("journalctl -u fake-ollama-2 | grep 'ollama /api/chat'")
+        assert "last=\"[Not from the user] Pause the conversation here." in requests, requests
+
     with subtest("every request to Ollama carries the session's context size and time"):
         requests = server.succeed("journalctl -u fake-ollama-2 | grep 'ollama /api/'")
         print(requests)
@@ -361,6 +373,7 @@ pkgs.testers.runNixOSTest {
         server.wait_for_open_port(8780)
         stored = get("/api/sessions")[0]
         assert stored["system_prompt"] == "VM test", stored
-        assert stored["title"] == "Paris is the capital of France.", stored  # last message
+        assert stored["name"] == "Paris is the capital of France", stored
+        assert stored["title"] == stored["name"], stored
   '';
 }

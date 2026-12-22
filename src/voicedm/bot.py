@@ -61,6 +61,7 @@ from voicedm.memory import (
     chat_summariser,
     ollama_summariser,
 )
+from voicedm.naming import chat_end
 from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOption
 from voicedm.replies import context_aggregators, continued, resume_point
 from voicedm.silence import SilenceTimer, effective_silence_message
@@ -590,7 +591,8 @@ class Bot:
         A call ends when the client hangs up or its connection is gone, when the
         server ends it (``call.end``: shutdown, a replacing call, speech that has
         stopped working), or when the client never connects. The connection is
-        closed however it ends, also if setting the pipeline up fails.
+        closed however it ends, also if setting the pipeline up fails. The chat the
+        call ended with goes to ``call.chat_ended``, for naming the session.
         """
         tasks: set[asyncio.Task] = set()
         memory: CallMemory | None = None
@@ -606,8 +608,17 @@ class Bot:
             await asyncio.gather(*tasks, return_exceptions=True)
             if memory:
                 await memory.close()
+                await self._chat_ended(call, memory)
             await connection.disconnect()
             logger.info(f"Call {connection.pc_id} ended")
+
+    @staticmethod
+    async def _chat_ended(call: ActiveCall, memory: CallMemory) -> None:
+        """Hand on the chat the call ended with; a failure only costs the name."""
+        try:
+            call.chat_ended(await chat_end(call.session_id, memory.llm, memory.context))
+        except Exception:
+            logger.exception(f"Session {call.session_id}: cannot hand on the chat for naming")
 
     async def _prepare(
         self,
@@ -986,10 +997,15 @@ class Bot:
                 recorder.expect(text, kind)
             await typed.send(text)
 
+        def describing(on: bool) -> None:
+            silence.describing(on)
+            # The photo model may be the chat model: its request takes the cache from
+            # the chat until the reply to the description (see naming).
+            if on:
+                llm.chat_cached = None
+
         # Settings changed while the pipeline was being set up are applied now.
-        await call.attach(
-            update_settings, end_call, type_text, silence.describing, memory.compact_now
-        )
+        await call.attach(update_settings, end_call, type_text, describing, memory.compact_now)
 
         connected = asyncio.Event()
 

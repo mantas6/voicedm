@@ -199,6 +199,20 @@ MIGRATIONS: list[str] = [
     ALTER TABLE sessions ADD COLUMN compaction_keep INTEGER NOT NULL DEFAULT -1;
     ALTER TABLE sessions ADD COLUMN compaction_prompt TEXT;
     """,
+    # The session's name: one its model gave it after a call, or one the person typed;
+    # null until it has one, and the title is then its last message.
+    """
+    ALTER TABLE sessions ADD COLUMN name TEXT;
+    """,
+    # Settings of the app as a whole, set in the page: whether the model names
+    # sessions after a call (see ``naming``). One row.
+    """
+    CREATE TABLE app_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        name_sessions INTEGER NOT NULL DEFAULT 1
+    );
+    INSERT INTO app_settings (id) VALUES (1);
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -220,6 +234,7 @@ SESSION_FIELDS = (
     "compaction",
     "compaction_keep",
     "compaction_prompt",
+    "name",
 )
 
 # The kinds a message can have besides plain speech or reply (``kind`` null): a user
@@ -231,6 +246,9 @@ MESSAGE_KINDS = (SILENCE, PHOTO)
 
 # The columns of ``photo_settings``.
 PHOTO_SETTINGS = ("server", "model", "prompt", "keep_alive")
+
+# The columns of ``app_settings``, all of them on/off.
+APP_SETTINGS = ("name_sessions",)
 
 # A session's columns (``s``) with its last message, from which its title is made.
 # Worked out on each read rather than stored, so it never goes stale. A silence is
@@ -279,8 +297,10 @@ def other_text(context_text: str | None, content: str) -> str | None:
 
 
 def session_from(row: sqlite3.Row) -> dict:
+    """A session as read: its ``title`` is its name, or else its last message."""
     session = dict(row)
-    title = auto_title(session.pop("last_message") or "") or None
+    last = auto_title(session.pop("last_message") or "") or None
+    title = session["name"] or last
     flags = {name: bool(row[name]) for name in ("expressions", "sound_tags")}
     return {**session, "title": title, **flags}
 
@@ -485,10 +505,23 @@ class Storage:
         """Change some of model, Ollama server, voice, system prompt, expressions,
         context size, keep-alive time, speech pause, speech recogniser, silence timer
         (how long, and the text the model gets), reasoning, sound tags (whether, and
-        the instruction), saved prompt id and compaction (how, how many messages it
-        keeps, and the instruction in the chat). None if no such session;
+        the instruction), saved prompt id, compaction (how, how many messages it
+        keeps, and the instruction in the chat) and name. None if no such session;
         IntegrityError for the id of a saved prompt that does not exist."""
         return await self._run(self._update_session, session_id, changes)
+
+    async def name_session(self, session_id: int, name: str) -> bool:
+        """Give a session that has no name yet ``name``; whether it took it. A name it
+        has already (one the person typed, say) stays. Naming does not count as using
+        the session."""
+
+        def update() -> bool:
+            cursor = self._conn.execute(
+                "UPDATE sessions SET name = ? WHERE id = ? AND name IS NULL", (name, session_id)
+            )
+            return cursor.rowcount > 0
+
+        return await self._run(update)
 
     async def delete_session(self, session_id: int) -> bool:
         """Delete a session and its messages for good. False if no such session."""
@@ -653,6 +686,33 @@ class Storage:
                 self._conn.execute(
                     f"UPDATE photo_settings SET {assignments} WHERE id = 1",
                     tuple(values.values()),
+                )
+
+        await self._run(write)
+
+    # -- the app as a whole --
+
+    async def app_settings(self) -> dict[str, bool]:
+        """The settings of the app as a whole (``APP_SETTINGS``)."""
+
+        def read() -> dict[str, bool]:
+            row = self._conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
+            return {key: bool(row[key]) for key in APP_SETTINGS}
+
+        return await self._run(read)
+
+    async def set_app_settings(self, **values: bool) -> None:
+        """Change some of the settings of the app as a whole (``APP_SETTINGS``)."""
+        unknown = set(values) - set(APP_SETTINGS)
+        if unknown:
+            raise ValueError(f"unknown app settings: {sorted(unknown)}")
+
+        def write() -> None:
+            if values:
+                assignments = ", ".join(f"{name} = ?" for name in values)
+                self._conn.execute(
+                    f"UPDATE app_settings SET {assignments} WHERE id = 1",
+                    tuple(int(value) for value in values.values()),
                 )
 
         await self._run(write)

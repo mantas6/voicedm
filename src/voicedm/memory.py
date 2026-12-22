@@ -356,6 +356,14 @@ def ollama_summariser(
     return summarise
 
 
+def asked_at_end(chat: list[dict[str, str]], instruction: str) -> list[dict[str, str]]:
+    """A question asked at the end of a chat: the messages a reply request on it sends,
+    and ``instruction`` as one more user message. The server has the start read and
+    cached already, so it reads only the question. Used for a summary in the chat and
+    for a session's name (``naming``)."""
+    return [*chat, {"role": "user", "content": instruction}]
+
+
 async def ask_summary(
     upstreams: Upstreams,
     think: ThinkOption,
@@ -408,8 +416,7 @@ def chat_summariser(llm: MemoryLLMService, timeout: float) -> ChatSummariser:
     """
 
     async def summarise(live: list, instruction: str) -> str:
-        request = await llm.chat_request(live)
-        request.append({"role": "user", "content": instruction})
+        request = asked_at_end(await llm.chat_request(live), instruction)
         settings, model, server = llm.settings, llm.settings.model, llm.server
         return await ask_summary(
             llm.upstreams,
@@ -539,6 +546,7 @@ class MemoryLLMService(OllamaChatLLMService):
             frame.applied = apply_fold(frame)
             if frame.applied:
                 self.set_summary(frame.summary)
+                self.chat_cached = None  # the next request starts anew
                 logger.info(
                     f"{self}: switched to the new summary; {len(frame.folded)} context "
                     f"messages folded, {len(frame.context.messages)} kept"
@@ -549,6 +557,7 @@ class MemoryLLMService(OllamaChatLLMService):
             return
         if isinstance(frame, OllamaServerFrame):
             self.server = frame.server
+            self.chat_cached = None
             logger.info(f"{self}: requests now go to {frame.server}")
             return
         await super().process_frame(frame, direction)
@@ -747,6 +756,8 @@ class CallMemory:
         started = time.monotonic()
         plan(None)
         self._tell("started")
+        # The summary request takes the model's cache from the chat until a reply.
+        self.llm.chat_cached = None
         try:
             if in_chat:
                 text = await self.in_chat(live[:prefix], settings.instruction)
@@ -820,7 +831,7 @@ def session_chat_summariser(
         system = session_instruction(session)
         request = [{"role": "system", "content": system}] if system else []
         request += [{"role": m["role"], "content": m["content"]} for m in messages]
-        request.append({"role": "user", "content": instruction})
+        request = asked_at_end(request, instruction)
         model = session["model"]
         return await ask_summary(
             upstreams,

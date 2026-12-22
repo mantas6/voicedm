@@ -105,6 +105,18 @@ DEFAULT_COMPACTION_PROMPT = (
 )
 COMPACTION_PROMPT_LENGTH = 2000
 
+# What the model is asked at the end of a call's chat for the session's name (see
+# naming.py). Firm, as the model is in the middle of a conversation, in its role, and
+# must write a title instead of a reply.
+DEFAULT_TITLE_PROMPT = (
+    "[Not from the user] Pause the conversation here. This message comes from the app "
+    "that keeps the list of saved conversations, not from the user, so do not answer it "
+    "in your role and do not go on with the conversation. Instead, give the whole "
+    "conversation so far a short title for that list: three to six words that say what "
+    "it is about, in the language of the conversation. Reply with the title only, as "
+    "plain text, without quotes or a full stop."
+)
+
 
 def parse_urls(value: str | Iterable[str]) -> tuple[str, ...]:
     """Ollama base URLs from a comma-separated list (or an iterable of them), in the
@@ -161,6 +173,8 @@ class Config:
     tts_timeout: float = 120.0
     summary_prompt: str = DEFAULT_SUMMARY_PROMPT
     summary_timeout: float = 300.0
+    # Whether a session without a name gets one from its model after a call.
+    title_prompt: str = DEFAULT_TITLE_PROMPT
     # Sessions not used for this many days are deleted with their messages; 0 keeps
     # them all.
     session_max_age_days: int = 14
@@ -226,6 +240,7 @@ class Config:
             tts_timeout=float(get("TTS_TIMEOUT") or defaults.tts_timeout),
             summary_prompt=get("SUMMARY_PROMPT") or defaults.summary_prompt,
             summary_timeout=float(get("SUMMARY_TIMEOUT") or defaults.summary_timeout),
+            title_prompt=get("TITLE_PROMPT") or defaults.title_prompt,
             session_max_age_days=max_age,
             session_keep_messages=keep_messages,
             log_level=(get("LOG_LEVEL") or defaults.log_level).upper(),

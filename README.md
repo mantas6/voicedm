@@ -170,6 +170,15 @@ stored as far as it was spoken, marked interrupted. During the call the model ke
 its own words for that part, line breaks included, so Ollama does not read them again
 on the next turn.
 
+A session is listed under its last message until it has a name. After a call that
+left at least two exchanges in it, the session's own model names it in the
+background, with a few words asked for at the end of the call's chat: Ollama has that
+chat cached, so the model reads only the question, and the next call reads no more
+than it would have. The name shows on the page when it is ready. Pressing the title
+at the top renames the session; a name typed there is never replaced, and clearing it
+lets the model name the session again. Naming can be turned off under Sessions in
+Settings, and `VOICEDM_TITLE_PROMPT` changes what the model is asked.
+
 Test and lint:
 
 ```sh

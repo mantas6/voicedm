@@ -405,6 +405,12 @@ class OllamaChatLLMService(LLMService):
         # The text of the current (or last) reply as the model wrote it, without its
         # reasoning: what the context keeps of the reply (see ``replies``).
         self.written = ""
+        # Ollama's token counts of the last reply request that ended (its prompt and
+        # its reply), while the server's cache is known to hold the call's chat: None
+        # before the first reply, after a change that alters the next request's start
+        # or reloads the model, and after another request of the call took the cache
+        # (a summary). A title request at the end of the call needs it (see naming).
+        self.chat_cached: tuple[int, int] | None = None
         self._register_event_handler("on_context_changed")
 
     def can_generate_metrics(self) -> bool:
@@ -422,6 +428,8 @@ class OllamaChatLLMService(LLMService):
 
     async def _update_settings(self, delta: LLMSettings) -> dict[str, Any]:
         changed = await super()._update_settings(delta)
+        if changed.keys() & {"context_size", "system_instruction", "model", "reasoning"}:
+            self.chat_cached = None
         if changed.keys() & {"context_size", "system_instruction", "model"}:
             await self._call_event_handler("on_context_changed")
         return changed
@@ -449,6 +457,7 @@ class OllamaChatLLMService(LLMService):
                 raise
             done = await self._stream_reply(messages, model, server, size, None)
         if done:
+            self.chat_cached = (done.get("prompt_eval_count") or 0, done.get("eval_count") or 0)
             await self._report_usage(done, model, window)
 
     async def _stream_reply(

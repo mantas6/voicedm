@@ -30,6 +30,7 @@ class FakeBot:
         # once the list is empty, they answer that it started.
         self.compacts: list[str | None] = []
         self.compacted = 0  # how often its calls were asked to compact
+        self.chat_end = None  # handed on as the chat a call ended with, if set
 
     async def load(self) -> None:
         self.loaded = True
@@ -82,6 +83,8 @@ class FakeBot:
                 raise RuntimeError("the pipeline crashed")
         finally:
             call.detach()
+            if self.chat_end is not None:
+                call.chat_ended(self.chat_end)
 
 
 TAGS = {"models": [{"name": "first-model:latest"}, {"name": "second-model:7b"}]}
