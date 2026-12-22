@@ -183,6 +183,11 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE messages ADD COLUMN context_text TEXT;
     """,
+    # Seconds the photo model stays loaded after a description when it is not the
+    # call's own model (``photos.PHOTO_KEEP_ALIVES``; 0: unloaded at once), as it was.
+    """
+    ALTER TABLE photo_settings ADD COLUMN keep_alive INTEGER NOT NULL DEFAULT 300;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -211,7 +216,7 @@ PHOTO = "photo"
 MESSAGE_KINDS = (SILENCE, PHOTO)
 
 # The columns of ``photo_settings``.
-PHOTO_SETTINGS = ("server", "model", "prompt")
+PHOTO_SETTINGS = ("server", "model", "prompt", "keep_alive")
 
 # A session's columns (``s``) with its last message, from which its title is made.
 # Worked out on each read rather than stored, so it never goes stale. A silence is
@@ -599,17 +604,17 @@ class Storage:
 
     # -- the photo model, for every session --
 
-    async def photo_settings(self) -> dict[str, str | None]:
+    async def photo_settings(self) -> dict[str, Any]:
         """The photo model's ``server`` and ``model`` and the owner's ``prompt``, each
-        None when not set."""
+        None when not set, and its ``keep_alive`` (seconds)."""
 
-        def read() -> dict[str, str | None]:
+        def read() -> dict[str, Any]:
             row = self._conn.execute("SELECT * FROM photo_settings WHERE id = 1").fetchone()
             return {key: row[key] for key in PHOTO_SETTINGS}
 
         return await self._run(read)
 
-    async def set_photo_settings(self, **values: str | None) -> None:
+    async def set_photo_settings(self, **values: str | int | None) -> None:
         """Change some of the photo settings (``PHOTO_SETTINGS``); None clears one."""
         unknown = set(values) - set(PHOTO_SETTINGS)
         if unknown:

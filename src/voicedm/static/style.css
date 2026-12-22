@@ -1240,6 +1240,182 @@ textarea {
   color: var(--muted);
 }
 
+.photo-settings .size-field.inactive select {
+  border-style: dashed;
+  background: transparent;
+  color: var(--muted);
+}
+
+/* The camera view: the live picture, Cancel above it, the shutter and the camera
+   switch below it. A centred dialog on a large screen; the whole screen on a phone,
+   with the controls beside the picture when the phone is held sideways. */
+.camera-dialog {
+  width: min(48rem, calc(100vw - 2rem));
+  max-width: none;
+  height: min(40rem, calc(100dvh - 2rem));
+  max-height: none;
+  padding: 0;
+  border: 0;
+  border-radius: 14px;
+  background: #000;
+  color: #fff;
+  overflow: hidden;
+}
+
+.camera-dialog[open] {
+  display: flex;
+}
+
+.camera-dialog::backdrop {
+  background: rgb(0 0 0 / 0.6);
+}
+
+.camera-frame {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+
+.camera-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: calc(0.5rem + env(safe-area-inset-top)) calc(0.75rem + env(safe-area-inset-right))
+    0.5rem calc(1rem + env(safe-area-inset-left));
+}
+
+.camera-head h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.camera-head .button {
+  min-width: 5rem;
+  font-weight: 600;
+}
+
+.camera-view {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.camera-view video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+
+/* The camera facing the person is shown as a mirror; the photo itself is not. */
+.camera-view video.mirrored {
+  transform: scaleX(-1);
+}
+
+.camera-note {
+  position: absolute;
+  max-width: min(28rem, calc(100% - 2rem));
+  margin: 0;
+  padding: 0.75rem 1rem;
+  border-radius: 10px;
+  background: rgb(0 0 0 / 0.75);
+  line-height: 1.45;
+  text-align: center;
+}
+
+.camera-controls {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  padding: 0.75rem calc(1rem + env(safe-area-inset-right))
+    calc(0.75rem + env(safe-area-inset-bottom)) calc(1rem + env(safe-area-inset-left));
+}
+
+.camera-side:last-child {
+  justify-self: end;
+}
+
+.shutter {
+  width: 4.5rem;
+  height: 4.5rem;
+  padding: 0;
+  border: 4px solid #fff;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: inset 0 0 0 3px #000;
+  cursor: pointer;
+}
+
+.shutter:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.shutter:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.shutter:focus-visible,
+.camera-switch:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.camera-switch {
+  display: grid;
+  place-items: center;
+  width: 3rem;
+  height: 3rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 0.18);
+  color: #fff;
+  cursor: pointer;
+}
+
+.camera-switch[hidden] {
+  display: none;
+}
+
+@media (max-width: 720px), (max-height: 540px) {
+  .camera-dialog {
+    width: 100vw;
+    height: 100dvh;
+    margin: 0;
+    border-radius: 0;
+  }
+}
+
+@media (orientation: landscape) and (max-height: 540px) {
+  .camera-frame {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .camera-head {
+    grid-column: 1 / -1;
+  }
+
+  .camera-controls {
+    grid-template-columns: none;
+    grid-template-rows: 1fr auto 1fr;
+    justify-items: center;
+    padding: 0.5rem calc(1rem + env(safe-area-inset-right)) calc(0.5rem + env(safe-area-inset-bottom))
+      0.75rem;
+  }
+
+  .camera-side:last-child {
+    justify-self: center;
+    align-self: end;
+  }
+}
+
 /* What to do about a notice, as a link in it: such as choosing a photo model. */
 .link-button {
   display: inline;

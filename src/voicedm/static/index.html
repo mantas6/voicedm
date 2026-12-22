@@ -62,7 +62,8 @@
             <span class="type-label">Type</span>
           </button>
           <button id="send-photo" type="button" class="button type-button" hidden
-                  aria-label="Send a photo">
+                  aria-haspopup="dialog" aria-controls="camera-dialog"
+                  aria-label="Take a photo">
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
               <path d="M3 8.5A1.5 1.5 0 0 1 4.5 7H8l1.5-2.5h5L16 7h3.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"
                     fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
@@ -70,7 +71,6 @@
             </svg>
             <span class="type-label">Photo</span>
           </button>
-          <input id="photo-input" type="file" accept="image/*" hidden>
           <button id="mute" type="button" class="button" aria-pressed="false" disabled>Mute</button>
           <button id="call" type="button" class="button call">Call</button>
         </footer>
@@ -191,6 +191,20 @@
               <div class="size-row">
                 <select id="photo-model" aria-describedby="photo-model-hint"></select>
                 <small id="photo-model-hint"></small>
+              </div>
+            </div>
+            <div id="photo-keep-alive-field" class="size-field">
+              <label for="photo-keep-alive">Keep the photo model loaded</label>
+              <div class="size-row">
+                <select id="photo-keep-alive" aria-describedby="photo-keep-alive-hint">
+                  <option value="0">Unload right after the description</option>
+                  <option value="300">5 minutes</option>
+                  <option value="1800">30 minutes</option>
+                  <option value="7200">2 hours</option>
+                  <option value="28800">8 hours</option>
+                  <option value="-1">No limit</option>
+                </select>
+                <small id="photo-keep-alive-hint"></small>
               </div>
             </div>
             <div id="photo-prompt-field" class="default-text">
@@ -365,6 +379,33 @@
           </div>
         </div>
       </form>
+    </dialog>
+    <dialog id="camera-dialog" class="camera-dialog" aria-labelledby="camera-heading">
+      <div class="camera-frame">
+        <header class="camera-head">
+          <h2 id="camera-heading">Take a photo</h2>
+          <button id="close-camera" type="button" class="button">Cancel</button>
+        </header>
+        <div class="camera-view">
+          <video id="camera-video" autoplay playsinline muted disablepictureinpicture></video>
+          <p id="camera-note" class="camera-note" role="status" hidden></p>
+        </div>
+        <footer class="camera-controls">
+          <span class="camera-side"></span>
+          <button id="take-photo" type="button" class="shutter" aria-label="Take the photo"
+                  disabled></button>
+          <span class="camera-side">
+            <button id="switch-camera" type="button" class="camera-switch" hidden
+                    aria-label="Switch camera" title="Switch camera">
+              <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+                <path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 0 1-13.7 5.6L4 15.5M4 20v-4.5h4.5"
+                      fill="none" stroke="currentColor" stroke-width="2"
+                      stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </span>
+        </footer>
+      </div>
     </dialog>
     <dialog id="take-over-dialog" class="settings take-over-dialog"
             aria-labelledby="take-over-heading" aria-describedby="take-over-text">

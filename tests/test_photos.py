@@ -23,6 +23,7 @@ from voicedm.photos import (
     MAX_PHOTO_BYTES,
     PHOTO_CONTEXT,
     PHOTO_KEEP_ALIVE,
+    PHOTO_KEEP_ALIVES,
     PHOTO_REPLY_TOKENS,
     picture_type,
     shown,
@@ -187,6 +188,8 @@ def test_the_photo_model_is_a_setting_of_the_app(tmp_path):
             "prompt": None,
             "prompt_effective": DEFAULT_PHOTO_PROMPT,
             "prompt_default": DEFAULT_PHOTO_PROMPT,
+            "keep_alive": PHOTO_KEEP_ALIVE,
+            "keep_alives": [0, 300, 1800, 7200, 28800, -1],
             "max_bytes": MAX_PHOTO_BYTES,
         }
         chosen = choose(client, "eyes:4b")
@@ -295,6 +298,29 @@ def test_the_photo_model_can_be_on_another_ollama_server(tmp_path, offer):
         assert send(client, sid).status_code == 200
     assert ollama.chat_hosts == ["eyes.test"]
     assert ollama.chats[0]["keep_alive"] == PHOTO_KEEP_ALIVE
+
+
+def test_how_long_the_photo_model_stays_loaded_is_a_setting(tmp_path, offer):
+    ollama = FakeOllama([DESCRIPTION, DESCRIPTION, DESCRIPTION])
+    with client_for(tmp_path, ollama) as client:
+        sid = in_call(client, offer)
+        choose(client, "eyes:4b")
+        for refused in (60, None, "300", True):
+            changed = client.patch("/api/photo-settings", json={"keep_alive": refused})
+            assert changed.status_code == 422, refused
+        for seconds in (0, 1800):
+            changed = client.patch("/api/photo-settings", json={"keep_alive": seconds})
+            assert changed.json()["keep_alive"] == seconds
+            assert changed.json()["model"] == "eyes:4b"  # unchanged
+            assert send(client, sid).status_code == 200
+        # The call's own model keeps the session's time instead.
+        client.patch(f"/api/sessions/{sid}", json={"model": "eyes:4b", "keep_alive": 28800})
+        assert send(client, sid).status_code == 200
+    assert [chat["keep_alive"] for chat in ollama.chats] == [0, 1800, 28800]
+    # Kept across a restart.
+    with client_for(tmp_path, FakeOllama()) as client:
+        assert client.get("/api/photo-settings").json()["keep_alive"] == 1800
+    assert set(PHOTO_KEEP_ALIVES) == {0, 300, 1800, 7200, 28800, -1}
 
 
 def test_a_refused_reasoning_option_is_left_out(tmp_path, offer):
@@ -444,10 +470,20 @@ def test_the_picture_is_never_logged_or_stored(tmp_path, offer):
 async def test_photo_settings_and_messages_are_stored(tmp_path):
     store = Storage(tmp_path / "test.db")
     try:
-        assert await store.photo_settings() == {"server": None, "model": None, "prompt": None}
+        assert await store.photo_settings() == {
+            "server": None,
+            "model": None,
+            "prompt": None,
+            "keep_alive": 300,
+        }
         await store.set_photo_settings(model="eyes:4b", server="a:1", prompt="Look.")
-        await store.set_photo_settings(model="eyes:7b", prompt=None)
-        assert await store.photo_settings() == {"server": "a:1", "model": "eyes:7b", "prompt": None}
+        await store.set_photo_settings(model="eyes:7b", prompt=None, keep_alive=0)
+        assert await store.photo_settings() == {
+            "server": "a:1",
+            "model": "eyes:7b",
+            "prompt": None,
+            "keep_alive": 0,
+        }
         with pytest.raises(ValueError):
             await store.set_photo_settings(colour="red")
         session = await store.create_session("m", "v", "p")

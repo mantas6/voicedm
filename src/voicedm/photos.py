@@ -20,6 +20,7 @@ import time
 
 from loguru import logger
 
+from voicedm.config import KEEP_ALIVES
 from voicedm.upstream import QUOTED, UpstreamError, Upstreams, explain, think_refused
 
 # The prompt the photo model gets with the photo, unless the owner set their own.
@@ -52,10 +53,13 @@ PHOTO_REPLY_TOKENS = 600
 # reloaded for it.
 PHOTO_CONTEXT = 8192
 # Seconds an Ollama server keeps a photo model other than the chat model loaded after
-# a description: photos tend to come a few at a time, so the next one need not wait
-# for the model to load again, and after five minutes its memory is free again for
-# the chat model. (Ollama would unload it for the chat model sooner if both did not
-# fit, but only once the chat model is asked for, and that reply then waits.)
+# a description, as the owner chooses (a setting with the photo model): the times a
+# session's model can be kept, and 0, unloaded right after the description. By
+# default five minutes: photos tend to come a few at a time, so the next one need not
+# wait for the model to load again, and after that its memory is free again for the
+# chat model. (Ollama would unload it for the chat model sooner if both did not fit,
+# but only once the chat model is asked for, and that reply then waits.)
+PHOTO_KEEP_ALIVES = (0, *KEEP_ALIVES)
 PHOTO_KEEP_ALIVE = 300
 
 # What the chat model gets for a photo: a note in brackets, as for a silence, saying

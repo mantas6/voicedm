@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from voicedm import app as app_module
 from voicedm.config import Config
-from voicedm.photos import PHOTO_END, PHOTO_INTRO
+from voicedm.photos import PHOTO_END, PHOTO_INTRO, PHOTO_KEEP_ALIVES
 
 CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
 
@@ -152,3 +152,73 @@ def test_the_take_over_dialog_answers_while_the_press_is_handled():
     assert "await " not in function_body(script, "call").split("prepareCues();")[0]
     assert "call(true)" in function_body(script, "pressCall")
     assert "take_over: takeOver" in script
+
+
+# -- the camera view (taking a photo itself needs a camera; see docs/plan.md, Photos)
+
+
+def test_the_photo_button_opens_the_camera_view_and_no_file_picker():
+    with client() as c:
+        page = c.get("/").text
+        script = c.get("/app.js").text
+    assert 'type="file"' not in page and "photoInput" not in script
+    button = page.split('<button id="send-photo"', 1)[1].split(">", 1)[0]
+    assert 'aria-controls="camera-dialog"' in button
+    dialog = page.split('<dialog id="camera-dialog"', 1)[1].split("</dialog>", 1)[0]
+    video = dialog.split("<video", 1)[1].split(">", 1)[0]
+    # Inline on iOS, and silent: the camera's track has no sound anyway.
+    assert "playsinline" in video and "muted" in video and "autoplay" in video
+    for part in ('id="take-photo"', 'id="switch-camera"', 'id="close-camera"', 'id="camera-note"'):
+        assert part in dialog
+    assert "openCamera();" in function_body(script, "pickPhoto")
+
+
+def test_the_camera_asks_for_video_alone_and_leaves_the_call_alone():
+    with client() as c:
+        script = c.get("/app.js").text
+    start = function_body(script, "startCamera")
+    assert "getUserMedia({ video, audio: false })" in start
+    assert 'facingMode: { ideal: "environment" }' in start
+    # Nothing of the call: its microphone, its peer connection.
+    for name in ("startCamera", "stopCamera", "switchCamera", "takePhoto", "closeCamera"):
+        body = function_body(script, name)
+        assert "state.pc" not in body and "state.mic" not in body, name
+    # The microphone is asked for by the call and, only if it was lost, again.
+    asked = re.findall(r"getUserMedia\(\{([^}]*)\}\)", script)
+    assert sorted(asked) == sorted(
+        [" audio: MIC_AUDIO ", " audio: MIC_AUDIO ", " video, audio: false "]
+    )
+    recover = function_body(script, "recoverMic")
+    assert "replaceTrack(track)" in recover and "applyMute()" in recover
+
+
+def test_the_camera_is_on_only_while_the_view_is_open_and_in_sight():
+    with client() as c:
+        script = c.get("/app.js").text
+    stop = function_body(script, "stopCamera")
+    assert "track.stop()" in stop and "srcObject = null" in stop
+    assert "stopCamera(camera)" in function_body(script, "closeCamera")
+    # Taking the photo lets the camera go before the picture is sent.
+    take = function_body(script, "takePhoto")
+    assert take.index("cameraFrame(video)") < take.index("closeCamera()") < take.index("sendPhoto(")
+    assert "closeCamera();" in function_body(script, "endCall")
+    visibility = function_body(script, "cameraVisibility")
+    assert "document.hidden" in visibility and "stopCamera(camera)" in visibility
+    for listener in (
+        'els.cameraDialog.addEventListener("close", closeCamera)',
+        'document.addEventListener("visibilitychange", cameraVisibility)',
+        'window.addEventListener("pagehide", closeCamera)',
+    ):
+        assert listener in script
+    # A late camera (closed, or out of sight, meanwhile) is let go at once.
+    start = function_body(script, "startCamera")
+    assert "camera.request !== request || document.hidden" in start
+
+
+def test_the_photo_model_keep_alive_is_offered_as_the_server_takes_it():
+    with client() as c:
+        page = c.get("/").text
+    field = page.split('<select id="photo-keep-alive"', 1)[1].split("</select>", 1)[0]
+    values = [int(v) for v in re.findall(r'<option value="(-?\d+)"', field)]
+    assert values == list(PHOTO_KEEP_ALIVES)
+    assert re.search(r'<option value="300"[^>]*>5 minutes<', field)

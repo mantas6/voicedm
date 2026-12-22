@@ -245,8 +245,9 @@ turn starts would drop a second message sent right behind it. So:
 
 ### Photos
 
-A photo sent during a call (`POST /api/sessions/{id}/photos`, `photos.py`) becomes
-the user's turn as a description of it. The model the user talks to usually cannot
+A photo taken during a call, with the camera in the page (below), is sent to the
+server (`POST /api/sessions/{id}/photos`, `photos.py`) and becomes the user's turn as
+a description of it. The model the user talks to usually cannot
 see, so the photo goes, alone, to a model that can: the **photo model**, a setting of
 the app (not of a session: it suits every session) on one of the Ollama servers.
 Only a model whose capabilities have `vision` can be chosen (from `/api/tags`, or
@@ -275,9 +276,9 @@ described, the silence timer waits (the user is waiting for it, not silent).
   under 120 words) and Reset to go back to it; stored as null while it is the default,
   as the silence message is.
 - **Limits:** a JPEG or PNG (told by its first bytes, whatever the request says), at
-  most 10 MB: 415 or 413 with the reason otherwise. The page scales the picture first
-  (long side 1568 pixels, JPEG at quality 0.85, on white), which is enough for small
-  writing and keeps it to a few hundred kilobytes.
+  most 10 MB: 415 or 413 with the reason otherwise. The page sends the camera's frame
+  scaled to 1568 pixels on its long side as a JPEG at quality 0.85, which is enough for
+  small writing and keeps it to a few hundred kilobytes.
 - **Errors** are said in plain words on the page and the call goes on: the photo
   model's server cannot be reached or did not answer in time, the model is gone, or it
   "cannot see pictures" (Ollama's refusal of a model without `vision`): 502. With no
@@ -292,19 +293,28 @@ context size and its cache of what it has read last.
 
 - **Another Ollama server than the chat model's:** nothing for the chat model. The
   photo model is loaded there with an 8192-token context (a picture takes a few
-  hundred to a few thousand tokens by model) and kept for 5 minutes (`keep_alive`
-  300): photos tend to come a few at a time, so the next one does not wait for it to
-  load, and after that its memory is free again.
+  hundred to a few thousand tokens by model) and kept loaded for the photo model's own
+  time (below).
 - **The same server, another model:** both must fit in its memory. If they do, the
   chat model is not touched. If not, loading the photo model pushes the chat model
   out, and the next reply waits for it to load again and to read the whole
-  conversation again. The 5 minutes then also bound how long the photo model takes
-  the chat model's room (Ollama would unload it sooner, but only once the chat model
-  is asked for, and that reply waits).
+  conversation again. The photo model's time then also bounds how long it takes the
+  chat model's room (Ollama would unload it sooner, but only once the chat model is
+  asked for, and that reply waits).
 - **The chat model itself:** no second model, no reload: the request keeps the
   session's own context size and keep-alive time, as a summary does. But it replaces
   the model's cache of the conversation with the photo, so the next reply reads the
   whole conversation again.
+
+**How long the photo model stays loaded** after a description is a setting with it
+(`keep_alive` in `photo_settings`): unloaded right after the description (Ollama's
+`keep_alive` 0), 5 minutes (the default), 30 minutes, 2 hours, 8 hours or no limit,
+the session's choices and "right after". A longer time makes the next photo faster
+(no load) and holds the server's memory longer. It applies to a photo model other than
+the call's own model on its server; that one keeps the session's own time, and the
+Model tab says so for the session shown. Checked on the real server: after a photo
+with 30 minutes, `/api/ps` gave the model 1797 s left; with "right after", it was no
+longer loaded a moment after the description.
 
 The Model tab says which of these applies to the session shown. Measured on a server
 without a graphics card, with a small model that can see (about 6 GB): a description
@@ -315,6 +325,59 @@ the shortest that was not. That model loaded beside a 4 GB chat model on the sam
 server did not push it out there. With the photo model as the chat model, the reply
 after a photo read all 508 tokens of the conversation again (7 s) instead of only the
 new turn.
+
+### The camera
+
+The Photo button opens a camera view in the page (`camera-dialog`): the live picture
+from the device's camera (the one facing away first, `facingMode: "environment"`), a
+shutter, a switch between cameras when there are several (on a phone the other way
+round, elsewhere the next one), and Cancel; it fills the screen on a phone, with the
+controls beside the picture when the phone is held sideways, and the camera facing
+the person is shown as a mirror (the photo is not). One press on the shutter takes the
+frame, closes the view and sends the photo: there is no confirm-or-retake step, as
+the app is used hands-free and in a hurry, the transcript shows the photo while it is
+looked at, and the next photo is one more press away. The first press on Photo asks
+the browser for the camera; nothing asks before. No camera, a refused permission, a
+camera in use by another app, or a page that is not secure (HTTPS or localhost) is
+said in the view in plain words, and the call goes on.
+
+The camera is on only while the view is open and the page is in sight: its tracks
+stop on Cancel (or Escape), on the shutter, on hang-up and on `pagehide`, and while
+the page is hidden (it opens again when the page is back with the view still open),
+so the system's camera light goes off. A camera that opens after the view was closed
+is let go at once.
+
+**The call is not touched.** The camera is asked for in a request of its own, for
+video alone (`audio: false`); the call's microphone track and its peer connection are
+left as they are. What a second capture does on phones:
+
+- Safari on iOS: a later `getUserMedia` that asks for a kind of media already
+  captured mutes the earlier track for good ([WebKit bug
+  179363](https://bugs.webkit.org/show_bug.cgi?id=179363), "expected behavior" in
+  2018; [webrtcHacks' Safari guide](https://webrtchacks.com/guide-to-safari-webrtc/),
+  section 3.4). Since [WebKit r291034](https://bugs.webkit.org/show_bug.cgi?id=237359)
+  (2022) a new capture of the same camera runs beside the old one, and one of another
+  camera stops the old one, as iOS cannot capture two cameras at once (bug 179363,
+  comment 30). A recent test on Safari 26 found the same ([Samvyo, 2026](https://www.samvyo.com/blog/video-sdk-on-ios-safari-why-the-camera-goes-black-without-an-error)),
+  and that iOS mutes the camera while the page is hidden. So the page never asks for
+  audio again while the call has the microphone, asks for video alone, and lets the
+  old camera go before it opens another.
+- Safari on iOS 15 played a call's sound through the earpiece, or more quietly, once
+  capture started, until the camera was stopped ([WebKit bug
+  230902](https://bugs.webkit.org/show_bug.cgi?id=230902), fixed in part in 15.2 and
+  15.4); later comments there find it gone. The camera's short life here keeps any such
+  change short; it needs checking on a phone.
+- Chrome on Android: no report was found of a video capture ending or muting a running
+  microphone capture; Chrome ends a microphone track that delivers no audio for a while
+  ([discuss-webrtc](https://groups.google.com/g/discuss-webrtc/c/uXgDFvSCi8s)), which
+  the next point covers too.
+
+Should a browser end the call's microphone track while the camera is open, or leave
+it muted two seconds after the camera closed (with the page in sight), the page asks
+for a new microphone as the call did and puts it in the call with
+`RTCRtpSender.replaceTrack`, keeping the mute button's state, without connecting
+again (`watchMic`, `recoverMic`); if that fails, a notice says so. A call's sound
+paused when the camera started is played again.
 
 ### Settings and mid-call changes
 
@@ -798,7 +861,9 @@ photo_settings (                 -- the photo model, for every session; one row
   id     INTEGER PRIMARY KEY CHECK (id = 1),
   server TEXT,                   -- Ollama server of the photo model; NULL: none chosen
   model  TEXT,                   -- the photo model; NULL: photos cannot be sent
-  prompt TEXT                    -- the owner's photo prompt; NULL: built-in
+  prompt TEXT,                   -- the owner's photo prompt; NULL: built-in
+  keep_alive INTEGER NOT NULL DEFAULT 300 -- seconds it stays loaded after a description,
+                                 -- when it is not the call's own model; 0: unloaded at once
 )
 
 prompts (                        -- saved system prompts, never pruned
@@ -1019,8 +1084,8 @@ The summary prompt is a config value; the budget follows each session's context 
 | `DELETE` | `/api/prompts/{id}` | Delete a saved prompt (204) |
 | `POST` | `/api/sessions/{id}/messages` | A message typed during a call: `{"text": ...}` goes to the call running on the session as the user's turn (see Typed messages); 204, 409 if no call runs on it, 422 for text that is empty after trimming or over 2000 characters |
 | `POST` | `/api/sessions/{id}/photos` | A photo sent during a call (the body: a JPEG or PNG, at most 10 MB): the photo model describes it and the call takes the description as the user's turn (see Photos); `{"description": ...}`, 409 if no call runs on it or no photo model is chosen, 413, 415, 502 when it could not be described |
-| `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "max_bytes"}` (model and server null for none, prompt null for the built-in one) |
-| `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none) and the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null) |
+| `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "max_bytes"}` (model and server null for none, prompt null for the built-in one; `keep_alives` the times that can be chosen) |
+| `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none) the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null) and `keep_alive` (one of 0, 300, 1800, 7200, 28800 and -1, else 422) |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
 | `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, and the speech recognisers offered (`stt_engines`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null) |
 
@@ -1232,16 +1297,15 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   the transcript when the server reports it as the user's words, as speech does. On a
   phone the sheet sits above the on-screen keyboard: the page lifts it by the part of
   the screen the visual viewport says is covered. Hanging up closes it.
-- Photo: a button beside Type, there only during a call, opens the device's picker
-  (`accept="image/*"`, which on a phone also offers the camera). With no photo model
-  chosen it says so in a notice whose link opens Settings at the choice. The page
-  scales the picture and sends it; the transcript shows the photo with "Looking at the
-  photo…" until the description comes, then the description marked PHOTO (and the
+- Photo: a button beside Type, there only during a call, opens the camera view (see
+  The camera); there is no file picker. With no photo model chosen it says so in a
+  notice whose link opens Settings at the choice. The shutter sends the photo; the
+  transcript shows it with "Looking at the photo…" until the description comes, then the description marked PHOTO (and the
   reply follows), or "Not described:" and the reason. The preview stays for as long as
   the page is open; a stored photo shows its description alone. The Model tab has a
   Photos section, for every session: the photo model (the models that can see, by
   server, or none), what that choice costs on the model server for the session shown,
-  and the photo prompt with Reset.
+  how long the photo model stays loaded, and the photo prompt with Reset.
 - Works on a phone-width screen. Pinch and double-tap zoom are off, as an accidental
   zoom during a call breaks the single-screen layout: the viewport limits zooming,
   `touch-action: pan-x pan-y` on the page covers iOS Safari (which ignores those

@@ -78,9 +78,17 @@ const els = {
   sendMessage: $("send-message"),
   closeMessage: $("close-message"),
   sendPhoto: $("send-photo"),
-  photoInput: $("photo-input"),
+  cameraDialog: $("camera-dialog"),
+  cameraVideo: $("camera-video"),
+  cameraNote: $("camera-note"),
+  closeCamera: $("close-camera"),
+  takePhoto: $("take-photo"),
+  switchCamera: $("switch-camera"),
   photoModel: $("photo-model"),
   photoModelHint: $("photo-model-hint"),
+  photoKeepAliveField: $("photo-keep-alive-field"),
+  photoKeepAlive: $("photo-keep-alive"),
+  photoKeepAliveHint: $("photo-keep-alive-hint"),
   photoPromptField: $("photo-prompt-field"),
   photoPrompt: $("photo-prompt"),
   resetPhotoPrompt: $("reset-photo-prompt"),
@@ -187,6 +195,14 @@ const state = {
   photoDraft: null, // the photo prompt typed and not stored yet
   photoSaving: null, // the photo prompt being sent
   describing: false, // a photo is on its way to be described
+  // The camera view while it is open: { stream (null while the camera is off),
+  // facing ("user", "environment" or null), deviceId, devices (the cameras' ids),
+  // request (counts the camera's openings, so a late one is let go) }.
+  camera: null,
+  // The call's microphone track while the camera is open and for a moment after:
+  // { track, stop } (see `watchMic`).
+  micWatch: null,
+  recoveringMic: false, // a new microphone is being asked for (`recoverMic`)
   // Each photo's preview, by its description, for as long as the page is open.
   photoPreviews: new Map(),
 };
@@ -2038,6 +2054,9 @@ function micError(err) {
   }
 }
 
+// What the call asks of the microphone.
+const MIC_AUDIO = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+
 // Browsers only give pages on a secure origin (HTTPS or localhost) the microphone.
 function micUnavailable() {
   if (window.isSecureContext && navigator.mediaDevices?.getUserMedia) return null;
@@ -2079,9 +2098,7 @@ async function call(takeOver = false) {
   prepareCues();
   let mic;
   try {
-    mic = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
+    mic = await navigator.mediaDevices.getUserMedia({ audio: MIC_AUDIO });
   } catch (err) {
     if (state.call === call) endCall("Call failed", "error");
     setNotice("mic", "error", micError(err));
@@ -2321,6 +2338,7 @@ function endCall(message = "Call ended", stateName = "idle") {
     state.pc = null;
     peer.close();
   }
+  closeCamera();
   if (state.mic) {
     for (const track of state.mic.getTracks()) track.stop();
     state.mic = null;
@@ -2752,11 +2770,11 @@ function renderPhotoControls() {
   els.sendPhoto.disabled = !canType() || state.describing;
   els.sendPhoto.title = state.photo && !state.photo.model
     ? "No model is chosen to describe photos"
-    : "Send a photo: a model that can see describes it to the bot";
+    : "Take a photo: a model that can see describes it to the bot";
 }
 
-// The Photo button: the system's picker (camera or library), once a photo model is
-// chosen; without one, a notice that leads to the setting.
+// The Photo button: the camera view, once a photo model is chosen; without one, a
+// notice that leads to the setting.
 function pickPhoto() {
   if (!canType() || state.describing) return;
   if (state.photo && !state.photo.model) {
@@ -2767,8 +2785,7 @@ function pickPhoto() {
     return;
   }
   setNotice("photo");
-  els.photoInput.value = "";
-  els.photoInput.click();
+  openCamera();
 }
 
 function openPhotoSettings() {
@@ -2779,42 +2796,27 @@ function openPhotoSettings() {
   els.photoModel.focus();
 }
 
-// The picture scaled down to PHOTO_SIDE on its longest side, as a JPEG, which also
-// turns any format the browser can show into one the server takes.
-async function scaledPhoto(file) {
-  const url = URL.createObjectURL(file);
-  try {
-    const image = new Image();
-    image.src = url;
-    await image.decode();
-    const scale = Math.min(1, PHOTO_SIDE / Math.max(image.naturalWidth, image.naturalHeight));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-    const context = canvas.getContext("2d");
-    context.fillStyle = "#ffffff"; // under a transparent picture, as JPEG has none
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(image, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise((done) => canvas.toBlob(done, "image/jpeg", PHOTO_QUALITY));
-    if (!blob) throw new Error("the picture could not be made smaller");
-    return blob;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+// The frame the camera shows now, on a canvas, scaled down to PHOTO_SIDE on its
+// longest side. Drawn at once, so the camera can be let go before it is encoded.
+function cameraFrame(video) {
+  const width = video.videoWidth;
+  const height = video.videoHeight;
+  const scale = Math.min(1, PHOTO_SIDE / Math.max(width, height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
+  canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+  return canvas;
 }
 
-async function sendPhoto() {
-  const file = els.photoInput.files?.[0];
-  els.photoInput.value = "";
-  if (!file || !canType() || state.describing) return;
-  const call = state.call;
-  let blob;
-  try {
-    blob = await scaledPhoto(file);
-  } catch {
-    setNotice("photo", "error", "This browser cannot open that picture. Try a JPEG or PNG.");
+// A photo taken in the camera view (a JPEG): the photo model describes it, and the
+// call takes the description as the user's turn.
+async function sendPhoto(blob) {
+  if (!canType() || state.describing) {
+    setNotice("photo", "error", "The photo was not sent: the call is not connected.");
     return;
   }
+  const call = state.call;
   state.describing = true;
   renderPhotoControls();
   const preview = URL.createObjectURL(blob);
@@ -2857,6 +2859,239 @@ async function sendPhoto() {
   }
 }
 
+// -- the camera: a photo taken in the page during a call --
+//
+// The camera is asked for alone (video, no audio) and on its own: the call's
+// microphone and its peer connection are left as they are. On iOS a second capture of
+// a kind already captured mutes the earlier track for good (WebKit bug 179363), so
+// the microphone is never asked for again while the call has it; a camera asked for
+// while another runs stops that one (since WebKit r291034), and phones open one
+// camera at a time, so a switch lets the old one go first. The camera is on only while
+// the view is open and the page is in sight. Should a browser stop or mute the call's
+// microphone all the same, `watchMic` puts a new one in its place.
+
+// The size asked of the camera: the photo is scaled to PHOTO_SIDE anyway.
+const CAMERA_VIDEO = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+// How long after the camera closes a microphone still muted counts as lost to it.
+const MIC_WATCH_MS = 2000;
+
+// Browsers only give pages on a secure origin (HTTPS or localhost) the camera.
+function cameraUnavailable() {
+  if (window.isSecureContext && navigator.mediaDevices?.getUserMedia) return null;
+  return "The camera is only available on a secure page. Open voicedm over HTTPS or on localhost.";
+}
+
+function cameraError(err) {
+  switch (err?.name) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return "The camera is not allowed for this page. Allow it in the browser's site settings, then press Photo again.";
+    case "NotFoundError":
+    case "OverconstrainedError":
+      return "No camera was found.";
+    case "NotReadableError":
+    case "AbortError":
+      return "The camera could not be opened; another app may be using it.";
+    default:
+      return `The camera could not be opened: ${err?.message ?? err}`;
+  }
+}
+
+function showCameraNote(text) {
+  els.cameraNote.textContent = text ?? "";
+  els.cameraNote.hidden = !text;
+}
+
+function openCamera() {
+  if (els.cameraDialog.open) return;
+  state.camera = { stream: null, facing: "environment", deviceId: null, devices: [], request: 0 };
+  els.takePhoto.disabled = true;
+  els.switchCamera.hidden = true;
+  els.cameraVideo.classList.remove("mirrored");
+  showCameraNote(null);
+  els.cameraDialog.showModal();
+  watchMic();
+  startCamera();
+}
+
+// Let the camera go (the view stays as it is).
+function stopCamera(camera) {
+  camera.request += 1; // an opening still on its way is let go when it comes
+  for (const track of camera.stream?.getTracks() ?? []) track.stop();
+  camera.stream = null;
+  els.cameraVideo.srcObject = null;
+  els.takePhoto.disabled = true;
+}
+
+// Open the camera in the view: the one facing away first, or `choice`: { deviceId }
+// or { facing } (exactly that way). True once it shows.
+async function startCamera(choice = {}) {
+  const camera = state.camera;
+  if (!camera) return false;
+  const blocked = cameraUnavailable();
+  if (blocked) {
+    showCameraNote(blocked);
+    return false;
+  }
+  stopCamera(camera);
+  const request = camera.request;
+  let video = { ...CAMERA_VIDEO, facingMode: { ideal: "environment" } };
+  if (choice.deviceId) video = { ...CAMERA_VIDEO, deviceId: { exact: choice.deviceId } };
+  else if (choice.facing) video = { ...CAMERA_VIDEO, facingMode: { exact: choice.facing } };
+  else if (camera.deviceId) video = { ...CAMERA_VIDEO, deviceId: { exact: camera.deviceId } };
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+  } catch (err) {
+    if (state.camera === camera && camera.request === request) showCameraNote(cameraError(err));
+    return false;
+  }
+  if (state.camera !== camera || camera.request !== request || document.hidden) {
+    for (const track of stream.getTracks()) track.stop();
+    return false;
+  }
+  camera.stream = stream;
+  const track = stream.getVideoTracks()[0];
+  const settings = track.getSettings?.() ?? {};
+  camera.deviceId = settings.deviceId ?? null;
+  camera.facing = settings.facingMode || null;
+  track.addEventListener("ended", () => {
+    // Stopped by the browser or the system (another app took the camera, say); the
+    // page's own stop fires nothing.
+    if (state.camera !== camera || camera.stream !== stream) return;
+    stopCamera(camera);
+    showCameraNote("The camera stopped. Press Cancel, then Photo to try again.");
+  });
+  els.cameraVideo.classList.toggle("mirrored", camera.facing === "user");
+  els.cameraVideo.srcObject = stream;
+  els.cameraVideo.play().catch(() => {});
+  showCameraNote(null);
+  listCameras(camera); // the shutter works once the frames come (`loadedmetadata`)
+  return true;
+}
+
+// The switch shows when there is more than one camera; their ids, and so their
+// number, are known once the camera is allowed.
+async function listCameras(camera) {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    camera.devices = devices.filter((d) => d.kind === "videoinput").map((d) => d.deviceId);
+  } catch {
+    camera.devices = [];
+  }
+  if (state.camera === camera) els.switchCamera.hidden = camera.devices.length < 2;
+}
+
+// The other camera: on a phone the one facing the other way (a phone's several back
+// cameras all face away), elsewhere the next one in the list.
+async function switchCamera() {
+  const camera = state.camera;
+  if (!camera || camera.devices.length < 2) return;
+  if (camera.facing === "user" || camera.facing === "environment") {
+    const other = camera.facing === "user" ? "environment" : "user";
+    if (await startCamera({ facing: other })) return;
+    if (state.camera !== camera) return;
+  }
+  const at = camera.devices.indexOf(camera.deviceId);
+  await startCamera({ deviceId: camera.devices[(at + 1) % camera.devices.length] });
+}
+
+// The shutter: the frame shown now goes to be described, and the view closes so the
+// transcript, where the photo is being looked at, is in sight. No second step: the
+// next photo is one more press away.
+async function takePhoto() {
+  const video = els.cameraVideo;
+  if (!state.camera?.stream || !video.videoWidth) return;
+  const canvas = cameraFrame(video);
+  closeCamera();
+  const blob = await new Promise((done) => canvas.toBlob(done, "image/jpeg", PHOTO_QUALITY));
+  if (!blob) {
+    setNotice("photo", "error", "The photo could not be made.");
+    return;
+  }
+  sendPhoto(blob);
+}
+
+// Close the view and let the camera go: Cancel, Escape, a photo taken, the call's end
+// or the page going away.
+function closeCamera() {
+  const camera = state.camera;
+  state.camera = null;
+  if (camera) stopCamera(camera);
+  if (els.cameraDialog.open) els.cameraDialog.close();
+  if (camera) micAfterCamera();
+}
+
+// The camera is let go while the page is out of sight, and opened again when it comes
+// back with the view still open.
+function cameraVisibility() {
+  const camera = state.camera;
+  if (!camera) return;
+  if (document.hidden) {
+    stopCamera(camera);
+  } else if (!camera.stream) {
+    startCamera();
+  }
+}
+
+// The call's microphone while the camera is open: a track the browser ends, or mutes
+// and does not unmute by the time the camera is let go, is replaced (`recoverMic`).
+function watchMic() {
+  const track = state.mic?.getAudioTracks()[0];
+  if (!track || state.micWatch?.track === track) return;
+  const watch = { track };
+  const lost = () => {
+    if (state.micWatch !== watch) return;
+    if (track.readyState === "ended") recoverMic(track);
+  };
+  track.addEventListener("ended", lost);
+  watch.stop = () => track.removeEventListener("ended", lost);
+  state.micWatch = watch;
+}
+
+function micAfterCamera() {
+  const watch = state.micWatch;
+  if (!watch) return;
+  // A paused call's sound (iOS pauses it at times when capture starts) goes on.
+  if (inCall() && els.remote.srcObject && els.remote.paused) els.remote.play().catch(() => {});
+  setTimeout(() => {
+    if (state.micWatch !== watch || els.cameraDialog.open) return;
+    watch.stop();
+    state.micWatch = null;
+    const track = watch.track;
+    const stillMuted = track.muted && !document.hidden;
+    if (inCall() && (track.readyState === "ended" || stillMuted)) recoverMic(track);
+  }, MIC_WATCH_MS);
+}
+
+// A new microphone in the place of `lost` (ended, or muted for good): asked for as
+// the call asked for it, it goes into the call's peer connection as the same
+// sender's track, so the call does not connect again; the mute button's state holds.
+async function recoverMic(lost) {
+  const call = state.call;
+  const old = state.mic;
+  if (!call || !old || old.getAudioTracks()[0] !== lost || state.recoveringMic) return;
+  state.recoveringMic = true;
+  try {
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: MIC_AUDIO });
+    if (state.call !== call || state.mic !== old) {
+      for (const track of mic.getTracks()) track.stop();
+      return;
+    }
+    const track = mic.getAudioTracks()[0];
+    const sender = state.pc?.getSenders().find((s) => s.track === lost);
+    await sender?.replaceTrack(track);
+    for (const t of old.getTracks()) t.stop();
+    state.mic = mic;
+    applyMute();
+    console.info("voicedm: the microphone stopped when the camera opened; a new one took its place");
+  } catch (err) {
+    setNotice("mic", "error", `The microphone stopped when the camera opened. ${micError(err)}`);
+  } finally {
+    state.recoveringMic = false;
+  }
+}
+
 // -- photo settings, at the end of the Model tab: of the app, not of the session --
 
 // The models that can see, by server: from /api/models (`vision` in a model's
@@ -2889,6 +3124,9 @@ function renderPhotoSettings() {
   }
   els.photoModel.value = chosen;
   els.photoModelHint.textContent = photoHint(photo);
+  els.photoKeepAlive.value = String(photo.keep_alive);
+  els.photoKeepAliveHint.textContent = photoKeepAliveHint(photo);
+  els.photoKeepAliveField.classList.toggle("inactive", !photo.model);
   if (document.activeElement !== els.photoPrompt) {
     els.photoPrompt.value = state.photoDraft ?? photo.prompt_effective;
   }
@@ -2913,6 +3151,16 @@ function photoHint(photo) {
   return "On the same server as this session's model: both must fit in its memory, or describing a photo pushes the chat model out, and the next reply waits for it to load and read the conversation again.";
 }
 
+// What the time trades, and whether it applies to the session shown.
+function photoKeepAliveHint(photo) {
+  const trade = "A longer time makes the next photo faster and holds the server's memory longer.";
+  const s = state.session;
+  if (photo.model && s && s.model === photo.model && sessionServer(s) === photo.server) {
+    return `${trade} Not with this session: its photo model is its own model, which stays loaded as “Keep the model loaded” above says.`;
+  }
+  return trade;
+}
+
 function renderPhotoPromptState() {
   const photo = state.photo;
   const own = els.photoPrompt.value.trim() !== photo.prompt_default;
@@ -2934,6 +3182,10 @@ async function patchPhotoSettings(changes) {
     if (state.session) renderPhotoSettings();
     renderPhotoControls();
   }
+}
+
+function choosePhotoKeepAlive() {
+  return patchPhotoSettings({ keep_alive: Number(els.photoKeepAlive.value) });
 }
 
 async function choosePhotoModel() {
@@ -3216,8 +3468,17 @@ els.settings.addEventListener("click", (event) => {
 
 els.openMessage.addEventListener("click", openMessage);
 els.sendPhoto.addEventListener("click", pickPhoto);
-els.photoInput.addEventListener("change", sendPhoto);
+els.takePhoto.addEventListener("click", takePhoto);
+els.cameraVideo.addEventListener("loadedmetadata", () => {
+  els.takePhoto.disabled = !state.camera?.stream;
+});
+els.switchCamera.addEventListener("click", switchCamera);
+els.closeCamera.addEventListener("click", closeCamera);
+els.cameraDialog.addEventListener("close", closeCamera);
+document.addEventListener("visibilitychange", cameraVisibility);
+window.addEventListener("pagehide", closeCamera);
 els.photoModel.addEventListener("change", choosePhotoModel);
+els.photoKeepAlive.addEventListener("change", choosePhotoKeepAlive);
 els.photoPrompt.addEventListener("input", () => {
   state.photoDraft = els.photoPrompt.value;
   if (state.photo) renderPhotoPromptState();

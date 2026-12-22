@@ -34,8 +34,8 @@ def test_fresh_database_gets_the_schema(tmp_path):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
     assert columns == {"id", "name", "text", "created_at", "updated_at"}
     columns = {row[1] for row in conn.execute("PRAGMA table_info(photo_settings)")}
-    assert columns == {"id", "server", "model", "prompt"}
-    assert conn.execute("SELECT * FROM photo_settings").fetchall() == [(1, None, None, None)]
+    assert columns == {"id", "server", "model", "prompt", "keep_alive"}
+    assert conn.execute("SELECT * FROM photo_settings").fetchall() == [(1, None, None, None, 300)]
     conn.close()
     s.close()
 
