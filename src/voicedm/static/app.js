@@ -334,11 +334,13 @@ function renderSessions() {
   for (const session of state.sessions) {
     const button = el("button");
     button.type = "button";
-    const meta = `${messageCount(session)} · ${relativeTime(session.updated_at)}`;
-    button.append(
-      el("span", "session-title", session.title || "Untitled session"),
-      el("span", "session-meta", session.in_call ? `${meta} · in a call` : meta),
-    );
+    // A long session is never deleted for not being used: say it is kept.
+    const parts = [messageCount(session), relativeTime(session.updated_at)];
+    if (session.kept) parts.push("kept");
+    if (session.in_call) parts.push("in a call");
+    const meta = el("span", "session-meta", parts.join(" · "));
+    if (session.kept) meta.title = "Long enough to be kept however long it is not used";
+    button.append(el("span", "session-title", session.title || "Untitled session"), meta);
     const current = state.session?.id === session.id;
     button.setAttribute("aria-current", String(current));
     button.disabled = inCall() && !current;

@@ -135,6 +135,9 @@ class Config:
     # Sessions not used for this many days are deleted with their messages; 0 keeps
     # them all.
     session_max_age_days: int = 14
+    # A session with at least this many messages (as the session list counts them:
+    # silences left out) is never deleted for its age; 0 lets every unused session go.
+    session_keep_messages: int = 200
     # Loguru level for the service's log; DEBUG adds Pipecat's per-frame detail
     # (including conversation text).
     log_level: str = "INFO"
@@ -174,9 +177,12 @@ class Config:
 
         defaults = cls()
         max_age = int(get("SESSION_MAX_AGE_DAYS") or defaults.session_max_age_days)
+        keep_messages = int(get("SESSION_KEEP_MESSAGES") or defaults.session_keep_messages)
         parakeet = (get("PARAKEET") or defaults.parakeet or "off").lower()
         if max_age < 0:
             raise ValueError("VOICEDM_SESSION_MAX_AGE_DAYS must be a number of days, or 0")
+        if keep_messages < 0:
+            raise ValueError("VOICEDM_SESSION_KEEP_MESSAGES must be a number of messages, or 0")
         return cls(
             host=get("HOST") or defaults.host,
             port=int(get("PORT") or defaults.port),
@@ -192,5 +198,6 @@ class Config:
             summary_prompt=get("SUMMARY_PROMPT") or defaults.summary_prompt,
             summary_timeout=float(get("SUMMARY_TIMEOUT") or defaults.summary_timeout),
             session_max_age_days=max_age,
+            session_keep_messages=keep_messages,
             log_level=(get("LOG_LEVEL") or defaults.log_level).upper(),
         )

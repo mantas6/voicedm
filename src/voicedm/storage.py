@@ -432,12 +432,17 @@ class Storage:
         """Delete a session and its messages for good. False if no such session."""
         return await self._run(self._delete_session, session_id)
 
-    async def unused_sessions(self, since: datetime) -> list[int]:
-        """The ids of the sessions last used before ``since``."""
+    async def unused_sessions(self, since: datetime, keep_messages: int = 0) -> list[int]:
+        """The ids of the sessions last used before ``since``, leaving out those with at
+        least ``keep_messages`` messages (counted as the session list counts them,
+        silences left out); 0 leaves none out."""
 
         def unused() -> list[int]:
             rows = self._conn.execute(
-                "SELECT id FROM sessions WHERE updated_at < ? ORDER BY id", (timestamp(since),)
+                "SELECT s.id FROM sessions s WHERE s.updated_at < ?"
+                f" AND (? = 0 OR (SELECT count(*) FROM messages m WHERE {SPOKEN}) < ?)"
+                " ORDER BY s.id",
+                (timestamp(since), keep_messages, keep_messages),
             )
             return [row[0] for row in rows]
 

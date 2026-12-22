@@ -21,6 +21,7 @@ def test_defaults():
     assert config.summary_prompt == DEFAULT_SUMMARY_PROMPT
     assert config.summary_timeout == 300.0
     assert config.session_max_age_days == 14
+    assert config.session_keep_messages == 200
 
 
 def test_overrides():
@@ -39,6 +40,7 @@ def test_overrides():
             "VOICEDM_SUMMARY_PROMPT": "Summarise.",
             "VOICEDM_SUMMARY_TIMEOUT": "60",
             "VOICEDM_SESSION_MAX_AGE_DAYS": "30",
+            "VOICEDM_SESSION_KEEP_MESSAGES": "50",
         }
     )
     assert config.host == "127.0.0.1"
@@ -54,6 +56,7 @@ def test_overrides():
     assert config.summary_prompt == "Summarise."
     assert config.summary_timeout == 60.0
     assert config.session_max_age_days == 30
+    assert config.session_keep_messages == 50
 
 
 def test_empty_values_fall_back_to_defaults():
@@ -66,6 +69,12 @@ def test_session_max_age_can_be_off_but_not_negative():
     assert Config.from_env({"VOICEDM_SESSION_MAX_AGE_DAYS": "0"}).session_max_age_days == 0
     with pytest.raises(ValueError):
         Config.from_env({"VOICEDM_SESSION_MAX_AGE_DAYS": "-1"})
+
+
+def test_keeping_long_sessions_can_be_off_but_not_negative():
+    assert Config.from_env({"VOICEDM_SESSION_KEEP_MESSAGES": "0"}).session_keep_messages == 0
+    with pytest.raises(ValueError):
+        Config.from_env({"VOICEDM_SESSION_KEEP_MESSAGES": "-1"})
 
 
 def test_several_ollama_servers_in_order_without_repeats():

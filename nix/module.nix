@@ -24,6 +24,7 @@ let
     VOICEDM_OLLAMA_URL = lib.concatStringsSep "," cfg.ollamaUrls;
     VOICEDM_CHATTERBOX_URL = cfg.chatterboxUrl;
     VOICEDM_SESSION_MAX_AGE_DAYS = toString cfg.sessionMaxAgeDays;
+    VOICEDM_SESSION_KEEP_MESSAGES = toString cfg.sessionKeepMessages;
     VOICEDM_WHISPER_MODEL =
       if cfg.whisperModelPath != null then "${cfg.whisperModelPath}" else cfg.whisperModel;
     VOICEDM_PARAKEET = if cfg.parakeet.enable then cfg.parakeet.variant else "off";
@@ -178,6 +179,17 @@ in
         Sessions not used for this many days are deleted with their messages, at
         start and then hourly; the session a call is running on is kept. 0 keeps
         every session.
+      '';
+    };
+
+    sessionKeepMessages = mkOption {
+      type = types.ints.unsigned;
+      default = 200;
+      example = 0;
+      description = ''
+        A session with at least this many messages (silences not counted) is never
+        deleted for not being used, however old it is. 0 lets every unused session
+        go after `sessionMaxAgeDays`.
       '';
     };
 

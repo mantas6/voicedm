@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from voicedm import app as app_module
 from voicedm.app import create_app, prune_sessions
 from voicedm.config import Config
-from voicedm.storage import Storage, timestamp
+from voicedm.storage import SILENCE, Storage, timestamp
 
 CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
 NOW = datetime(2026, 6, 15, 12, 0, tzinfo=UTC)
@@ -66,6 +66,51 @@ async def test_age_is_counted_in_days(store):
     assert await store.get_session(session) is None
 
 
+async def long_session(
+    store: Storage, days_ago: float, spoken: int, silences: int = 0, now: datetime = NOW
+) -> int:
+    """A session used ``days_ago`` with ``spoken`` user and assistant messages and
+    ``silences`` silence messages."""
+    session = await store.create_session("m", "v", "p")
+    for i in range(spoken):
+        await store.add_message(session["id"], ("user", "assistant")[i % 2], f"line {i}")
+    for _ in range(silences):
+        await store.add_message(session["id"], "user", "(silence)", kind=SILENCE)
+    last_used(store, session["id"], days_ago, now)
+    return session["id"]
+
+
+async def test_sessions_with_enough_messages_are_kept_however_old(store):
+    # At least ``keep_messages`` keeps a session: 3 is enough, 2 is not.
+    long = await long_session(store, 400, 3)
+    longer = await long_session(store, 30, 4)
+    short = await long_session(store, 30, 2)
+    assert await prune_sessions(store, 14, lambda: None, now=NOW, keep_messages=3) == 1
+    assert {s["id"] for s in await store.list_sessions()} == {long, longer}
+    assert await store.get_session(short) is None
+    assert len(await store.messages(long)) == 3
+
+
+async def test_silences_do_not_make_a_session_long(store):
+    padded = await long_session(store, 30, 2, silences=5)
+    assert await prune_sessions(store, 14, lambda: None, now=NOW, keep_messages=3) == 1
+    assert await store.get_session(padded) is None
+
+
+async def test_keep_messages_zero_lets_long_sessions_go(store):
+    long = await long_session(store, 30, 5)
+    assert await prune_sessions(store, 14, lambda: None, now=NOW, keep_messages=0) == 1
+    assert await store.get_session(long) is None
+
+
+async def test_a_kept_long_session_can_still_be_deleted(store):
+    long = await long_session(store, 400, 3)
+    assert await prune_sessions(store, 14, lambda: None, now=NOW, keep_messages=3) == 0
+    assert await store.delete_session(long)
+    assert await store.get_session(long) is None
+    assert await store.messages(long) == []
+
+
 def old_database(tmp_path, days_ago: float) -> tuple[int, int]:
     """A database in ``tmp_path`` with one session used ``days_ago`` and one today."""
     store = Storage.in_dir(tmp_path)
@@ -94,6 +139,33 @@ def test_max_age_zero_keeps_every_session(tmp_path):
     old, recent = old_database(tmp_path, 400)
     with client_for(replace(CONFIG, data_dir=tmp_path, session_max_age_days=0)) as client:
         assert [s["id"] for s in client.get("/api/sessions").json()] == [recent, old]
+
+
+def test_startup_keeps_long_sessions_and_lists_them_as_kept(tmp_path):
+    store, now = Storage.in_dir(tmp_path), datetime.now(UTC)
+    long = asyncio.run(long_session(store, 0, 2, now=now))
+    short = asyncio.run(long_session(store, 0, 1, now=now))
+    old_long = asyncio.run(long_session(store, 100, 2, now=now))
+    old_short = asyncio.run(long_session(store, 100, 1, now=now))
+    store.close()
+    with client_for(replace(CONFIG, data_dir=tmp_path, session_keep_messages=2)) as client:
+        listed = {s["id"]: s["kept"] for s in client.get("/api/sessions").json()}
+        assert listed == {long: True, short: False, old_long: True}
+        assert client.get(f"/api/sessions/{old_short}").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"session_keep_messages": 0}, {"session_max_age_days": 0}],
+    ids=["off", "no-pruning"],
+)
+def test_no_session_is_listed_as_kept_when_the_rule_does_not_apply(tmp_path, changes):
+    store = Storage.in_dir(tmp_path)
+    long = asyncio.run(long_session(store, 0, 3, now=datetime.now(UTC)))
+    store.close()
+    config = replace(CONFIG, data_dir=tmp_path, **{"session_keep_messages": 2, **changes})
+    with client_for(config) as client:
+        assert [(s["id"], s["kept"]) for s in client.get("/api/sessions").json()] == [(long, False)]
 
 
 def test_pruning_goes_on_while_running_and_spares_the_call(tmp_path, monkeypatch):

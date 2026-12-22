@@ -713,7 +713,12 @@ prompts (                        -- saved system prompts, never pruned
   message or a settings change) is more than `VOICEDM_SESSION_MAX_AGE_DAYS` ago
   (default 14; 0 turns this off) is deleted with its messages: once at startup, then
   hourly from a background task that ends with the app. The session a call is running
-  on is never deleted. The count is logged when any went.
+  on is never deleted. Neither is a long session: one with at least
+  `VOICEDM_SESSION_KEEP_MESSAGES` messages (default 200; 0 turns this off, so that
+  every unused session goes), however old it is. Its messages are counted as the
+  session list counts them: the stored user and assistant messages, silences left
+  out. The query that picks the sessions to delete counts them; nothing is loaded.
+  The count is logged when any went.
 - Saved prompts are a library of named system prompts that outlives the sessions. A
   session keeps its own copy of the prompt text: picking a saved prompt copies its
   text into the session, and changing or deleting a saved prompt later changes no
@@ -845,7 +850,7 @@ The summary prompt is a config value; the budget follows each session's context 
 | `GET` | `/` | Page (static files; the browser re-checks them on every load, so an update shows up at once) |
 | `GET` | `/api/models` | Installed models of each Ollama server: `[{"server": name, "models": [{"name", "size", "parameter_size", "quantization_level", "family", "capabilities", "loaded", "reasoned"}], "error": null or reason}]` (`size` in bytes, null when unknown, as are the three texts; `capabilities` a list, empty when unknown; see "Settings and mid-call changes") |
 | `GET` | `/api/voices` | Chatterbox voices |
-| `GET` | `/api/sessions` | List sessions |
+| `GET` | `/api/sessions` | List sessions, each with `message_count`, `in_call` and `kept` (long enough never to be deleted for not being used; false while no session is deleted for that) |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
@@ -898,6 +903,11 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   bar as plain text, "Untitled session" while it has no messages. During a call the
   server sends `{"type": "saved"}` after storing each message, and the page reloads the
   session list and the title from it.
+  Each entry in the list says how many messages it has and when it was last used,
+  "kept" when it is long enough never to be deleted for not being used (`kept` from
+  the API; its tooltip says why), and "in a call" while one runs on it. When the
+  session shown has been deleted for not being used, a notice says so and the page
+  moves on to another.
 - Model, voice, context size, system prompt, "voice actions as sounds" and "ask the
   model for sound tags" controls for
   the current session, in a Settings panel over the chat (a modal `<dialog>`): a
@@ -1294,6 +1304,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_SUMMARY_PROMPT` | built in | Instructions for writing the summary |
 | `VOICEDM_SUMMARY_TIMEOUT` | `300` | Seconds for one summarisation request |
 | `VOICEDM_SESSION_MAX_AGE_DAYS` | `14` | Sessions not used for this many days are deleted; `0` keeps them all |
+| `VOICEDM_SESSION_KEEP_MESSAGES` | `200` | Sessions with at least this many messages (silences not counted) are never deleted for their age; `0` lets them go too |
 | `VOICEDM_LOG_LEVEL` | `INFO` | Log level; `DEBUG` adds Pipecat's per-frame detail, including conversation text |
 
 The summary settings have no dedicated NixOS module options; set them through the
@@ -1354,6 +1365,8 @@ docs/
   - `whisperModelPath`: a local CTranslate2 Whisper model directory used instead of
     `whisperModel`, with `HF_HUB_OFFLINE=1`, for hosts without Hugging Face access
     (and the VM test). `VOICEDM_WHISPER_MODEL` takes a model name or such a directory.
+  - `sessionMaxAgeDays` (default 14) and `sessionKeepMessages` (default 200), as
+    `VOICEDM_SESSION_MAX_AGE_DAYS` and `VOICEDM_SESSION_KEEP_MESSAGES`
   - `parakeet.enable` (default true) and `parakeet.variant` (`fp32` or `int8`), as
     `VOICEDM_PARAKEET`. Parakeet is downloaded by the first call that uses it, into
     the state directory, so the sandbox needs nothing more (the unit can already

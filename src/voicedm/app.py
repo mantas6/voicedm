@@ -118,17 +118,20 @@ async def prune_sessions(
     max_age_days: int,
     in_call: Callable[[], int | None],
     now: datetime | None = None,
+    keep_messages: int = 0,
 ) -> int:
     """Delete the sessions not used for ``max_age_days``, with their messages; return
     how many went.
 
     ``in_call`` gives the session a call is running on, which is kept however old it
     is: a call can go on for a while before its first message is saved. It is asked
-    again for each session, as a call can start meanwhile.
+    again for each session, as a call can start meanwhile. A session with at least
+    ``keep_messages`` messages (silences left out) is kept however old it is too; 0
+    keeps none for that.
     """
     since = (now or datetime.now(UTC)) - timedelta(days=max_age_days)
     deleted = 0
-    for session_id in await store.unused_sessions(since):
+    for session_id in await store.unused_sessions(since, keep_messages):
         if session_id != in_call() and await store.delete_session(session_id):
             deleted += 1
     if deleted:
@@ -428,7 +431,12 @@ def create_app(
 
     async def prune(store: Storage) -> None:
         try:
-            await prune_sessions(store, config.session_max_age_days, in_call)
+            await prune_sessions(
+                store,
+                config.session_max_age_days,
+                in_call,
+                keep_messages=config.session_keep_messages,
+            )
         except Exception:
             logger.exception("Deleting unused sessions failed")
 
@@ -551,9 +559,21 @@ def create_app(
             logger.warning(f"Listing voices failed: {e}")
             raise HTTPException(status_code=502, detail=explain(e, CHATTERBOX)) from e
 
+    def kept_for_length(session: dict) -> bool:
+        """Whether the session is long enough never to be deleted for not being used
+        (false while unused sessions are not deleted at all)."""
+        keep = config.session_keep_messages
+        return bool(config.session_max_age_days and keep and session["message_count"] >= keep)
+
     @app.get("/api/sessions")
     async def list_sessions(request: Request) -> list[dict]:
-        return [with_call_state(s) for s in await store_of(request).list_sessions()]
+        """All sessions, most recently used first, each with ``message_count``,
+        ``in_call`` and ``kept``: whether it is long enough never to be deleted for not
+        being used (see ``VOICEDM_SESSION_KEEP_MESSAGES``)."""
+        return [
+            {**with_call_state(s), "kept": kept_for_length(s)}
+            for s in await store_of(request).list_sessions()
+        ]
 
     @app.post("/api/sessions", status_code=201)
     async def new_session(request: Request, body: NewSession | None = None) -> dict:
