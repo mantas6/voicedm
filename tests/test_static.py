@@ -10,7 +10,7 @@ from fakes import FakeBot
 from fastapi.testclient import TestClient
 
 from voicedm import app as app_module
-from voicedm.config import Config
+from voicedm.config import REASONINGS, Config
 from voicedm.photos import PHOTO_END, PHOTO_INTRO, PHOTO_KEEP_ALIVES
 
 CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
@@ -212,7 +212,13 @@ SECTIONS = {
         "cancel-name",
     ],
     "model": ["change-model", "context-size", "keep-alive", "reasoning"],
-    "photos": ["photo-model", "photo-keep-alive", "photo-prompt", "reset-photo-prompt"],
+    "photos": [
+        "photo-model",
+        "photo-reasoning",
+        "photo-keep-alive",
+        "photo-prompt",
+        "reset-photo-prompt",
+    ],
     "voice": ["voice", "expressions", "sound-tags", "sound-tag-prompt", "reset-sound-tags"],
     "listening": ["stt-engine", "vad-stop", "headset-mute"],
     "silence": ["silence-timeout", "silence-message", "reset-silence-message"],
@@ -405,6 +411,24 @@ def test_the_photo_model_keep_alive_is_offered_as_the_server_takes_it():
     values = [int(v) for v in re.findall(r'<option value="(-?\d+)"', field)]
     assert values == list(PHOTO_KEEP_ALIVES)
     assert re.search(r'<option value="300"[^>]*>5 minutes<', field)
+
+
+def test_the_photo_model_s_reasoning_is_offered_as_the_chat_s():
+    """The same three choices, in the same words, as the chat model's Reasoning."""
+    with client() as c:
+        page = c.get("/").text
+        script = c.get("/app.js").text
+
+    def options(select_id: str) -> list[tuple[str, str]]:
+        field = page.split(f'<select id="{select_id}"', 1)[1].split("</select>", 1)[0]
+        return re.findall(r'<option value="([^"]*)">([^<]*)<', field)
+
+    assert options("photo-reasoning") == options("reasoning")
+    assert [value for value, _ in options("photo-reasoning")] == list(REASONINGS)
+    assert "patchPhotoSettings({ reasoning: els.photoReasoning.value })" in script
+    assert "els.photoReasoning.value = photo.reasoning;" in function_body(
+        script, "renderPhotoSettings"
+    )
 
 
 # -- a photo in the transcript: one small item; its description in a dialog

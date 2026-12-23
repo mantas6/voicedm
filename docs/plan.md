@@ -253,8 +253,8 @@ the app (not of a session: it suits every session) on one of the Ollama servers.
 Only a model whose capabilities have `vision` can be chosen (from `/api/tags`, or
 `/api/show` for an Ollama that does not list them there). The request is one-off and
 not streamed: the photo prompt and the picture (base64, in the message's `images`)
-and nothing of the conversation, with `think: false` (dropped once if the model
-refuses it, as for summaries), at most 600 tokens of reply (`num_predict`) and 180 s
+and nothing of the conversation, with `think` as the photo model's Reasoning setting
+says (below; by default `false`), at most 600 tokens of reply (`num_predict`) and 180 s
 to answer. The description, without any reasoning written into it, on one line and
 with round brackets for square ones, then goes into the call the way a typed message
 does (`UserTextInput`, see Typed messages, with the same rules for a bot that is
@@ -315,6 +315,22 @@ the call's own model on its server; that one keeps the session's own time, and t
 Photos section of Settings says so for the session shown. Checked on the real server: after a photo
 with 30 minutes, `/api/ps` gave the model 1797 s left; with "right after", it was no
 longer loaded a moment after the description.
+
+**Whether the photo model reasons** before it describes is a setting with it
+(`reasoning` in `photo_settings`), in the words and choices of the chat model's
+Reasoning: Off (the default, as before the setting: `think: false`), On (`think:
+true`) or Model default (no `think`, so the model does as it does by default). A server
+that refuses the option, such as for On with a model that cannot reason, is asked once
+more without it instead of failing the photo. The reasoning comes apart from the
+description (`message.thinking`) and is dropped, as is any written into the text, so
+only the description reaches the call. Ollama counts the reasoning in `num_predict`:
+with 600 tokens, a small model that sees and reasons (about 6 GB) spent 450 to 550 of
+them reasoning, and its description of a bar chart was cut off after 14 words. So a
+request that may be reasoned (On, or Model default, which for that model reasons too)
+gets 2048 tokens and 300 s instead; there it took 40 to 45 s instead of about 15 s
+with Off, and wrote 60 to 65 words. A description that comes back empty after
+reasoning says that the model may have spent its whole answer reasoning and that Off
+is the setting to change.
 
 The Photos section says which of these applies to the session shown. Measured on a server
 without a graphics card, with a small model that can see (about 6 GB): a description
@@ -871,6 +887,7 @@ photo_settings (                 -- the photo model, for every session; one row
   prompt TEXT,                   -- the owner's photo prompt; NULL: built-in
   keep_alive INTEGER NOT NULL DEFAULT 300 -- seconds it stays loaded after a description,
                                  -- when it is not the call's own model; 0: unloaded at once
+  reasoning TEXT NOT NULL DEFAULT 'off' -- whether it reasons first: 'default', 'on', 'off'
 )
 
 app_settings (                   -- settings of the app as a whole, set in the page; one row
@@ -1264,8 +1281,8 @@ are settings of each session; the budget follows each session's context size.
 | `POST` | `/api/sessions/{id}/photos` | A photo sent during a call (the body: a JPEG or PNG, at most 10 MB): the photo model describes it and the call takes the description as the user's turn (see Photos); `{"description": ...}`, 409 if no call runs on it or no photo model is chosen, 413, 415, 502 when it could not be described |
 | `GET` | `/api/app-settings` | Settings of the app as a whole: `{"name_sessions": true or false}` |
 | `PATCH` | `/api/app-settings` | Change them: `name_sessions` (a boolean, else 422); turning it off stops a title being written |
-| `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "max_bytes"}` (model and server null for none, prompt null for the built-in one; `keep_alives` the times that can be chosen) |
-| `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none) the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null) and `keep_alive` (one of 0, 300, 1800, 7200, 28800 and -1, else 422) |
+| `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "reasoning", "max_bytes"}` (model and server null for none, prompt null for the built-in one; `keep_alives` the times that can be chosen) |
+| `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none), the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null), `keep_alive` (one of 0, 300, 1800, 7200, 28800 and -1, else 422) and `reasoning` (`default`, `on` or `off`, else 422) |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
 | `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, the running call (`call`), the session being named after a call (`naming`: `{"session_id": ...}` or null), and the speech recognisers offered (`stt_engines`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null) |
 
@@ -1568,7 +1585,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   description, cut to about 60 characters at a word as any title). Settings has a
   Photos section, for every session: the photo model (the models that can see, by
   server, or none), what that choice costs on the model server for the session shown,
-  how long the photo model stays loaded, and the photo prompt with Reset.
+  whether the photo model reasons first (Model default, On or Off, as for the chat
+  model), how long it stays loaded, and the photo prompt with Reset.
 - Works on a phone-width screen. Pinch and double-tap zoom are off, as an accidental
   zoom during a call breaks the single-screen layout: the viewport limits zooming,
   `touch-action: pan-x pan-y` on the page covers iOS Safari (which ignores those

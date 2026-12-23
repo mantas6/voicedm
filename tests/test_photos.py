@@ -24,7 +24,11 @@ from voicedm.photos import (
     PHOTO_CONTEXT,
     PHOTO_KEEP_ALIVE,
     PHOTO_KEEP_ALIVES,
+    PHOTO_REASONING_TIMEOUT,
+    PHOTO_REASONING_TOKENS,
     PHOTO_REPLY_TOKENS,
+    PHOTO_TIMEOUT,
+    describe,
     picture_type,
     shown,
     stored_photo_prompt,
@@ -190,6 +194,7 @@ def test_the_photo_model_is_a_setting_of_the_app(tmp_path):
             "prompt_default": DEFAULT_PHOTO_PROMPT,
             "keep_alive": PHOTO_KEEP_ALIVE,
             "keep_alives": [0, 300, 1800, 7200, 28800, -1],
+            "reasoning": "off",
             "max_bytes": MAX_PHOTO_BYTES,
         }
         chosen = choose(client, "eyes:4b")
@@ -334,6 +339,99 @@ def test_a_refused_reasoning_option_is_left_out(tmp_path, offer):
     assert first["think"] is False and "think" not in second
 
 
+def test_whether_the_photo_model_reasons_is_a_setting(tmp_path, offer):
+    """Off as before; on asks for it, the model's default sends nothing. A request
+    that may be reasoned has room for the reasoning, which Ollama counts in the cap."""
+    bot, ollama = FakeBot(), FakeOllama([DESCRIPTION] * 3)
+    with client_for(tmp_path, ollama, bot) as client:
+        sid = in_call(client, offer)
+        choose(client, "eyes:4b")
+        for refused in ("maybe", None, True, "ON"):
+            changed = client.patch("/api/photo-settings", json={"reasoning": refused})
+            assert changed.status_code == 422, refused
+        for reasoning in ("off", "on", "default"):
+            changed = client.patch("/api/photo-settings", json={"reasoning": reasoning})
+            assert changed.json()["reasoning"] == reasoning
+            assert changed.json()["model"] == "eyes:4b"  # unchanged
+            assert send(client, sid).status_code == 200
+    off, on, default = ollama.chats
+    assert off["think"] is False and on["think"] is True and "think" not in default
+    assert off["options"]["num_predict"] == PHOTO_REPLY_TOKENS
+    assert on["options"]["num_predict"] == default["options"]["num_predict"]
+    assert on["options"]["num_predict"] == PHOTO_REASONING_TOKENS > PHOTO_REPLY_TOKENS
+    # The reasoning never reaches the call: only the description does.
+    assert bot.typed == [wrap(DESCRIPTION)] * 3
+    # Kept across a restart.
+    with client_for(tmp_path, FakeOllama()) as client:
+        assert client.get("/api/photo-settings").json()["reasoning"] == "default"
+
+
+def test_a_model_that_cannot_reason_is_asked_without_it(tmp_path, offer):
+    refusal = httpx.Response(400, json={"error": '"eyes:4b" does not support thinking'})
+    ollama = FakeOllama([refusal, DESCRIPTION])
+    with client_for(tmp_path, ollama) as client:
+        sid = in_call(client, offer)
+        choose(client, "eyes:4b")
+        client.patch("/api/photo-settings", json={"reasoning": "on"})
+        sent = send(client, sid)
+        assert sent.status_code == 200 and sent.json() == {"description": DESCRIPTION}
+    first, second = ollama.chats
+    assert first["think"] is True and "think" not in second
+    assert second["options"]["num_predict"] == PHOTO_REASONING_TOKENS
+
+
+class RecordingUpstreams:
+    """Answers ``chat`` with ``reply`` and records how it was asked."""
+
+    def __init__(self, reply: str) -> None:
+        self.reply = reply
+        self.asked: list[dict] = []
+
+    async def chat(self, model, messages, limit, server=None, **options):
+        self.asked.append({"limit": limit, **options})
+        return self.reply
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "limit", "tokens"),
+    [
+        ("off", PHOTO_TIMEOUT, PHOTO_REPLY_TOKENS),
+        ("on", PHOTO_REASONING_TIMEOUT, PHOTO_REASONING_TOKENS),
+        ("default", PHOTO_REASONING_TIMEOUT, PHOTO_REASONING_TOKENS),
+    ],
+)
+async def test_a_reasoned_description_has_the_time_for_it(reasoning, limit, tokens):
+    upstreams = RecordingUpstreams("<think>Yellow, so a warning.</think>A yellow sign.")
+    described = await describe(
+        upstreams, "s", "eyes:4b", "Describe it.", PICTURE,
+        context_size=8192, keep_alive=0, reasoning=reasoning,
+    )  # fmt: skip
+    assert described == "A yellow sign."  # reasoning written into the text is dropped
+    (asked,) = upstreams.asked
+    assert (asked["limit"], asked["reply_tokens"]) == (limit, tokens)
+    assert PHOTO_REASONING_TIMEOUT > PHOTO_TIMEOUT
+
+
+def test_no_description_after_reasoning_says_what_to_change(tmp_path, offer):
+    bot, ollama = FakeBot(), FakeOllama(["", ""])
+    with client_for(tmp_path, ollama, bot) as client:
+        sid = in_call(client, offer)
+        choose(client, "eyes:4b")
+        plain = send(client, sid)
+        assert (plain.status_code, plain.json()["detail"]) == (
+            502,
+            "The model “eyes:4b” gave no description of the photo.",
+        )
+        client.patch("/api/photo-settings", json={"reasoning": "on"})
+        reasoned = send(client, sid)
+        assert reasoned.status_code == 502
+        assert reasoned.json()["detail"] == (
+            "The model “eyes:4b” gave no description of the photo: it may have spent its "
+            "whole answer reasoning. Set Reasoning to Off in Settings, under Photos."
+        )
+    assert bot.typed == []
+
+
 def test_a_photo_needs_a_call_and_a_photo_model(tmp_path, offer):
     bot, ollama = FakeBot(), FakeOllama()
     with client_for(tmp_path, ollama, bot) as client:
@@ -475,14 +573,17 @@ async def test_photo_settings_and_messages_are_stored(tmp_path):
             "model": None,
             "prompt": None,
             "keep_alive": 300,
+            "reasoning": "off",
         }
         await store.set_photo_settings(model="eyes:4b", server="a:1", prompt="Look.")
         await store.set_photo_settings(model="eyes:7b", prompt=None, keep_alive=0)
+        await store.set_photo_settings(reasoning="on")
         assert await store.photo_settings() == {
             "server": "a:1",
             "model": "eyes:7b",
             "prompt": None,
             "keep_alive": 0,
+            "reasoning": "on",
         }
         with pytest.raises(ValueError):
             await store.set_photo_settings(colour="red")

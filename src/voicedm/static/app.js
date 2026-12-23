@@ -104,6 +104,8 @@ const els = {
   switchCamera: $("switch-camera"),
   photoModel: $("photo-model"),
   photoModelHint: $("photo-model-hint"),
+  photoReasoningField: $("photo-reasoning-field"),
+  photoReasoning: $("photo-reasoning"),
   photoKeepAliveField: $("photo-keep-alive-field"),
   photoKeepAlive: $("photo-keep-alive"),
   photoKeepAliveHint: $("photo-keep-alive-hint"),
@@ -3523,6 +3525,8 @@ function renderPhotoSettings() {
   els.photoKeepAlive.value = String(photo.keep_alive);
   els.photoKeepAliveHint.textContent = photoKeepAliveHint(photo);
   els.photoKeepAliveField.classList.toggle("inactive", !photo.model);
+  els.photoReasoning.value = photo.reasoning;
+  els.photoReasoningField.classList.toggle("inactive", !photo.model);
   if (document.activeElement !== els.photoPrompt) {
     els.photoPrompt.value = state.photoDraft ?? photo.prompt_effective;
   }
@@ -3579,6 +3583,10 @@ async function patchPhotoSettings(changes) {
     if (state.session) renderPhotoSettings();
     renderPhotoControls();
   }
+}
+
+function choosePhotoReasoning() {
+  return patchPhotoSettings({ reasoning: els.photoReasoning.value });
 }
 
 function choosePhotoKeepAlive() {
@@ -3917,6 +3925,7 @@ document.addEventListener("visibilitychange", cameraVisibility);
 window.addEventListener("pagehide", closeCamera);
 els.photoModel.addEventListener("change", choosePhotoModel);
 els.photoKeepAlive.addEventListener("change", choosePhotoKeepAlive);
+els.photoReasoning.addEventListener("change", choosePhotoReasoning);
 els.photoPrompt.addEventListener("input", () => {
   state.photoDraft = els.photoPrompt.value;
   if (state.photo) renderPhotoPromptState();

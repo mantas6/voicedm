@@ -83,6 +83,7 @@ from voicedm.photos import (
     describe,
     effective_photo_prompt,
     explain_photo,
+    no_description,
     picture_type,
     stored_photo_prompt,
     wrap,
@@ -532,6 +533,8 @@ class PhotoSettings(BaseModel):
     # Seconds a photo model other than the call's own stays loaded after a
     # description; one of ``PHOTO_KEEP_ALIVES`` (0: unloaded at once).
     keep_alive: PhotoKeepAlive = Field(default=None)
+    # Whether the photo model reasons first: "default", "on" or "off" (``REASONINGS``).
+    reasoning: Reasoning = Field(default=None)
 
 
 class NewSession(BaseModel):
@@ -963,8 +966,8 @@ def create_app(
         """The photo settings as the page gets them: the photo model and its Ollama
         server (null for none), the owner's prompt (null for the built-in one), the
         prompt in use and the built-in one, how long the model stays loaded after a
-        description (seconds) and the times that can be chosen, and the largest photo
-        taken (bytes)."""
+        description (seconds) and the times that can be chosen, whether it reasons
+        first ("default", "on" or "off"), and the largest photo taken (bytes)."""
         stored = await store_of(request).photo_settings()
         return {
             "model": stored["model"],
@@ -974,6 +977,7 @@ def create_app(
             "prompt_default": DEFAULT_PHOTO_PROMPT,
             "keep_alive": stored["keep_alive"],
             "keep_alives": list(PHOTO_KEEP_ALIVES),
+            "reasoning": stored["reasoning"],
             "max_bytes": MAX_PHOTO_BYTES,
         }
 
@@ -1027,8 +1031,9 @@ def create_app(
             values.update(model=model, server=server)
         if "prompt" in changes:
             values["prompt"] = stored_photo_prompt(changes["prompt"])
-        if "keep_alive" in changes:
-            values["keep_alive"] = changes["keep_alive"]
+        for key in ("keep_alive", "reasoning"):
+            if key in changes:
+                values[key] = changes[key]
         await store_of(request).set_photo_settings(**values)
         return await photo_settings(request)
 
@@ -1091,6 +1096,7 @@ def create_app(
                 picture,
                 context_size=session["context_size"] if own else PHOTO_CONTEXT,
                 keep_alive=session["keep_alive"] if own else settings["keep_alive"],
+                reasoning=settings["reasoning"],
             )
         except UpstreamError as e:
             logger.warning(f"Describing a photo with {model} on {server} failed: {e}")
@@ -1101,7 +1107,7 @@ def create_app(
             call.describing(False)
         if not description:
             raise HTTPException(
-                status_code=502, detail=f"The model “{model}” gave no description of the photo."
+                status_code=502, detail=no_description(model, settings["reasoning"])
             )
         # A call that reconnected meanwhile is another one, on the same session.
         call = active_call(session_id)

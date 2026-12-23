@@ -296,6 +296,20 @@
                 <small id="photo-model-hint"></small>
               </div>
             </div>
+            <div id="photo-reasoning-field" class="wide size-field">
+              <label for="photo-reasoning">Reasoning</label>
+              <div class="size-row">
+                <select id="photo-reasoning" aria-describedby="photo-reasoning-hint">
+                  <option value="default">Model default</option>
+                  <option value="on">On</option>
+                  <option value="off">Off</option>
+                </select>
+                <small id="photo-reasoning-hint">A model that reasons first describes a
+                  photo later, often two or three times later; Off is the fastest. The
+                  reasoning never reaches the bot, only the description. With On, a model
+                  that cannot reason is asked without it.</small>
+              </div>
+            </div>
             <div id="photo-keep-alive-field" class="wide size-field">
               <label for="photo-keep-alive">Keep the photo model loaded</label>
               <div class="size-row">

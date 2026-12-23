@@ -213,6 +213,11 @@ MIGRATIONS: list[str] = [
     );
     INSERT INTO app_settings (id) VALUES (1);
     """,
+    # Whether the photo model reasons before it describes a photo ('default', 'on' or
+    # 'off', as a session's ``reasoning``; see ``photos.describe``): off, as it was.
+    """
+    ALTER TABLE photo_settings ADD COLUMN reasoning TEXT NOT NULL DEFAULT 'off';
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -245,7 +250,7 @@ PHOTO = "photo"
 MESSAGE_KINDS = (SILENCE, PHOTO)
 
 # The columns of ``photo_settings``.
-PHOTO_SETTINGS = ("server", "model", "prompt", "keep_alive")
+PHOTO_SETTINGS = ("server", "model", "prompt", "keep_alive", "reasoning")
 
 # The columns of ``app_settings``, all of them on/off.
 APP_SETTINGS = ("name_sessions",)

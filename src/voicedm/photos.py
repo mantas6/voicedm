@@ -20,8 +20,15 @@ import time
 
 from loguru import logger
 
-from voicedm.config import KEEP_ALIVES
-from voicedm.upstream import QUOTED, UpstreamError, Upstreams, explain, think_refused
+from voicedm.config import KEEP_ALIVES, REASONING_OFF
+from voicedm.upstream import (
+    QUOTED,
+    UpstreamError,
+    Upstreams,
+    explain,
+    think_option,
+    think_refused,
+)
 
 # The prompt the photo model gets with the photo, unless the owner set their own.
 # Tried on a small model that can see with drawn shapes, a sign and a bar chart: each
@@ -47,6 +54,17 @@ MAX_PHOTO_BYTES = 10 * 1024 * 1024
 PHOTO_TIMEOUT = 180.0
 # Tokens of description at most: the prompt asks for under 120 words.
 PHOTO_REPLY_TOKENS = 600
+# Whether the photo model reasons before it describes (a setting with it), as for a
+# session's model (``config.REASONINGS``): "off" by default, as before the setting.
+# Reasoning made a small model that sees take two to three times as long for a
+# description (40 to 45 seconds instead of 15 on a server without a graphics card) and
+# wrote 450 to 550 tokens of it before the description.
+PHOTO_REASONING = REASONING_OFF
+# Ollama counts the reasoning in ``num_predict``: with the cap for a description alone
+# that model's description of a chart was cut off after 14 words. A request that may be
+# reasoned (on, or the model's default) gets room for it, and the time to write it.
+PHOTO_REASONING_TOKENS = 2048
+PHOTO_REASONING_TIMEOUT = 300.0
 # Context the photo request asks an Ollama server for, for a photo model other than
 # the call's chat model: the picture takes some hundreds to a few thousand tokens,
 # by model and size. The call's own model keeps the call's size, so it is not
@@ -129,33 +147,37 @@ async def describe(
     *,
     context_size: int,
     keep_alive: int,
+    reasoning: str = PHOTO_REASONING,
 ) -> str:
     """The description ``model`` on the Ollama server ``server`` gives of
     ``picture``, tidied.
 
     One request, not streamed, with the prompt and the picture (base64, in the
-    message's ``images``) and nothing else. It asks the model not to reason: the
-    description is waited for. A server that refuses that is asked once more without
-    it. Raises ``UpstreamError``.
+    message's ``images``) and nothing else. ``reasoning`` is the photo setting: "off"
+    asks the model not to reason, "on" to reason, "default" sends nothing. A server
+    that refuses the option (a model that cannot reason, asked to) is asked once more
+    without it. Any reasoning comes apart from the description and is dropped. Raises
+    ``UpstreamError``.
     """
     message = {
         "role": "user",
         "content": prompt,
         "images": [base64.b64encode(picture).decode("ascii")],
     }
-    think: bool | None = False
+    think = think_option(reasoning)
+    reasoned = think is not False
     started = time.monotonic()
     while True:
         try:
             text = await upstreams.chat(
                 model,
                 [message],
-                PHOTO_TIMEOUT,
+                PHOTO_REASONING_TIMEOUT if reasoned else PHOTO_TIMEOUT,
                 server,
                 context_size=context_size,
                 keep_alive=keep_alive,
                 think=think,
-                reply_tokens=PHOTO_REPLY_TOKENS,
+                reply_tokens=PHOTO_REASONING_TOKENS if reasoned else PHOTO_REPLY_TOKENS,
             )
             break
         except UpstreamError as e:
@@ -169,6 +191,17 @@ async def describe(
         f"in {time.monotonic() - started:.1f}s: {len(description.split())} words"
     )
     return description
+
+
+def no_description(model: str, reasoning: str) -> str:
+    """Why there is no description, for the page: a model that may have reasoned can
+    have spent its whole answer on that."""
+    if reasoning == REASONING_OFF:
+        return f"The model “{model}” gave no description of the photo."
+    return (
+        f"The model “{model}” gave no description of the photo: it may have spent its "
+        "whole answer reasoning. Set Reasoning to Off in Settings, under Photos."
+    )
 
 
 def explain_photo(error: UpstreamError, service: str, model: str) -> str:
