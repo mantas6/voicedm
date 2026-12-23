@@ -1553,6 +1553,8 @@ textarea {
   place-items: center;
   min-height: 0;
   overflow: hidden;
+  /* Two fingers on the picture zoom it (see `pinchDown`), not the page. */
+  touch-action: none;
 }
 
 .camera-view video {
@@ -1560,11 +1562,66 @@ textarea {
   height: 100%;
   object-fit: contain;
   background: #000;
+  /* A digital zoom scales the picture about its middle; the view cuts off what
+     spills out, and the photo is cut the same way (`shownPart`). */
+  transform: scale(var(--zoom, 1));
 }
 
 /* The camera facing the person is shown as a mirror; the photo itself is not. */
 .camera-view video.mirrored {
-  transform: scaleX(-1);
+  transform: scale(calc(-1 * var(--zoom, 1)), var(--zoom, 1));
+}
+
+/* The zoom, over the bottom of the picture: −, a slider, + and how far, as "2×". */
+.camera-zoom {
+  position: absolute;
+  bottom: 0.75rem;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  width: min(22rem, calc(100% - 1.5rem));
+  padding: 0.25rem 0.75rem 0.25rem 0.3rem;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.55);
+  transform: translateX(-50%);
+}
+
+.camera-zoom[hidden] {
+  display: none;
+}
+
+.camera-zoom input {
+  flex: 1;
+  min-width: 0;
+  accent-color: #fff;
+}
+
+.zoom-step {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+}
+
+.zoom-step:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.zoom-factor {
+  flex: none;
+  min-width: 2.6rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  text-align: right;
 }
 
 .camera-note {
@@ -1611,7 +1668,9 @@ textarea {
 }
 
 .shutter:focus-visible,
-.camera-switch:focus-visible {
+.camera-switch:focus-visible,
+.zoom-step:focus-visible,
+.camera-zoom input:focus-visible {
   outline: 3px solid var(--accent);
   outline-offset: 3px;
 }

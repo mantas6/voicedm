@@ -99,6 +99,12 @@ const els = {
   cameraDialog: $("camera-dialog"),
   cameraVideo: $("camera-video"),
   cameraNote: $("camera-note"),
+  cameraView: $("camera-view"),
+  cameraZoom: $("camera-zoom"),
+  zoomLevel: $("zoom-level"),
+  zoomOut: $("zoom-out"),
+  zoomIn: $("zoom-in"),
+  zoomFactor: $("zoom-factor"),
   closeCamera: $("close-camera"),
   takePhoto: $("take-photo"),
   switchCamera: $("switch-camera"),
@@ -3194,17 +3200,39 @@ function openPhotoSettings() {
   els.photoModel.focus();
 }
 
-// The frame the camera shows now, on a canvas, scaled down to PHOTO_SIDE on its
-// longest side. Drawn at once, so the camera can be let go before it is encoded.
-function cameraFrame(video) {
+// The frame the camera shows now, on a canvas: the part of it the view shows (all of
+// it, or the middle of it zoomed in digitally: `shownPart`), scaled down to PHOTO_SIDE
+// on its longest side after the crop. Drawn at once, so the camera can be let go
+// before it is encoded.
+function cameraFrame(video, zoom = 1) {
+  const part = shownPart(video, zoom);
+  const scale = Math.min(1, PHOTO_SIDE / Math.max(part.width, part.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(part.width * scale));
+  canvas.height = Math.max(1, Math.round(part.height * scale));
+  canvas
+    .getContext("2d")
+    .drawImage(video, part.x, part.y, part.width, part.height, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+// The part of the camera's frame the view shows, in the frame's pixels: the view
+// fits the whole frame in (`object-fit: contain`), and a digital zoom scales it by
+// `zoom` about its middle, so what spills out of the view on either side is cut off.
+// In a view taller than the frame a little zoom cuts only its sides, as on the
+// screen.
+function shownPart(video, zoom) {
   const width = video.videoWidth;
   const height = video.videoHeight;
-  const scale = Math.min(1, PHOTO_SIDE / Math.max(width, height));
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(width * scale));
-  canvas.height = Math.max(1, Math.round(height * scale));
-  canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-  return canvas;
+  if (zoom <= 1) return { x: 0, y: 0, width, height };
+  const fit = Math.min(video.clientWidth / width, video.clientHeight / height);
+  const part = Number.isFinite(fit) && fit > 0
+    ? {
+        width: Math.min(width, video.clientWidth / (zoom * fit)),
+        height: Math.min(height, video.clientHeight / (zoom * fit)),
+      }
+    : { width: width / zoom, height: height / zoom };
+  return { x: (width - part.width) / 2, y: (height - part.height) / 2, ...part };
 }
 
 // A photo taken in the camera view (a JPEG): the photo model describes it, and the
@@ -3270,6 +3298,15 @@ async function sendPhoto(blob) {
 
 // The size asked of the camera: the photo is scaled to PHOTO_SIDE anyway.
 const CAMERA_VIDEO = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+// Zoom: the camera's own where its track offers `zoom` (getCapabilities), within the
+// range and steps it gives; otherwise digital, the view scaled up and the photo cut to
+// what it shows, up to ZOOM_DIGITAL_MAX and only as far as the cut keeps at least
+// ZOOM_CUT_SIDE pixels on its longest side (2.6× for a camera giving 1280 pixels).
+// The − and + buttons go by ZOOM_STEP times; the zoom starts over at 1× with each
+// camera.
+const ZOOM_DIGITAL_MAX = 4;
+const ZOOM_CUT_SIDE = 480;
+const ZOOM_STEP = 0.5;
 // How long after the camera closes a microphone still muted counts as lost to it.
 const MIC_WATCH_MS = 2000;
 
@@ -3302,7 +3339,14 @@ function showCameraNote(text) {
 
 function openCamera() {
   if (els.cameraDialog.open) return;
-  state.camera = { stream: null, facing: "environment", deviceId: null, devices: [], request: 0 };
+  state.camera = {
+    stream: null,
+    facing: "environment",
+    deviceId: null,
+    devices: [],
+    request: 0,
+    zoom: null,
+  };
   els.takePhoto.disabled = true;
   els.switchCamera.hidden = true;
   els.cameraVideo.classList.remove("mirrored");
@@ -3317,8 +3361,10 @@ function stopCamera(camera) {
   camera.request += 1; // an opening still on its way is let go when it comes
   for (const track of camera.stream?.getTracks() ?? []) track.stop();
   camera.stream = null;
+  camera.zoom = null;
   els.cameraVideo.srcObject = null;
   els.takePhoto.disabled = true;
+  renderZoom();
 }
 
 // Open the camera in the view: the one facing away first, or `choice`: { deviceId }
@@ -3361,6 +3407,8 @@ async function startCamera(choice = {}) {
     showCameraNote("The camera stopped. Press Cancel, then Photo to try again.");
   });
   els.cameraVideo.classList.toggle("mirrored", camera.facing === "user");
+  camera.zoom = cameraZoom(track);
+  renderZoom();
   els.cameraVideo.srcObject = stream;
   els.cameraVideo.play().catch(() => {});
   showCameraNote(null);
@@ -3377,11 +3425,28 @@ async function listCameras(camera) {
   } catch {
     camera.devices = [];
   }
-  if (state.camera === camera) els.switchCamera.hidden = camera.devices.length < 2;
+  if (state.camera === camera) renderSwitch(camera);
+}
+
+// The switch says where it goes: on a phone to the camera facing the other way,
+// elsewhere to the next one in the list.
+function renderSwitch(camera) {
+  const count = camera.devices.length;
+  els.switchCamera.hidden = count < 2;
+  let label = "Switch to the front camera";
+  if (camera.facing === "user") label = "Switch to the back camera";
+  else if (camera.facing !== "environment") {
+    const at = camera.devices.indexOf(camera.deviceId);
+    label = `Switch to the next camera (this is ${at + 1} of ${count})`;
+  }
+  els.switchCamera.setAttribute("aria-label", label);
+  els.switchCamera.title = label;
 }
 
 // The other camera: on a phone the one facing the other way (a phone's several back
-// cameras all face away), elsewhere the next one in the list.
+// cameras all face away, and the browser picks one of them for "environment": the
+// others are reached by zooming, where the phone's camera offers it), elsewhere the
+// next one in the list.
 async function switchCamera() {
   const camera = state.camera;
   if (!camera || camera.devices.length < 2) return;
@@ -3394,13 +3459,137 @@ async function switchCamera() {
   await startCamera({ deviceId: camera.devices[(at + 1) % camera.devices.length] });
 }
 
+// -- zoom --
+
+// The zoom of a camera's `track`: its own (`hardware`), in the units and range it
+// gives, from where it starts (`base`, shown as 1×); else digital, 1× to as far as the
+// frame allows once its size is known (`fitDigitalZoom`).
+function cameraZoom(track) {
+  const range = track.getCapabilities?.().zoom;
+  if (range && range.max > range.min) {
+    const at = track.getSettings?.().zoom;
+    const base = Number.isFinite(at) ? at : Math.max(range.min, Math.min(1, range.max));
+    const step = range.step > 0 ? range.step : (range.max - range.min) / 100;
+    return { hardware: true, min: range.min, max: range.max, step, base, value: base };
+  }
+  return { hardware: false, min: 1, max: 1, step: 0.1, base: 1, value: 1 };
+}
+
+function fitDigitalZoom(camera, video) {
+  const zoom = camera.zoom;
+  if (!zoom || zoom.hardware) return;
+  const side = Math.max(video.videoWidth, video.videoHeight);
+  zoom.max = Math.max(1, Math.min(ZOOM_DIGITAL_MAX, Math.floor((side / ZOOM_CUT_SIDE) * 10) / 10));
+  zoom.value = Math.min(zoom.value, zoom.max);
+  renderZoom();
+}
+
+// The zoom the photo is cut by: 1 when the camera zooms itself.
+function digitalZoom(camera) {
+  return camera?.zoom && !camera.zoom.hardware ? camera.zoom.value : 1;
+}
+
+// A zoom as the person reads it: how many times the starting view.
+function zoomText(zoom) {
+  return `${Math.round((zoom.value / zoom.base) * 10) / 10}×`;
+}
+
+function renderZoom() {
+  const zoom = state.camera?.zoom;
+  const shown = Boolean(zoom && zoom.max > zoom.min);
+  els.cameraZoom.hidden = !shown;
+  els.cameraVideo.style.setProperty("--zoom", String(digitalZoom(state.camera)));
+  if (!shown) return;
+  const text = zoomText(zoom);
+  els.zoomLevel.min = String(zoom.min);
+  els.zoomLevel.max = String(zoom.max);
+  els.zoomLevel.step = String(zoom.step);
+  els.zoomLevel.value = String(zoom.value);
+  els.zoomLevel.setAttribute("aria-valuetext", text);
+  els.zoomFactor.textContent = text;
+  els.zoomOut.disabled = zoom.value <= zoom.min;
+  els.zoomIn.disabled = zoom.value >= zoom.max;
+}
+
+// Zoom to `value` (in the camera's units), kept within its range and steps.
+function setZoom(value) {
+  const camera = state.camera;
+  const zoom = camera?.zoom;
+  if (!zoom || !Number.isFinite(value)) return;
+  const steps = Math.round((value - zoom.min) / zoom.step);
+  const next = Math.min(zoom.max, Math.max(zoom.min, zoom.min + steps * zoom.step));
+  if (next === zoom.value) return;
+  zoom.value = next;
+  renderZoom();
+  if (zoom.hardware) applyCameraZoom(camera, zoom);
+}
+
+// The camera's own zoom, one change at a time: one asked for meanwhile (a pinch asks
+// for many) waits, and only the last is made.
+async function applyCameraZoom(camera, zoom) {
+  if (zoom.applying) {
+    zoom.again = true;
+    return;
+  }
+  zoom.applying = true;
+  try {
+    do {
+      zoom.again = false;
+      const track = camera.stream?.getVideoTracks()[0];
+      if (!track || camera.zoom !== zoom) break;
+      await track.applyConstraints({ advanced: [{ zoom: zoom.value }] });
+    } while (zoom.again);
+  } catch (err) {
+    console.debug("voicedm: the camera did not zoom:", err.message);
+  } finally {
+    zoom.applying = false;
+  }
+}
+
+// − and +: to the next whole ZOOM_STEP of times the starting view.
+function stepZoom(direction) {
+  const zoom = state.camera?.zoom;
+  if (!zoom) return;
+  const times = zoom.value / zoom.base;
+  const next = direction > 0
+    ? (Math.floor(times / ZOOM_STEP + 1e-6) + 1) * ZOOM_STEP
+    : (Math.ceil(times / ZOOM_STEP - 1e-6) - 1) * ZOOM_STEP;
+  setZoom(next * zoom.base);
+}
+
+// Two fingers on the picture zoom it, by how far they move apart or together.
+const pinch = { points: new Map(), from: null };
+
+function pinchSpread() {
+  const [a, b] = [...pinch.points.values()];
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function pinchDown(event) {
+  if (event.pointerType !== "touch" || !state.camera?.zoom) return;
+  pinch.points.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  if (pinch.points.size === 2) pinch.from = { spread: pinchSpread(), value: state.camera.zoom.value };
+}
+
+function pinchMove(event) {
+  if (!pinch.points.has(event.pointerId)) return;
+  pinch.points.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  if (pinch.points.size !== 2 || !pinch.from?.spread) return;
+  setZoom(pinch.from.value * (pinchSpread() / pinch.from.spread));
+}
+
+function pinchUp(event) {
+  pinch.points.delete(event.pointerId);
+  if (pinch.points.size < 2) pinch.from = null;
+}
+
 // The shutter: the frame shown now goes to be described, and the view closes so the
 // transcript, where the photo is being looked at, is in sight. No second step: the
 // next photo is one more press away.
 async function takePhoto() {
   const video = els.cameraVideo;
   if (!state.camera?.stream || !video.videoWidth) return;
-  const canvas = cameraFrame(video);
+  const canvas = cameraFrame(video, digitalZoom(state.camera));
   closeCamera();
   const blob = await new Promise((done) => canvas.toBlob(done, "image/jpeg", PHOTO_QUALITY));
   if (!blob) {
@@ -3915,8 +4104,21 @@ els.photoDialog.addEventListener("click", (event) => {
 });
 els.sendPhoto.addEventListener("click", pickPhoto);
 els.takePhoto.addEventListener("click", takePhoto);
+els.zoomLevel.addEventListener("input", () => setZoom(Number(els.zoomLevel.value)));
+els.zoomOut.addEventListener("click", () => stepZoom(-1));
+els.zoomIn.addEventListener("click", () => stepZoom(1));
+els.cameraView.addEventListener("pointerdown", pinchDown);
+els.cameraView.addEventListener("pointermove", pinchMove);
+for (const type of ["pointerup", "pointercancel", "pointerleave"]) {
+  els.cameraView.addEventListener(type, pinchUp);
+}
 els.cameraVideo.addEventListener("loadedmetadata", () => {
   els.takePhoto.disabled = !state.camera?.stream;
+  if (state.camera) fitDigitalZoom(state.camera, els.cameraVideo);
+});
+// A phone turned sideways gives frames of another shape.
+els.cameraVideo.addEventListener("resize", () => {
+  if (state.camera) fitDigitalZoom(state.camera, els.cameraVideo);
 });
 els.switchCamera.addEventListener("click", switchCamera);
 els.closeCamera.addEventListener("click", closeCamera);

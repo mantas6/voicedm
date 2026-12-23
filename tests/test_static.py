@@ -389,7 +389,9 @@ def test_the_camera_is_on_only_while_the_view_is_open_and_in_sight():
     assert "stopCamera(camera)" in function_body(script, "closeCamera")
     # Taking the photo lets the camera go before the picture is sent.
     take = function_body(script, "takePhoto")
-    assert take.index("cameraFrame(video)") < take.index("closeCamera()") < take.index("sendPhoto(")
+    assert (
+        take.index("cameraFrame(video, ") < take.index("closeCamera()") < take.index("sendPhoto(")
+    )
     assert "closeCamera();" in function_body(script, "endCall")
     visibility = function_body(script, "cameraVisibility")
     assert "document.hidden" in visibility and "stopCamera(camera)" in visibility
@@ -402,6 +404,55 @@ def test_the_camera_is_on_only_while_the_view_is_open_and_in_sight():
     # A late camera (closed, or out of sight, meanwhile) is let go at once.
     start = function_body(script, "startCamera")
     assert "camera.request !== request || document.hidden" in start
+
+
+def test_the_camera_switch_says_where_it_goes():
+    with client() as c:
+        script = c.get("/app.js").text
+    render = function_body(script, "renderSwitch")
+    for label in ('"Switch to the front camera"', '"Switch to the back camera"'):
+        assert label in render
+    assert "Switch to the next camera (this is ${at + 1} of ${count})" in render
+    assert 'els.switchCamera.setAttribute("aria-label", label)' in render
+    assert "renderSwitch(camera)" in function_body(script, "listCameras")
+
+
+def test_the_camera_zooms_itself_where_it_can_else_the_photo_is_cut_to_the_view():
+    with client() as c:
+        page = c.get("/").text
+        script = c.get("/app.js").text
+        style = c.get("/style.css").text
+    dialog = page.split('<dialog id="camera-dialog"', 1)[1].split("</dialog>", 1)[0]
+    zoom = dialog.split('<div id="camera-zoom"', 1)[1].split("</div>", 1)[0]
+    # Without a pinch: − and +, and a slider a keyboard moves, each named.
+    assert re.search(r'<button id="zoom-out" type="button"[^>]*aria-label="Zoom out"', zoom)
+    assert re.search(r'<button id="zoom-in" type="button"[^>]*aria-label="Zoom in"', zoom)
+    assert re.search(r'<input id="zoom-level" type="range"[^>]*aria-label="Zoom"', zoom)
+    assert '<output id="zoom-factor"' in zoom
+    render = function_body(script, "renderZoom")
+    assert 'els.zoomLevel.setAttribute("aria-valuetext", text)' in render
+    assert "els.zoomFactor.textContent = text" in render
+    # The camera's own zoom where the track offers it, within its range and steps.
+    own = function_body(script, "cameraZoom")
+    assert "track.getCapabilities?.().zoom" in own
+    assert "track.applyConstraints({ advanced: [{ zoom: zoom.value }] })" in function_body(
+        script, "applyCameraZoom"
+    )
+    # Else digital: the view scaled, and the photo cut to what it shows, then scaled
+    # to the long side.
+    assert "transform: scale(var(--zoom, 1))" in style
+    frame = function_body(script, "cameraFrame")
+    assert frame.index("shownPart(video, zoom)") < frame.index("PHOTO_SIDE")
+    assert "cameraFrame(video, digitalZoom(state.camera))" in function_body(script, "takePhoto")
+    assert "if (zoom <= 1) return { x: 0, y: 0, width, height };" in function_body(
+        script, "shownPart"
+    )
+    # Pinch on the picture, not on the page.
+    assert 'els.cameraView.addEventListener("pointerdown", pinchDown)' in script
+    assert "touch-action: none" in style.split(".camera-view {", 1)[1].split("}", 1)[0]
+    # It starts over with each camera: when the view opens and on a switch.
+    assert "camera.zoom = null;" in function_body(script, "stopCamera")
+    assert "camera.zoom = cameraZoom(track);" in function_body(script, "startCamera")
 
 
 def test_the_photo_model_keep_alive_is_offered_as_the_server_takes_it():

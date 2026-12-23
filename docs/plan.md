@@ -347,7 +347,7 @@ new turn.
 The Photo button opens a camera view in the page (`camera-dialog`): the live picture
 from the device's camera (the one facing away first, `facingMode: "environment"`), a
 shutter, a switch between cameras when there are several (on a phone the other way
-round, elsewhere the next one), and Cancel; it fills the screen on a phone, with the
+round, elsewhere the next one), zoom (below), and Cancel; it fills the screen on a phone, with the
 controls beside the picture when the phone is held sideways, and the camera facing
 the person is shown as a mirror (the photo is not). One press on the shutter takes the
 frame, closes the view and sends the photo: there is no confirm-or-retake step, as
@@ -394,6 +394,41 @@ for a new microphone as the call did and puts it in the call with
 `RTCRtpSender.replaceTrack`, keeping the mute button's state, without connecting
 again (`watchMic`, `recoverMic`); if that fails, a notice says so. A call's sound
 paused when the camera started is played again.
+
+**Switching cameras.** The switch, shown when the browser lists more than one camera,
+says where it goes, for a screen reader and as its tooltip: "Switch to the front
+camera" or "to the back camera" on a phone, whose cameras say which way they face, and
+"Switch to the next camera (this is 2 of 3)" elsewhere, going round the list. A phone
+with several back cameras (wide, main, tele) lists each as a camera, but they all face
+away: the switch goes between the front camera and the one the browser gives for
+`facingMode: "environment"` (on phones usually the main one), and does not step
+through the back cameras. Zooming is the way closer: with the camera's own zoom
+(below), a phone that joins its back cameras into one may move to the tele lens by
+itself. Not checked on a phone.
+
+**Zoom.** Where the camera track offers `zoom` (`getCapabilities()`, for a camera that can zoom in
+a browser that gives the page its zoom), the view zooms the camera itself with
+`applyConstraints({advanced: [{zoom}]})`, within the range and steps it gives, one
+change at a time (a pinch asks for many: only the last waiting one is made). The
+photo is then the whole frame. Where it does not (desktop cameras, and browsers that
+do not offer it), the zoom is digital: the picture is scaled up about its middle, and
+the photo is cut to the part the view shows, worked out from the view's size and the
+frame's (`shownPart`: the view fits the whole frame in, so in a view taller than the
+frame a little zoom cuts only the sides, as on the screen), and only then scaled to
+1568 pixels on its longest side. A digital zoom goes up to 4×, and only as far as the
+cut keeps at least 480 pixels on its longest side (2.6× for a camera that gives
+1280 pixels), so the model is not sent a blur. The picture kept for the transcript's
+photo dialog is the one sent, so it is the zoomed one. The controls, over the bottom
+of the picture: − and + (to the next half step), a slider between them that the
+arrow keys, Home and End move, and how far it is zoomed, as "2×" (the slider tells a
+screen reader the same, `aria-valuetext`); two fingers on the picture zoom it too
+(`touch-action: none` there, so the page itself does not zoom). Zoom starts at 1× with
+each camera: when the view opens and when the camera is switched. Checked in headless
+Chromium with a 1280 by 960 fake camera: at 2× the photo sent and kept was the
+640 by 480 middle of the frame at 1280 pixels wide, and 640 by 960 (the sides cut) at
+390 pixels wide, as the view showed; the model then described the sign as a close-up.
+The camera's own zoom was checked against a track made to offer it (no fake camera
+does): the slider took its range and steps and the photo was the whole frame.
 
 ### Settings and mid-call changes
 

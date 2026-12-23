@@ -146,7 +146,8 @@ curl 'http://localhost:8780/api/health?chatterbox=true'
 
 Open the page, press **Call** and talk. During a call, **Type** sends a typed message
 to the model instead, as if you had said it; the bot answers by voice. **Photo** opens the
-camera in the page; the shutter sends the picture, a model that can see (chosen in Settings,
+camera in the page (zoom with two fingers or the − and + below the picture); the
+shutter sends the picture, a model that can see (chosen in Settings,
 under Photos, where you also choose whether it reasons first: Off, the fastest, by
 default) describes it, and the bot answers the description. The picture itself is
 never stored, and the camera is on only while that view is open. The first start downloads the Whisper model
