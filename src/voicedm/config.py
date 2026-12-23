@@ -137,9 +137,17 @@ DEFAULT_TITLE_PROMPT = (
 )
 
 
+# The environment variables that list the servers, and what each server is called in
+# their error messages.
+OLLAMA_URL_VAR = "VOICEDM_OLLAMA_URL"
+CHATTERBOX_URL_VAR = "VOICEDM_CHATTERBOX_URL"
+SERVER_KINDS = {OLLAMA_URL_VAR: "Ollama server", CHATTERBOX_URL_VAR: "Chatterbox server"}
+
+
 def parse_urls(value: str | Iterable[str]) -> tuple[str, ...]:
-    """Ollama base URLs from a comma-separated list (or an iterable of them), in the
-    given order, without trailing slashes, empty entries or repeats."""
+    """Server base URLs (Ollama's or Chatterbox's) from a comma-separated list (or an
+    iterable of them), in the given order, without trailing slashes, empty entries or
+    repeats."""
     items = value.split(",") if isinstance(value, str) else value
     urls: list[str] = []
     for item in items:
@@ -149,29 +157,40 @@ def parse_urls(value: str | Iterable[str]) -> tuple[str, ...]:
     return tuple(urls)
 
 
-def server_name(url: str) -> str:
+def server_name(url: str, variable: str = OLLAMA_URL_VAR) -> str:
     """The short name a server is shown and stored under: the host and port of its
-    URL (``gpu.example.lan:11434``), without any user name or password in it."""
+    URL (``gpu.example.lan:11434``), without any user name or password in it.
+    ``variable`` is the setting the URL comes from, for the error message."""
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ValueError(f"VOICEDM_OLLAMA_URL: {url!r} is not an http:// or https:// URL")
+        raise ValueError(f"{variable}: {url!r} is not an http:// or https:// URL")
     return parts.netloc.rpartition("@")[2]
 
 
-def server_names(urls: Iterable[str]) -> dict[str, str]:
+def server_names(urls: Iterable[str], variable: str = OLLAMA_URL_VAR) -> dict[str, str]:
     """Each server's name -> its URL, in the configured order. Two URLs with the same
     host and port would be indistinguishable to the user (and in stored sessions), so
     that is refused."""
     servers: dict[str, str] = {}
     for url in urls:
-        name = server_name(url)
+        name = server_name(url, variable)
         if name in servers:
             raise ValueError(
-                f"VOICEDM_OLLAMA_URL: {servers[name]} and {url} are both called {name!r}; "
-                "each Ollama server needs its own host and port"
+                f"{variable}: {servers[name]} and {url} are both called {name!r}; "
+                f"each {SERVER_KINDS[variable]} needs its own host and port"
             )
         servers[name] = url
     return servers
+
+
+def server_list(value: str | Iterable[str], variable: str) -> tuple[str, ...]:
+    """The servers of ``variable`` (see ``parse_urls``), checked: at least one, each
+    an http(s) URL with a name of its own."""
+    urls = parse_urls(value)
+    if not urls:
+        raise ValueError(f"{variable} must name at least one {SERVER_KINDS[variable]}")
+    server_names(urls, variable)  # names must be unique
+    return urls
 
 
 @dataclass(frozen=True)
@@ -181,7 +200,9 @@ class Config:
     data_dir: Path = Path("./data")
     # Ollama servers, in the configured order; a new session prefers the first.
     ollama_urls: tuple[str, ...] = ("http://localhost:11434",)
-    chatterbox_url: str = "http://localhost:8004"
+    # Chatterbox servers, in the configured order; the first is the default voice
+    # server of a session.
+    chatterbox_urls: tuple[str, ...] = ("http://localhost:8004",)
     whisper_model: str = "base.en"
     # The Parakeet build to offer (one of ``PARAKEET_VARIANTS``), or None for none.
     parakeet: str | None = DEFAULT_PARAKEET
@@ -205,11 +226,10 @@ class Config:
     log_level: str = "INFO"
 
     def __post_init__(self) -> None:
-        urls = parse_urls(self.ollama_urls)
-        if not urls:
-            raise ValueError("VOICEDM_OLLAMA_URL must name at least one Ollama server")
-        server_names(urls)  # names must be unique
-        object.__setattr__(self, "ollama_urls", urls)
+        object.__setattr__(self, "ollama_urls", server_list(self.ollama_urls, OLLAMA_URL_VAR))
+        object.__setattr__(
+            self, "chatterbox_urls", server_list(self.chatterbox_urls, CHATTERBOX_URL_VAR)
+        )
         if self.parakeet is not None and self.parakeet not in PARAKEET_VARIANTS:
             raise ValueError(
                 f"VOICEDM_PARAKEET must be one of {', '.join(PARAKEET_VARIANTS)} or off, "
@@ -235,6 +255,11 @@ class Config:
         """Server name -> base URL, in the configured order."""
         return server_names(self.ollama_urls)
 
+    @property
+    def chatterbox_servers(self) -> dict[str, str]:
+        """Chatterbox server name -> base URL, in the configured order."""
+        return server_names(self.chatterbox_urls, CHATTERBOX_URL_VAR)
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Config:
         env = os.environ if env is None else env
@@ -256,7 +281,7 @@ class Config:
             port=int(get("PORT") or defaults.port),
             data_dir=Path(get("DATA_DIR") or defaults.data_dir),
             ollama_urls=parse_urls(get("OLLAMA_URL") or defaults.ollama_urls),
-            chatterbox_url=(get("CHATTERBOX_URL") or defaults.chatterbox_url).rstrip("/"),
+            chatterbox_urls=parse_urls(get("CHATTERBOX_URL") or defaults.chatterbox_urls),
             whisper_model=get("WHISPER_MODEL") or defaults.whisper_model,
             parakeet=None if parakeet == "off" else parakeet,
             default_model=get("DEFAULT_MODEL"),

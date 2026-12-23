@@ -1,6 +1,7 @@
 """Fake Ollama and Chatterbox for the NixOS VM test: just enough of each API.
 
-Usage: upstream_stub.py ollama PORT [MODEL [MAX_CONTEXT]] | upstream_stub.py chatterbox PORT
+Usage: upstream_stub.py ollama PORT [MODEL [MAX_CONTEXT]]
+       upstream_stub.py chatterbox PORT [VOICE...]
 
 A fake Ollama lists one model (``MODEL``, by default ``stub-model:latest``, with the
 details a recent Ollama gives) and answers requests for no other, so a request sent
@@ -16,6 +17,10 @@ refuses a request with ``think: true``; like one whose template reasons by defau
 a streamed chat without ``think`` reasons first (``message.thinking``). Each request
 is logged with its context size, ``keep_alive`` and ``think``, and a chat request
 also with its last message.
+
+A fake Chatterbox lists its voices (``VOICE...``, by default ``stub-voice.wav``) and
+speaks with no other, so speech sent to the wrong server fails; it logs each speech
+request with its voice.
 """
 
 import io
@@ -63,6 +68,7 @@ def piece(model: str, content: str, done: bool = False, thinking: str = "") -> b
 class Handler(BaseHTTPRequestHandler):
     service = ""
     model = MODEL
+    voices = [VOICE]
     max_context: int | None = None
     loaded: int | None = None  # the context size the model was last "loaded" with
     expires = 0.0  # when the model is unloaded, as a Unix time
@@ -101,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
             ]
             self.send_json({"models": models if loaded else []})
         elif self.service == "chatterbox" and self.path == "/v1/audio/voices":
-            self.send_json({"voices": [VOICE]})
+            self.send_json({"voices": self.voices})
         else:
             self.send(404, b'{"error": "not found"}')
 
@@ -169,7 +175,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(piece(self.model, word if i == len(words) - 1 else f"{word} "))
             self.wfile.write(piece(self.model, "", done=True))
         elif self.service == "chatterbox" and self.path == "/v1/audio/speech":
-            if request.get("voice") != VOICE:
+            print(f"chatterbox /v1/audio/speech voice={request.get('voice')}", flush=True)
+            if request.get("voice") not in self.voices:
                 self.send(404, b'{"detail": "voice not found"}')
             else:
                 self.send(200, tone_wav(), "audio/wav")
@@ -179,10 +186,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     Handler.service, port = sys.argv[1], int(sys.argv[2])
-    if len(sys.argv) > 3:
-        Handler.model = sys.argv[3]
-    if len(sys.argv) > 4:
-        Handler.max_context = int(sys.argv[4])
+    if Handler.service == "chatterbox":
+        Handler.voices = sys.argv[3:] or [VOICE]
+    else:
+        if len(sys.argv) > 3:
+            Handler.model = sys.argv[3]
+        if len(sys.argv) > 4:
+            Handler.max_context = int(sys.argv[4])
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 
 

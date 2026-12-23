@@ -105,6 +105,22 @@
             in
             assert url == "http://ollama.example.lan:11434";
             pkgs.runCommand "voicedm-module-ollama-url" { } "touch $out";
+          # The same for the old single `chatterboxUrl`.
+          module-chatterbox-url =
+            let
+              nixos = pkgs.nixos {
+                imports = [ self.nixosModules.default ];
+                services.voicedm = {
+                  enable = true;
+                  chatterboxUrl = "http://tts.example.lan:8004";
+                };
+                boot.isContainer = true;
+                system.stateVersion = "25.11";
+              };
+              url = nixos.config.systemd.services.voicedm.environment.VOICEDM_CHATTERBOX_URL;
+            in
+            assert url == "http://tts.example.lan:8004";
+            pkgs.runCommand "voicedm-module-chatterbox-url" { } "touch $out";
           # Parakeet is offered by default, as the fp32 build, and can be switched off
           # or set to the int8 build.
           module-parakeet =

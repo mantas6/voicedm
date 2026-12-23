@@ -118,7 +118,9 @@ async def test_the_server_keeps_connections_open_unless_asked(voice_server):
 
 async def test_requests_to_the_voice_server_leave_no_connection_open(voice_server):
     async with httpx.AsyncClient() as client:
-        upstreams = Upstreams({"ollama.test": "http://ollama.test"}, voice_server.url, client)
+        upstreams = Upstreams(
+            {"ollama.test": "http://ollama.test"}, {"tts.test": voice_server.url}, client
+        )
         assert await upstreams.list_voices() == ["Alpha.wav"]
         assert voice_server.wait_closed() == 0
         assert await upstreams.check_voice("Alpha.wav") is None
@@ -159,7 +161,7 @@ def test_the_health_check_does_not_ask_the_voice_server(voice_server):
         async def aclose(self) -> None:
             await self.network.aclose()
 
-    config = Config(ollama_urls=("http://ollama.test",), chatterbox_url=voice_server.url)
+    config = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=(voice_server.url,))
     with TestClient(create_app(config, transport=Ollama(), bot=FakeBot())) as page:
         for _ in range(5):
             health = page.get("/api/health").json()

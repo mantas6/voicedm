@@ -21,7 +21,7 @@ def test_fresh_database_gets_the_schema(tmp_path):
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
     assert columns == {
-        "id", "created_at", "updated_at", "model", "ollama_server", "voice",
+        "id", "created_at", "updated_at", "model", "ollama_server", "voice", "chatterbox_server",
         "system_prompt", "summary", "summary_upto", "expressions", "context_size",
         "prompt_id", "keep_alive", "vad_stop_ms", "vad_level", "stt_engine", "noise_filter",
         "silence_timeout",

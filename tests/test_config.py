@@ -12,7 +12,8 @@ def test_defaults():
     assert config.data_dir == Path("./data")
     assert config.ollama_urls == ("http://localhost:11434",)
     assert config.ollama_servers == {"localhost:11434": "http://localhost:11434"}
-    assert config.chatterbox_url == "http://localhost:8004"
+    assert config.chatterbox_urls == ("http://localhost:8004",)
+    assert config.chatterbox_servers == {"localhost:8004": "http://localhost:8004"}
     assert config.whisper_model == "base.en"
     assert config.default_model is None
     assert config.default_voice is None
@@ -47,7 +48,7 @@ def test_overrides():
     assert config.port == 9000
     assert config.data_dir == Path("/srv/voicedm")
     assert config.ollama_urls == ("http://ollama.example:11434",)
-    assert config.chatterbox_url == "http://tts.example:8004"
+    assert config.chatterbox_urls == ("http://tts.example:8004",)
     assert config.whisper_model == "small.en"
     assert config.default_model == "example-model"
     assert config.default_voice == "example-voice.wav"
@@ -118,3 +119,55 @@ def test_two_urls_with_the_same_name_are_refused():
 def test_an_ollama_url_must_be_http():
     with pytest.raises(ValueError, match="not an http"):
         Config.from_env({"VOICEDM_OLLAMA_URL": "gpu.example.lan:11434"})
+
+
+def test_several_chatterbox_servers_in_order_without_repeats():
+    config = Config.from_env(
+        {
+            "VOICEDM_CHATTERBOX_URL": " http://tts-a.example.lan:8004/ , http://tts-b.example.lan,"
+            "http://tts-a.example.lan:8004, https://user:secret@tts.example.lan:8443/tts"
+        }
+    )
+    assert config.chatterbox_urls == (
+        "http://tts-a.example.lan:8004",
+        "http://tts-b.example.lan",
+        "https://user:secret@tts.example.lan:8443/tts",
+    )
+    assert config.chatterbox_servers == {
+        "tts-a.example.lan:8004": "http://tts-a.example.lan:8004",
+        "tts-b.example.lan": "http://tts-b.example.lan",
+        "tts.example.lan:8443": "https://user:secret@tts.example.lan:8443/tts",
+    }
+
+
+@pytest.mark.parametrize("value", [",", " , ,"])
+def test_an_empty_list_of_chatterbox_servers_is_refused(value):
+    with pytest.raises(
+        ValueError, match="VOICEDM_CHATTERBOX_URL must name at least one Chatterbox"
+    ):
+        Config.from_env({"VOICEDM_CHATTERBOX_URL": value})
+    with pytest.raises(ValueError, match="at least one Chatterbox server"):
+        Config(chatterbox_urls=())
+
+
+def test_two_chatterbox_urls_with_the_same_name_are_refused():
+    urls = "http://tts.example.lan:8004,https://tts.example.lan:8004/v2"
+    with pytest.raises(ValueError, match="VOICEDM_CHATTERBOX_URL: .* both called") as refused:
+        Config.from_env({"VOICEDM_CHATTERBOX_URL": urls})
+    assert "each Chatterbox server needs its own host and port" in str(refused.value)
+
+
+def test_a_chatterbox_url_must_be_http():
+    with pytest.raises(ValueError, match="VOICEDM_CHATTERBOX_URL: .* not an http"):
+        Config.from_env({"VOICEDM_CHATTERBOX_URL": "tts.example.lan:8004"})
+
+
+def test_ollama_and_chatterbox_servers_are_named_apart():
+    """The same host may run both: each list is checked on its own."""
+    config = Config.from_env(
+        {
+            "VOICEDM_OLLAMA_URL": "http://box.example.lan:8004",
+            "VOICEDM_CHATTERBOX_URL": "http://box.example.lan:8004",
+        }
+    )
+    assert list(config.ollama_servers) == list(config.chatterbox_servers)

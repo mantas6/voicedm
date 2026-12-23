@@ -38,7 +38,7 @@ voicedm server (Python, FastAPI + Pipecat)
    ├─ Silero VAD ─ turn detection and interruptions
    ├─ faster-whisper or Parakeet (CPU) ─ speech-to-text
    ├─ Ollama (HTTP, one or more servers) ─ LLM, streamed
-   ├─ Chatterbox TTS server (HTTP) ─ speech, per sentence
+   ├─ Chatterbox TTS server (HTTP, one or more servers) ─ speech, per sentence
    └─ SQLite ─ sessions, messages, summaries, saved prompts
 ```
 
@@ -47,7 +47,7 @@ External services, all reached over HTTP and configured by URL:
 | Service | API used | Notes |
 |---|---|---|
 | Ollama | `/api/chat` (streamed replies, and summaries), `/api/generate` (warm-up, unload), `/api/ps` (context size loaded, models to unload, which models are loaded), `/api/tags` (the models and their details) | Native API only: the OpenAI-compatible one ignores the context size. One or more servers (see Several Ollama servers). May run on CPU only; prompt prefix caching matters a lot (see Memory). |
-| Chatterbox TTS Server | `/v1/audio/speech`, `/v1/audio/voices` | OpenAI-style endpoint, but returns `wav`/`mp3`/`opus`, not raw PCM. May stop when idle, so the first request can take tens of seconds. |
+| Chatterbox TTS Server | `/v1/audio/speech`, `/v1/audio/voices` | OpenAI-style endpoint, but returns `wav`/`mp3`/`opus`, not raw PCM. May stop when idle, so the first request can take tens of seconds. One or more servers (see Several Chatterbox servers). |
 
 The voice server may be started on demand and stopped after a while without
 connections (by a socket proxy in front of it), to free its memory. So voicedm leaves
@@ -55,8 +55,10 @@ it alone outside calls: every request to it asks it to close the connection once
 has answered (`Connection: close`), so no kept-alive connection stays open between
 requests or after a call; and nothing asks it anything by itself. The health check
 the page polls does not ask it (only `/api/health?chatterbox=true` does), and the page
-asks for its voices only when Settings is opened. What still reaches it outside a
-call comes from a person: opening Settings, picking a voice (which is checked), and
+asks for its voices only when Settings is opened, and then only the session's own voice
+server when several are configured. What still reaches it outside a
+call comes from a person: opening Settings, picking a voice (which is checked) or a
+voice server (whose voices are then listed), and
 the first session when no default voice is configured. Ollama unloads models on its
 own timer whatever the connections, so its requests keep the usual kept-alive
 connections.
@@ -138,7 +140,9 @@ transport.input()  (RNNoise on the incoming audio, if the session asks for it)
   "errors": {name: message}}`. The user can talk meanwhile; the first turn then waits
   for the model inside Ollama. Changing the model or the context size mid-call warms
   the model the same way (with only `ollama` in the messages); a new size reloads it
-  then rather than on the next turn.
+  then rather than on the next turn. Moving the call to another Chatterbox server
+  warms that server the same way (with only `chatterbox`), so one that is stopped
+  starts at once and one that cannot be reached is named straight away.
 - **Metrics:** enable Pipecat metrics. An observer logs one line per turn
   (`Turn timing (session N): turn=… transcript=… turn_end=… first_text=… first_audio=…
   llm_end=… ttfb_stt=… ttfb_llm=… ttfb_tts=… interrupted=yes|no`): seconds after the
@@ -511,7 +515,7 @@ conversation, so there a photo model other than the chat model is the better cho
 ### Settings and mid-call changes
 
 Each session stores its own model, context size, keep-alive time, speech pause and
-detection level, voice,
+detection level, voice and the Chatterbox server it is on,
 system prompt, silence timer with the message it sends, whether actions are voiced as
 sounds and whether the model is asked for sound tags, with the instruction for them
 (below). The UI can
@@ -520,7 +524,8 @@ change them at any time:
 - Between calls, the new values apply to the next call.
 - During a call, the server pushes Pipecat update-settings frames (LLM model, system
   instruction, context size and keep-alive time, TTS voice) into the running
-  pipeline, and a `VADParamsUpdateFrame` for the speech pause and detection level
+  pipeline (the TTS update carries the Chatterbox server with the voice, see Several
+  Chatterbox servers), and a `VADParamsUpdateFrame` for the speech pause and detection level
   (both in one, see Speech detection). These take
   effect from the next turn. (The system prompt is the LLM service's `system_instruction` setting, not a
   message in the context: Pipecat deprecates system messages in `LLMContext`.)
@@ -985,6 +990,45 @@ startup.
   gpu.example.lan:11434") only when several are configured, so a single-server setup
   reads as before.
 
+### Several Chatterbox servers
+
+`VOICEDM_CHATTERBOX_URL` takes one URL or several, separated by commas, parsed,
+named and checked as the Ollama list is (the same code): each server is named by the
+host and port of its URL, two with the same name are refused at startup, and so is an
+empty list.
+
+- A session stores the Chatterbox server it speaks with (`chatterbox_server`), next
+  to its voice, which is one of that server's. A first session gets the first server
+  and its first voice (or the default voice); a new session copies the server its
+  source speaks with. A session with none stored (from before this existed) or with
+  one no longer configured speaks with the first server; the stored name stays, so
+  the choice comes back with the server. The page says so when several are configured.
+- `GET /api/voices?server=NAME` lists the voices of that one server (the first one
+  without `server`). The page asks only for the session's server's voices, when
+  Settings is opened and when another server is picked: every voice server asked
+  would be started if it is stopped while nobody needs it (see the voice server under
+  Architecture), so the others are not asked. A server is marked "not reachable" in
+  the page once its voices could not be listed.
+- `PATCH` with `chatterbox_server` alone keeps the voice if that server lists it,
+  else gives the session the configured default voice if that server lists it, else
+  its first voice (the answer has the voice; the page says it changed). A server
+  that cannot be asked does not block the change (the voice stays, and the call
+  names the server when it cannot speak); one that lists no voices does (422). A
+  voice sent with a server is checked there, a voice alone on the session's server.
+- A call speaks with the session's server. Another one picked mid-call goes to the
+  TTS service as a settings update with the voice (`base_url` and `service`, how
+  messages name it), so no sentence pairs the new server with the old voice. Being a
+  frame queued behind the reply being written, it applies from the next reply: the
+  sentences of the reply before it, and the one being spoken, are not cut or lost.
+  The new server is warmed up at once.
+- A server that is down is never replaced by another one: the warm-up at the start
+  of the call, each sentence that fails and the message that ends a call whose speech
+  stopped working name it ("the voice server (Chatterbox) at tts.example.lan:8004")
+  when several are configured, so a single-server setup reads as before.
+- `/api/health` names the servers (`chatterbox_servers`, in the configured order),
+  each with null, or with whether it answers when asked with `?chatterbox=true`;
+  `upstreams.chatterbox` is then true while any of them answers.
+
 ### Actions as sounds
 
 Chatterbox's Turbo model voices nine tags as the sound itself: `[laugh]`, `[chuckle]`,
@@ -1073,6 +1117,7 @@ sessions (
   model         TEXT NOT NULL,
   ollama_server TEXT,            -- name of the Ollama server of the model; NULL: find it
   voice         TEXT NOT NULL,
+  chatterbox_server TEXT,        -- name of the Chatterbox server it speaks with; NULL: the first
   system_prompt TEXT NOT NULL,
   summary       TEXT NOT NULL DEFAULT '',
   summary_upto  INTEGER,         -- last message id folded into the summary
@@ -1494,13 +1539,13 @@ are settings of each session; the budget follows each session's context size.
 |---|---|---|
 | `GET` | `/` | Page (static files; the browser re-checks them on every load, so an update shows up at once) |
 | `GET` | `/api/models` | Installed models of each Ollama server: `[{"server": name, "models": [{"name", "size", "parameter_size", "quantization_level", "family", "capabilities", "loaded", "reasoned"}], "error": null or reason}]` (`size` in bytes, null when unknown, as are the three texts; `capabilities` a list, empty when unknown; see "Settings and mid-call changes") |
-| `GET` | `/api/voices` | Chatterbox voices |
+| `GET` | `/api/voices` | Voices of one Chatterbox server (`?server=NAME`; by default the first; 404 for a server not configured) |
 | `GET` | `/api/sessions` | List sessions, each with `message_count`, `in_call` and `kept` (long enough never to be deleted for not being used; false while no session is deleted for that) |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `vad_level` (`normal`, `lower` or `lowest`), `stt_engine` (from the next call), `noise_filter` (a boolean; at once), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules), `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) or `name` (at most 100 characters, whitespace tidied; null or empty clears it). Sessions come with `name` and `title` (the name, else the last message), `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default`; `compaction` (`separate` or `chat`), `compaction_keep` (-1, 0, 2, 4, 6, 8, 10, 16 or 20) and `compaction_prompt` (the rules of `sound_tag_prompt`), with `compaction_prompt_effective` and `compaction_prompt_default`, and `compacting` (a compaction asked for without a call runs on it) |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `chatterbox_server` (see Several Chatterbox servers), `context_size`, `keep_alive`, `vad_stop_ms`, `vad_level` (`normal`, `lower` or `lowest`), `stt_engine` (from the next call), `noise_filter` (a boolean; at once), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules), `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) or `name` (at most 100 characters, whitespace tidied; null or empty clears it). Sessions come with `name` and `title` (the name, else the last message), `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default`; `compaction` (`separate` or `chat`), `compaction_keep` (-1, 0, 2, 4, 6, 8, 10, 16 or 20) and `compaction_prompt` (the rules of `sound_tag_prompt`), with `compaction_prompt_effective` and `compaction_prompt_default`, and `compacting` (a compaction asked for without a call runs on it) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -1513,7 +1558,7 @@ are settings of each session; the budget follows each session's context size.
 | `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "reasoning", "max_bytes"}` (model and server null for none, prompt null for the built-in one; `keep_alives` the times that can be chosen) |
 | `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none), the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null), `keep_alive` (one of 0, 300, 1800, 7200, 28800 and -1, else 422) and `reasoning` (`default`, `on` or `off`, else 422) |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
-| `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, the running call (`call`), the session being named after a call (`naming`: `{"session_id": ...}` or null), the speech recognisers offered (`stt_engines`) and whether noise suppression is (`noise_filter`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null) |
+| `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, the running call (`call`), the session being named after a call (`naming`: `{"session_id": ...}` or null), the speech recognisers offered (`stt_engines`) and whether noise suppression is (`noise_filter`); `chatterbox_servers` names each Chatterbox server, and with `?chatterbox=true` says whether each answers (and `upstreams.chatterbox` whether any does; else null) |
 
 Only one call runs at a time. A second offer while a call is active gets HTTP 409 with
 `{"detail": {"message": ..., "session_id": ..., "title": ...}}` (the title of the
@@ -1532,7 +1577,7 @@ one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 40
 600, 800 and 1000, a `vad_level` that is not one of `normal`, `lower` and `lowest`, a `silence_timeout` that is not one of 0, 15, 30, 60, 120 and 300,
 a `reasoning` that is not one of `default`, `on` and `off`,
 an `stt_engine` that the server does not offer, `noise_filter: true` on a server
-without RNNoise, an `ollama_server` that is
+without RNNoise, an `ollama_server` or `chatterbox_server` that is
 not configured, and a model or voice that the server or Chatterbox does not list; a
 model sent without a server is looked for on all of them, and one sent alone moves the
 current model to that server; a service that cannot be asked right now does not block
@@ -2076,7 +2121,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_PORT` | `8780` | Listen port |
 | `VOICEDM_DATA_DIR` | `./data` | SQLite database and model cache |
 | `VOICEDM_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL, or several separated by commas |
-| `VOICEDM_CHATTERBOX_URL` | `http://localhost:8004` | Chatterbox TTS server base URL |
+| `VOICEDM_CHATTERBOX_URL` | `http://localhost:8004` | Chatterbox TTS server base URL, or several separated by commas |
 | `VOICEDM_WHISPER_MODEL` | `base.en` | faster-whisper model name, or a directory holding a converted model |
 | `VOICEDM_PARAKEET` | `fp32` | Parakeet build to offer (`fp32` or `int8`), or `off` |
 | `VOICEDM_DEFAULT_MODEL` | first installed model | Model for new sessions |
@@ -2146,7 +2191,8 @@ docs/
 - **NixOS module** `services.voicedm` (`nix/module.nix`):
   - `enable`, `package`, `host`, `port`, `openFirewall`
   - `ollamaUrls` (a list; the old single `ollamaUrl` still works through
-    `mkChangedOptionModule`, with a warning), `chatterboxUrl`, `whisperModel`, `stunUrl`
+    `mkChangedOptionModule`, with a warning), `chatterboxUrls` (a list; the old
+    `chatterboxUrl` works the same way), `whisperModel`, `stunUrl`
   - `whisperModelPath`: a local CTranslate2 Whisper model directory used instead of
     `whisperModel`, with `HF_HUB_OFFLINE=1`, for hosts without Hugging Face access
     (and the VM test). `VOICEDM_WHISPER_MODEL` takes a model name or such a directory.
@@ -2180,10 +2226,12 @@ docs/
   in a streamed chat without `think`, as one whose template reasons by default,
   unload their model for a generate request with `keep_alive` 0, the second of
   which loads its model with at most 8192 tokens, and a third configured one that is
-  down), and a pinned `faster-whisper-tiny.en` model (about 75 MB,
+  down; two Chatterbox servers with a voice each, which speak with no other voice),
+  and a pinned `faster-whisper-tiny.en` model (about 75 MB,
   fetched as fixed-output derivations); a client machine checks `/api/health`, the
-  model and voice lists, creating and reading a session, moving it to the second
-  server's model with a 16k context size (and a refused size), the page, and makes one
+  model and voice lists (of each voice server), creating and reading a session,
+  moving it to the second voice server (which gives it its own voice; the call must
+  speak only there) and to the second server's model with a 16k context size (and a refused size), the page, and makes one
   WebRTC call with `scripts/call_client.py` (a question synthesised with espeak-ng),
   which must be transcribed, answered (by the second server, streamed from its native
   chat API) and stored; every request to that server must carry `num_ctx=16384` and
@@ -2197,9 +2245,11 @@ docs/
   8 hours left, the third server as unreachable, and the machine's total RAM and the
   service's own memory as `/proc` shows them from outside the sandbox, and "unload
   all" must then report the second server's model unloaded, its `/api/ps` empty, and
-  the third server as unreachable. Other checks:
+  the third server as unreachable. With the second voice server stopped, the health
+  must report it down and its voices must fail with its name. Other checks:
   the package, `pytest` and `ruff` from the locked environment, and
-  `module-ollama-url`, which evaluates a configuration that sets the old `ollamaUrl`.
+  `module-ollama-url` and `module-chatterbox-url`, which evaluate a configuration
+  that sets the old `ollamaUrl` or `chatterboxUrl`.
 - **Wiring:** the NixOS configuration that hosts the app adds this flake as an input,
   imports `nixosModules.default`, enables the service and sets the upstream URLs.
   The repository is public, so the input is `github:mantas6/voicedm`.

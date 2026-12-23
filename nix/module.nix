@@ -22,7 +22,7 @@ let
     VOICEDM_PORT = toString cfg.port;
     VOICEDM_DATA_DIR = "/var/lib/voicedm";
     VOICEDM_OLLAMA_URL = lib.concatStringsSep "," cfg.ollamaUrls;
-    VOICEDM_CHATTERBOX_URL = cfg.chatterboxUrl;
+    VOICEDM_CHATTERBOX_URL = lib.concatStringsSep "," cfg.chatterboxUrls;
     VOICEDM_SESSION_MAX_AGE_DAYS = toString cfg.sessionMaxAgeDays;
     VOICEDM_SESSION_KEEP_MESSAGES = toString cfg.sessionKeepMessages;
     VOICEDM_WHISPER_MODEL =
@@ -41,13 +41,18 @@ let
   // lib.mapAttrs (_: toString) cfg.environment;
 in
 {
-  # The single `ollamaUrl` became a list; a configuration that still sets it keeps
-  # working (with a deprecation warning).
+  # The single `ollamaUrl` and `chatterboxUrl` became lists; a configuration that
+  # still sets them keeps working (with a deprecation warning).
   imports = [
     (lib.mkChangedOptionModule
       [ "services" "voicedm" "ollamaUrl" ]
       [ "services" "voicedm" "ollamaUrls" ]
       (config: [ config.services.voicedm.ollamaUrl ])
+    )
+    (lib.mkChangedOptionModule
+      [ "services" "voicedm" "chatterboxUrl" ]
+      [ "services" "voicedm" "chatterboxUrls" ]
+      (config: [ config.services.voicedm.chatterboxUrl ])
     )
   ];
 
@@ -107,11 +112,19 @@ in
       '';
     };
 
-    chatterboxUrl = mkOption {
-      type = types.str;
-      default = "http://localhost:8004";
-      example = "http://tts.example.lan:8004";
-      description = "Base URL of the Chatterbox TTS server.";
+    chatterboxUrls = mkOption {
+      type = types.nonEmptyListOf (types.strMatching "[^,]+");
+      default = [ "http://localhost:8004" ];
+      example = [
+        "http://tts.example.lan:8004"
+        "http://gpu.example.lan:8004"
+      ];
+      description = ''
+        Base URLs of the Chatterbox TTS servers. With more than one, each session
+        picks the one it speaks with in Settings (Voice), from the voices of that
+        server. A server is named by the host and port of its URL, so each needs its
+        own. A new session, or one that has picked none, speaks with the first.
+      '';
     };
 
     whisperModel = mkOption {

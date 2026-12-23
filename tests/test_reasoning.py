@@ -30,7 +30,7 @@ from voicedm.storage import MIGRATIONS, Storage, migrate
 from voicedm.upstream import UpstreamError, Upstreams, ollama_body, think_option, think_refused
 
 TIMEOUT = 5.0
-CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=("http://tts.test",))
 
 
 @pytest.fixture
@@ -151,7 +151,9 @@ async def test_a_warm_up_never_asks_to_reason():
         return httpx.Response(200, json={"done": True})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        ups = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", http)
+        ups = Upstreams(
+            {"ollama.test": "http://ollama.test"}, {"tts.test": "http://tts.test"}, http
+        )
         assert await ups.warm_up_model("m", None, context_size=4096, keep_alive=300) is None
     assert seen == [
         {"model": "m", "stream": False, "keep_alive": 300, "options": {"num_ctx": 4096}}
@@ -401,7 +403,9 @@ async def summaries(ollama: SideOllama, settings: list[str], think: ThinkOption)
     """Summaries with the call's reasoning ``settings``, one after the other."""
     current = {"reasoning": settings[0]}
     async with httpx.AsyncClient(transport=httpx.MockTransport(ollama)) as client:
-        upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", client)
+        upstreams = Upstreams(
+            {"ollama.test": "http://ollama.test"}, {"tts.test": "http://tts.test"}, client
+        )
         summarise = ollama_summariser(
             upstreams,
             lambda: "m",
@@ -469,7 +473,9 @@ async def test_the_call_s_model_gets_the_session_s_reasoning_and_its_changes(sto
     bot = Bot(Config(data_dir=store.path.parent))
     bot.whisper = FakeWhisper()
     http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
-    upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", http)
+    upstreams = Upstreams(
+        {"ollama.test": "http://ollama.test"}, {"tts.test": "http://tts.test"}, http
+    )
     call = ActiveCall(session["id"])
     tasks: set[asyncio.Task] = set()
     connection = SmallWebRTCConnection()

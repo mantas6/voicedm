@@ -37,7 +37,7 @@ from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.upstream import Upstreams
 
 TIMEOUT = 5.0
-CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=("http://tts.test",))
 DEFAULT = (
     "You can make a sound with your voice by writing one of these exact tags: [laugh], "
     "[chuckle], [sigh], [gasp], [cough], [clear throat], [sniff], [groan], [shush]. Use "
@@ -443,7 +443,9 @@ async def test_the_call_asks_for_sounds_as_set_and_follows_changes(store):
     bot = Bot(Config(data_dir=store.path.parent))
     bot.whisper = FakeWhisper()
     http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
-    upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", http)
+    upstreams = Upstreams(
+        {"ollama.test": "http://ollama.test"}, {"tts.test": "http://tts.test"}, http
+    )
     call = ActiveCall(session["id"])
     tasks: set[asyncio.Task] = set()
     connection = SmallWebRTCConnection()

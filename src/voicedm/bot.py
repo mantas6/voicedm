@@ -86,7 +86,7 @@ from voicedm.stt import (
 )
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.unheard import SpeechStopStrategy
-from voicedm.upstream import OLLAMA, UpstreamError, Upstreams, explain
+from voicedm.upstream import CHATTERBOX, OLLAMA, UpstreamError, Upstreams, explain
 
 if TYPE_CHECKING:
     from faster_whisper import WhisperModel
@@ -492,7 +492,10 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     passes, so from the next piece of speech on. Noise suppression is switched in the
     input transport, on the next chunk of audio. The system instruction is put
     together from the system prompt and the sound tag settings that come with it (the
-    call sends all of them when one changes).
+    call sends all of them when one changes). A new Chatterbox server
+    (``chatterbox_url``, with ``chatterbox_service``: how messages name it) goes to the
+    TTS service with the voice in one update, so no sentence pairs the new server with
+    the old voice.
     """
     frames: list[Frame] = []
     if changes.keys() & set(VAD_FIELDS):
@@ -517,9 +520,14 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
         llm["reasoning"] = changes["reasoning"]
     if llm:
         frames.append(LLMUpdateSettingsFrame(delta=OllamaChatLLMService.Settings(**llm)))
+    tts: dict[str, Any] = {}
     if "voice" in changes:
-        delta = ChatterboxTTSService.Settings(voice=changes["voice"])
-        frames.append(TTSUpdateSettingsFrame(delta=delta))
+        tts["voice"] = changes["voice"]
+    if "chatterbox_url" in changes:
+        tts["base_url"] = changes["chatterbox_url"]
+        tts["service"] = changes["chatterbox_service"]
+    if tts:
+        frames.append(TTSUpdateSettingsFrame(delta=ChatterboxTTSService.Settings(**tts)))
     return frames
 
 
@@ -533,10 +541,14 @@ def explain_llm_error(error: ErrorFrame, model: str, service: str = OLLAMA) -> s
 
 # Sentences in a row that the TTS service failed to speak before a call is ended.
 MAX_TTS_FAILURES = 3
-TTS_GAVE_UP = (
-    "Speech has stopped working, so the call was ended. Check the voice server "
-    "(Chatterbox) and call again."
-)
+
+
+def tts_gave_up(service: str = CHATTERBOX) -> str:
+    """Why a call whose speech stopped working was ended, naming the voice server."""
+    return f"Speech has stopped working, so the call was ended. Check {service} and call again."
+
+
+TTS_GAVE_UP = tts_gave_up()
 
 
 class ErrorReporter:
@@ -572,7 +584,7 @@ class ErrorReporter:
             failing = self.tts.failures_in_a_row >= MAX_TTS_FAILURES
             if (failing or not self.tts.is_usable) and not self._gave_up:
                 self._gave_up = True
-                self.give_up(TTS_GAVE_UP)
+                self.give_up(tts_gave_up(self.tts.settings.service))
         elif frame.processor is self.llm:
             model = self.llm.settings.model
             self.report("llm", explain_llm_error(frame, model, self.llm_service()))
@@ -665,6 +677,9 @@ class Bot:
         # The Ollama server the call's requests go to; a model picked mid-call on
         # another server moves it.
         server = await upstreams.resolve_server(model, session["ollama_server"])
+        # The Chatterbox server the call speaks with (the first one when the session
+        # has none, or one no longer configured); another picked mid-call moves it.
+        voice_server = upstreams.voice_server(session["chatterbox_server"])
         # What every request to Ollama asks the model to be loaded with: a request
         # with another size would make Ollama reload it.
         context_size = session["context_size"]
@@ -704,8 +719,8 @@ class Bot:
         logger.info(
             f"Call {pc_id} on session {call.session_id}: model {model} on {server}, context "
             f"{context_size}, kept loaded {keep_alive}s, reasoning {reasoning}, voice "
-            f"{voice}, speech pause {vad['vad_stop_ms']} ms, speech detection {vad['vad_level']}, "
-            f"speech recognition {engine}, noise "
+            f"{voice} on {voice_server}, speech pause {vad['vad_stop_ms']} ms, speech "
+            f"detection {vad['vad_level']}, speech recognition {engine}, noise "
             f"suppression {noise}, silence timer "
             f"{f'{silence_timeout}s' if silence_timeout else 'off'}, sound tags "
             f"{'on' if prompt['sound_tags'] else 'off'}, {len(history)} earlier "
@@ -775,7 +790,8 @@ class Bot:
             think=think,
         )
         tts = ChatterboxTTSService(
-            base_url=config.chatterbox_url,
+            base_url=upstreams.chatterbox_url(voice_server),
+            service=upstreams.voice_service(voice_server),
             voice=voice,
             client=upstreams.client,
             timeout=config.tts_timeout,
@@ -931,12 +947,28 @@ class Bot:
             await worker.cancel(reason=reason)
 
         async def update_settings(changes: dict[str, Any]) -> None:
-            nonlocal server, model, context_size, keep_alive, reasoning
+            nonlocal server, model, context_size, keep_alive, reasoning, voice, voice_server
             logger.info(f"Call {pc_id}: settings changed: {sorted(changes)}")
             moved = changes.get("ollama_server") or server
             if moved != server:
                 server = moved
                 logger.info(f"Call {pc_id}: the model is now on {server}")
+            voice = changes.get("voice", voice)
+            speaks_with = changes.get("chatterbox_server") or voice_server
+            if speaks_with != voice_server:
+                voice_server = speaks_with
+                logger.info(f"Call {pc_id}: the voice is now on {voice_server}")
+                # From the next sentence the TTS service speaks there: the one being
+                # spoken, and those of the reply before the change, are not cut.
+                changes = {
+                    **changes,
+                    "voice": voice,
+                    "chatterbox_url": upstreams.chatterbox_url(voice_server),
+                    "chatterbox_service": upstreams.voice_service(voice_server),
+                }
+                # Start the new server now (it may be stopped), and tell the page at
+                # once if it cannot be reached.
+                background(warm_up({"chatterbox": voice}))
             model = changes.get("model", model)
             context_size = changes.get("context_size", context_size)
             keep_alive = changes.get("keep_alive", keep_alive)
@@ -987,7 +1019,7 @@ class Bot:
                     await stt.prepare()
                     error = None
                 else:
-                    error = await upstreams.warm_up_voice(what)
+                    error = await upstreams.warm_up_voice(what, voice_server)
                 pending.discard(name)
                 if error:
                     errors[name] = error

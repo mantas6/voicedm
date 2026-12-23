@@ -12,7 +12,7 @@ from voicedm import bot as bot_module
 from voicedm.app import TAKEN_OVER, ActiveCall, create_app
 from voicedm.config import Config
 
-CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=("http://tts.test",))
 
 
 @pytest.fixture(scope="module")

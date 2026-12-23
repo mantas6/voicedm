@@ -20,7 +20,7 @@ from voicedm.config import DEFAULT_VAD_LEVEL, VAD_LEVELS, Config
 from voicedm.storage import MIGRATIONS, Storage, migrate
 
 TIMEOUT = 5.0
-CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=("http://tts.test",))
 
 
 @pytest.fixture

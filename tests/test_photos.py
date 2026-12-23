@@ -128,7 +128,7 @@ def client_for(
     """The app on the Ollama servers ``servers``, each answered by ``ollama``."""
     config = Config(
         ollama_urls=servers,
-        chatterbox_url="http://tts.test",
+        chatterbox_urls=("http://tts.test",),
         data_dir=tmp_path / "data",
     )
     app = create_app(config, transport=httpx.MockTransport(ollama), bot=bot or FakeBot())

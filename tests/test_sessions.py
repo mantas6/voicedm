@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from voicedm.app import create_app
 from voicedm.config import DEFAULT_SYSTEM_PROMPT, Config
 
-CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=("http://tts.test",))
 
 
 @pytest.fixture(scope="module")
@@ -193,7 +193,7 @@ def test_sessions_cannot_be_deleted_through_the_api():
 
 SERVERS = Config(
     ollama_urls=("http://gpu.test:11434", "http://cpu.test:11434", "http://down.test:11434"),
-    chatterbox_url="http://tts.test",
+    chatterbox_urls=("http://tts.test",),
 )
 MODELS = {"gpu.test": ["big:70b", "shared:8b"], "cpu.test": ["shared:8b", "small:1b"]}
 

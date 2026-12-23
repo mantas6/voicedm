@@ -41,6 +41,19 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   (`VOICEDM_OLLAMA_URL=http://gpu.example.lan:11434,http://localhost:11434`). The model
   screen then shows the models of one server or of all of them (servers are named by
   host and port), and each session uses its model on the server it was picked from.
+- Several Chatterbox servers can be listed the same way
+  (`VOICEDM_CHATTERBOX_URL=http://tts.example.lan:8004,http://gpu.example.lan:8004`).
+  Settings, Voice then has a Server choice above the voice (servers named by host),
+  and each session speaks with the one it picked; a new session, or one whose server
+  was removed from the list, speaks with the first (the page says so for a removed
+  one). Voices belong to a server: the list shows the picked server's voices, and
+  only that server is asked for them, so the other voice servers are left alone. A
+  server that does not have the session's voice gives it its own first voice (the
+  default voice if it has that), and the page says which. During a call the change
+  applies from the next reply, and the new server is warmed up at once. A server
+  that is down is not replaced by another: its name is in the error, and it is
+  marked "not reachable" once its voices could not be listed. With one server
+  nothing changes.
 - The model is chosen on its own screen: Settings, Model, **Change**. It lists the
   models of the server picked at the top (with several servers), each with its
   parameter size, quantisation and size on disk, and marked when the server has it
@@ -242,7 +255,7 @@ Add the flake as an input of your system flake and import the module:
           services.voicedm = {
             enable = true;
             ollamaUrls = [ "http://ollama.example.lan:11434" ]; # one or more
-            chatterboxUrl = "http://tts.example.lan:8004";
+            chatterboxUrls = [ "http://tts.example.lan:8004" ]; # one or more
             openFirewall = true;
             # whisperModel = "small.en";
             # sessionMaxAgeDays = 30;

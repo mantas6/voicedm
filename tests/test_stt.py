@@ -37,7 +37,7 @@ from voicedm.unheard import SegmentTranscribedFrame
 from voicedm.upstream import Upstreams
 
 TIMEOUT = 5.0
-URLS = {"ollama_urls": ("http://ollama.test",), "chatterbox_url": "http://tts.test"}
+URLS = {"ollama_urls": ("http://ollama.test",), "chatterbox_urls": ("http://tts.test",)}
 CONFIG = Config(**URLS)
 NO_PARAKEET = Config(**URLS, parakeet=None)
 
@@ -356,7 +356,9 @@ async def prepare_call(store: Storage, session: dict, config: Config, loader, mo
     if bot.parakeet is not None:
         bot.parakeet = loader
     http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
-    upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", http)
+    upstreams = Upstreams(
+        {"ollama.test": "http://ollama.test"}, {"tts.test": "http://tts.test"}, http
+    )
     call = ActiveCall(session["id"])
     connection = SmallWebRTCConnection()
     sent: list[dict] = []

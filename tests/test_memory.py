@@ -122,7 +122,9 @@ def test_the_system_instruction_comes_off_the_budget():
 
 
 def test_the_default_budget_follows_the_llm_service():
-    upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", None)
+    upstreams = Upstreams(
+        {"ollama.test": "http://ollama.test"}, {"tts.test": "http://tts.test"}, None
+    )
     llm = MemoryLLMService(
         summary="They like tea.",
         upstreams=upstreams,
@@ -176,7 +178,9 @@ def test_summary_goes_after_the_system_prompt():
     assert summary_instruction("  ") == ""
     llm = MemoryLLMService(
         summary="They like tea.",
-        upstreams=Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", None),
+        upstreams=Upstreams(
+            {"ollama.test": "http://ollama.test"}, {"tts.test": "http://tts.test"}, None
+        ),
         settings=MemoryLLMService.Settings(model="m", system_instruction="Be brief."),
     )
     assert llm.settings.system_instruction == f"Be brief.\n\n{SUMMARY_HEADER}\nThey like tea."
@@ -427,7 +431,7 @@ async def test_summariser_asks_the_call_s_current_model_server_context_size_and_
     servers = {"gpu.test": "http://gpu.test", "cpu.test": "http://cpu.test"}
     current = {"model": "big:70b", "server": "gpu.test", "size": 8192, "keep": 7200}
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        upstreams = Upstreams(servers, "http://tts.test", client)
+        upstreams = Upstreams(servers, {"tts.test": "http://tts.test"}, client)
         summarise = ollama_summariser(
             upstreams,
             lambda: current["model"],
@@ -774,7 +778,9 @@ def chat_reply(seen: list[dict], content: str = "S"):
 async def test_the_request_in_the_chat_is_the_reply_request_with_the_instruction():
     seen: list[dict] = []
     async with httpx.AsyncClient(transport=httpx.MockTransport(chat_reply(seen))) as client:
-        upstreams = Upstreams({"gpu.test": "http://gpu.test"}, "http://tts.test", client)
+        upstreams = Upstreams(
+            {"gpu.test": "http://gpu.test"}, {"tts.test": "http://tts.test"}, client
+        )
         llm = MemoryLLMService(
             summary="They like tea.",
             upstreams=upstreams,
@@ -806,7 +812,9 @@ async def test_the_request_in_the_chat_is_the_reply_request_with_the_instruction
 async def test_the_request_in_the_chat_asks_for_reasoning_as_the_replies_do(reasoning, think):
     seen: list[dict] = []
     async with httpx.AsyncClient(transport=httpx.MockTransport(chat_reply(seen))) as client:
-        upstreams = Upstreams({"gpu.test": "http://gpu.test"}, "http://tts.test", client)
+        upstreams = Upstreams(
+            {"gpu.test": "http://gpu.test"}, {"tts.test": "http://tts.test"}, client
+        )
         llm = MemoryLLMService(
             upstreams=upstreams,
             settings=MemoryLLMService.Settings(model="m", reasoning=reasoning),
@@ -827,7 +835,9 @@ async def session_with(store, exchanges: int = 2, **settings) -> dict:
 
 
 def test_a_session_s_instruction_is_the_one_a_call_starts_with():
-    upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", None)
+    upstreams = Upstreams(
+        {"ollama.test": "http://ollama.test"}, {"tts.test": "http://tts.test"}, None
+    )
     session = {
         "system_prompt": "Be brief.",
         "sound_tags": True,
@@ -849,7 +859,9 @@ async def test_compacting_a_session_without_a_call_in_the_chat(store):
     session = await session_with(store, compaction="chat", context_size=8192, reasoning="off")
     seen: list[dict] = []
     async with httpx.AsyncClient(transport=httpx.MockTransport(chat_reply(seen, "New."))) as client:
-        upstreams = Upstreams({"gpu.test": "http://gpu.test"}, "http://tts.test", client)
+        upstreams = Upstreams(
+            {"gpu.test": "http://gpu.test"}, {"tts.test": "http://tts.test"}, client
+        )
         in_chat = session_chat_summariser(upstreams, session, "gpu.test", ThinkOption(), 5)
         result = await compact_session(store, session, Summariser(), in_chat, 1000, asyncio.Event())
     stored = await store.messages(session["id"])

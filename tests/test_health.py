@@ -8,7 +8,7 @@ from voicedm import upstream
 from voicedm.app import create_app
 from voicedm.config import Config
 
-CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=("http://tts.test",))
 
 
 def client_for(handler) -> TestClient:
@@ -39,6 +39,7 @@ def test_both_upstreams_up():
         "status": "ok",
         "upstreams": {"ollama": True, "chatterbox": True},
         "ollama_servers": {"ollama.test": True},
+        "chatterbox_servers": {"tts.test": True},
         "call": None,
         "naming": None,
         "stt_engines": ["whisper", "parakeet"],
@@ -57,6 +58,7 @@ def test_the_voice_server_is_only_checked_when_asked():
     with client_for(handler) as client:
         body = client.get("/api/health").json()
     assert body["upstreams"] == {"ollama": True, "chatterbox": None}
+    assert body["chatterbox_servers"] == {"tts.test": None}  # named, not asked
     assert seen == ["ollama.test"]
 
 
@@ -69,6 +71,7 @@ def test_unreachable_upstreams_reported_down():
         "status": "ok",
         "upstreams": {"ollama": False, "chatterbox": False},
         "ollama_servers": {"ollama.test": False},
+        "chatterbox_servers": {"tts.test": False},
         "call": None,
         "naming": None,
         "stt_engines": ["whisper", "parakeet"],
@@ -96,8 +99,8 @@ def test_slow_upstream_times_out(monkeypatch):
 
     async def check() -> dict[str, bool]:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            ups = upstream.Upstreams(CONFIG.ollama_servers, CONFIG.chatterbox_url, client)
-            upstreams, _ = await asyncio.wait_for(ups.health(chatterbox=True), timeout=2)
+            ups = upstream.Upstreams(CONFIG.ollama_servers, CONFIG.chatterbox_servers, client)
+            upstreams, _, _ = await asyncio.wait_for(ups.health(chatterbox=True), timeout=2)
             return upstreams
 
     assert asyncio.run(check()) == {"ollama": True, "chatterbox": False}
@@ -106,7 +109,7 @@ def test_slow_upstream_times_out(monkeypatch):
 def test_ollama_is_up_while_any_server_answers():
     config = Config(
         ollama_urls=("http://gpu.test:11434", "http://cpu.test:11434"),
-        chatterbox_url="http://tts.test",
+        chatterbox_urls=("http://tts.test",),
     )
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -119,6 +122,31 @@ def test_ollama_is_up_while_any_server_answers():
         body = client.get("/api/health").json()
     assert body["upstreams"] == {"ollama": True, "chatterbox": None}
     assert body["ollama_servers"] == {"gpu.test:11434": False, "cpu.test:11434": True}
+
+
+def test_each_voice_server_is_named_and_only_checked_when_asked():
+    config = Config(
+        ollama_urls=("http://ollama.test",),
+        chatterbox_urls=("http://tts-a.test:8004", "http://tts-b.test:8004"),
+    )
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.host)
+        if request.url.host == "tts-b.test":
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, json={"models": [], "voices": []})
+
+    app = create_app(config, transport=httpx.MockTransport(handler), bot=FakeBot())
+    with TestClient(app) as client:
+        polled = client.get("/api/health").json()
+        assert polled["chatterbox_servers"] == {"tts-a.test:8004": None, "tts-b.test:8004": None}
+        assert polled["upstreams"]["chatterbox"] is None
+        assert seen == ["ollama.test"]
+        asked = client.get("/api/health", params={"chatterbox": "true"}).json()
+    assert asked["chatterbox_servers"] == {"tts-a.test:8004": True, "tts-b.test:8004": False}
+    # Up while any of them answers, as for Ollama.
+    assert asked["upstreams"] == {"ollama": True, "chatterbox": True}
 
 
 def test_index_page_served():

@@ -230,12 +230,19 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions ADD COLUMN vad_level TEXT NOT NULL DEFAULT 'normal';
     """,
+    # The Chatterbox server the session speaks with (its name, host:port), now that
+    # several can be configured; its voice is one of that server's. Null for older
+    # sessions: they speak with the first configured server, as they did.
+    """
+    ALTER TABLE sessions ADD COLUMN chatterbox_server TEXT;
+    """,
 ]
 
 SESSION_FIELDS = (
     "model",
     "ollama_server",
     "voice",
+    "chatterbox_server",
     "system_prompt",
     "expressions",
     "context_size",
@@ -403,21 +410,23 @@ class Storage:
         compaction: str,
         compaction_keep: int,
         compaction_prompt: str | None,
+        chatterbox_server: str | None,
     ) -> dict:
         stamp = now()
         cursor = self._conn.execute(
             "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
-            " system_prompt, expressions, context_size, keep_alive, vad_stop_ms,"
-            " vad_level, stt_engine, noise_filter, silence_timeout, silence_message,"
-            " reasoning, sound_tags, sound_tag_prompt, prompt_id, compaction,"
-            " compaction_keep, compaction_prompt)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " chatterbox_server, system_prompt, expressions, context_size, keep_alive,"
+            " vad_stop_ms, vad_level, stt_engine, noise_filter, silence_timeout,"
+            " silence_message, reasoning, sound_tags, sound_tag_prompt, prompt_id,"
+            " compaction, compaction_keep, compaction_prompt)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 stamp,
                 stamp,
                 model,
                 ollama_server,
                 voice,
+                chatterbox_server,
                 system_prompt,
                 int(expressions),
                 context_size,
@@ -504,6 +513,7 @@ class Storage:
         compaction: str = DEFAULT_COMPACTION,
         compaction_keep: int = DEFAULT_COMPACTION_KEEP,
         compaction_prompt: str | None = None,
+        chatterbox_server: str | None = None,
     ) -> dict:
         return await self._run(
             self._create_session,
@@ -527,10 +537,12 @@ class Storage:
             compaction,
             compaction_keep,
             compaction_prompt,
+            chatterbox_server,
         )
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
-        """Change some of model, Ollama server, voice, system prompt, expressions,
+        """Change some of model, Ollama server, voice, Chatterbox server, system
+        prompt, expressions,
         context size, keep-alive time, speech pause and detection level, speech
         recogniser, noise suppression, silence timer (how long, and the text the model
         gets), reasoning, sound tags (whether, and the instruction), saved prompt id,

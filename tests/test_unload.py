@@ -14,7 +14,7 @@ from voicedm.upstream import Upstreams, ollama_body
 
 SERVERS = Config(
     ollama_urls=("http://gpu.test:11434", "http://cpu.test:11434", "http://down.test:11434"),
-    chatterbox_url="http://tts.test",
+    chatterbox_urls=("http://tts.test",),
 )
 MODELS = {"gpu.test": ["big:70b", "shared:8b"], "cpu.test": ["shared:8b", "small:1b"]}
 GPU, CPU = "gpu.test:11434", "cpu.test:11434"
@@ -93,7 +93,7 @@ async def test_an_unload_asks_for_no_time_and_sends_no_context_size():
         return httpx.Response(200, json={"done_reason": "unload"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        ups = Upstreams({GPU: "http://gpu.test:11434"}, "http://tts.test", http)
+        ups = Upstreams({GPU: "http://gpu.test:11434"}, {"tts.test": "http://tts.test"}, http)
         assert await ups.release("m:1b", GPU) is True
     assert seen == [
         ("gpu.test", "/api/generate", {"model": "m:1b", "keep_alive": 0, "stream": False})
@@ -105,7 +105,7 @@ async def test_a_failed_release_is_only_reported():
         raise httpx.ConnectError("connection refused", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        ups = Upstreams({GPU: "http://gpu.test:11434"}, "http://tts.test", http)
+        ups = Upstreams({GPU: "http://gpu.test:11434"}, {"tts.test": "http://tts.test"}, http)
         assert await ups.release("m:1b", GPU) is False
 
 

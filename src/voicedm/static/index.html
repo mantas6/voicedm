@@ -336,6 +336,15 @@
           </div>
           <div id="panel-voice" class="settings-body" role="tabpanel"
                aria-labelledby="tab-voice" hidden>
+            <div id="voice-server-field" class="wide size-field" hidden>
+              <label for="voice-server">Server</label>
+              <div class="size-row">
+                <select id="voice-server" aria-describedby="voice-server-hint voice-server-note"></select>
+                <small id="voice-server-hint">Each server has its own voices. During a call,
+                  a change applies from the next reply.</small>
+              </div>
+              <p id="voice-server-note" class="voice-server-note" role="status"></p>
+            </div>
             <div class="wide size-field">
               <label for="voice">Voice</label>
               <div class="size-row">

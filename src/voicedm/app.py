@@ -104,7 +104,7 @@ from voicedm.sound_tags import (
     stored_sound_tag_prompt,
 )
 from voicedm.storage import PHOTO, NameTaken, Storage
-from voicedm.upstream import CHATTERBOX, UpstreamError, Upstreams, explain
+from voicedm.upstream import UpstreamError, Upstreams, explain
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -569,6 +569,9 @@ class SessionPatch(BaseModel):
     # without one is looked for on every server when it is used.
     ollama_server: str = Field(default=None, min_length=1, max_length=200)
     voice: str = Field(default=None, min_length=1, max_length=200)
+    # The Chatterbox server (its name) the session speaks with. Sent alone, the voice
+    # stays if that server offers it, else gives way to one it does.
+    chatterbox_server: str = Field(default=None, min_length=1, max_length=200)
     system_prompt: str = Field(default=None, max_length=PROMPT_LENGTH)
     # Voice actions such as *laughs* as sounds instead of reading them out.
     expressions: StrictBool = Field(default=None)
@@ -676,7 +679,7 @@ def create_app(
             async with httpx.AsyncClient(transport=transport) as client:
                 app.state.upstreams = Upstreams(
                     config.ollama_servers,
-                    config.chatterbox_url,
+                    config.chatterbox_servers,
                     client,
                     tts_timeout=config.tts_timeout,
                 )
@@ -745,18 +748,20 @@ def create_app(
         whether it can take noise out of the caller's audio (``noise_filter``).
 
         ``upstreams.ollama`` is true while at least one Ollama server answers;
-        ``ollama_servers`` has each server's answer, by name. Whether Chatterbox
-        answers (``upstreams.chatterbox``) is only asked with ``?chatterbox=true``,
-        else it is null: the page polls this, and must not keep a voice server that
-        is stopped when left alone running.
+        ``ollama_servers`` has each server's answer, by name. ``chatterbox_servers``
+        names the Chatterbox servers, in the configured order; whether they answer
+        (each one's value, and ``upstreams.chatterbox`` for any of them) is only asked
+        with ``?chatterbox=true``, else it is null: the page polls this, and must not
+        keep a voice server that is stopped when left alone running.
         """
         call = {"session_id": slot.call.session_id} if slot.call else None
         named = namer_of(request).naming
-        upstreams, servers = await upstreams_of(request).health(chatterbox)
+        upstreams, servers, voice_servers = await upstreams_of(request).health(chatterbox)
         return {
             "status": "ok",
             "upstreams": upstreams,
             "ollama_servers": servers,
+            "chatterbox_servers": voice_servers,
             "call": call,
             "naming": {"session_id": named} if named is not None else None,
             "stt_engines": list(config.stt_engines),
@@ -788,12 +793,21 @@ def create_app(
         ]
 
     @app.get("/api/voices")
-    async def voices(request: Request) -> list[str]:
+    async def voices(request: Request, server: str | None = None) -> list[str]:
+        """The voices of one Chatterbox server (``server``, its name; by default the
+        first). Only that one is asked: each voice server asked would be started if
+        it is stopped while nobody needs it."""
+        upstreams = upstreams_of(request)
+        if server is not None and server not in upstreams.chatterbox:
+            raise HTTPException(status_code=404, detail=f"No voice server is called “{server}”.")
         try:
-            return await upstreams_of(request).list_voices()
+            return await upstreams.list_voices(server)
         except UpstreamError as e:
-            logger.warning(f"Listing voices failed: {e}")
-            raise HTTPException(status_code=502, detail=explain(e, CHATTERBOX)) from e
+            where = server or upstreams.first_voice_server
+            logger.warning(f"Listing the voices of {where} failed: {e}")
+            raise HTTPException(
+                status_code=502, detail=explain(e, upstreams.voice_service(server))
+            ) from e
 
     def kept_for_length(session: dict) -> bool:
         """Whether the session is long enough never to be deleted for not being used
@@ -832,9 +846,12 @@ def create_app(
             "compaction_keep": DEFAULT_COMPACTION_KEEP,
             "compaction_prompt": None,
         }
+        upstreams = upstreams_of(request)
         if source:
             model, voice, prompt = source["model"], source["voice"], source["system_prompt"]
             server, expressions = source["ollama_server"], source["expressions"]
+            # The voice server the source speaks with, so the copy speaks as it does.
+            voice_server = upstreams.voice_server(source["chatterbox_server"])
             context_size, prompt_id = source["context_size"], source["prompt_id"]
             keep_alive, vad_stop_ms = source["keep_alive"], source["vad_stop_ms"]
             silence_timeout, reasoning = source["silence_timeout"], source["reasoning"]
@@ -846,15 +863,16 @@ def create_app(
             if source["stt_engine"] in config.stt_engines:
                 stt_engine = source["stt_engine"]
         else:
-            upstreams = upstreams_of(request)
             try:
                 model, server = await upstreams.resolve_model(config.default_model)
             except UpstreamError as e:
                 raise HTTPException(status_code=503, detail=explain(e, upstreams.service())) from e
+            voice_server = upstreams.first_voice_server
             try:
-                voice = await upstreams.resolve_voice(config.default_voice)
+                voice = await upstreams.resolve_voice(config.default_voice, voice_server)
             except UpstreamError as e:
-                raise HTTPException(status_code=503, detail=explain(e, CHATTERBOX)) from e
+                detail = explain(e, upstreams.voice_service(voice_server))
+                raise HTTPException(status_code=503, detail=detail) from e
             prompt = DEFAULT_SYSTEM_PROMPT
         session = await store.create_session(
             model,
@@ -862,6 +880,7 @@ def create_app(
             prompt,
             expressions=expressions,
             ollama_server=server,
+            chatterbox_server=voice_server,
             context_size=context_size,
             keep_alive=keep_alive,
             vad_stop_ms=vad_stop_ms,
@@ -894,6 +913,11 @@ def create_app(
         (and the server is then found when the model is used). A server sent alone
         moves the session's model there.
 
+        A voice is checked on the Chatterbox server sent with it, else on the
+        session's. A Chatterbox server sent alone keeps the voice if it offers it, else
+        gives the session the configured default voice if it offers that, else its
+        first voice (the answer has the voice the session got).
+
         When the model or its server changes, the model the session used is unloaded
         from its server at once (before a call loads the new one), unless the running
         call of another session uses it there too.
@@ -904,6 +928,12 @@ def create_app(
         server = changes.get("ollama_server")
         if server is not None and server not in upstreams.ollama:
             raise HTTPException(status_code=422, detail=f"No Ollama server is called “{server}”.")
+        voice_server = changes.get("chatterbox_server")
+        if voice_server is not None and voice_server not in upstreams.chatterbox:
+            raise HTTPException(
+                status_code=422, detail=f"No voice server is called “{voice_server}”."
+            )
+        speaking_with = upstreams.voice_server(current["chatterbox_server"])
         engine = changes.get("stt_engine")
         if engine is not None and engine not in config.stt_engines:
             raise HTTPException(
@@ -927,7 +957,17 @@ def create_app(
         if "model" in changes or server is not None:
             problem = await upstreams.check_model(changes.get("model", current["model"]), server)
         if problem is None and "voice" in changes:
-            problem = await upstreams.check_voice(changes["voice"])
+            problem = await upstreams.check_voice(changes["voice"], voice_server or speaking_with)
+        elif problem is None and voice_server is not None and voice_server != speaking_with:
+            voice, problem = await upstreams.voice_on(
+                voice_server, current["voice"], config.default_voice
+            )
+            if voice != current["voice"]:
+                logger.info(
+                    f"Session {session_id}: {voice_server} does not offer the voice "
+                    f"{current['voice']}; it now speaks with {voice}"
+                )
+                changes["voice"] = voice
         if problem:
             raise HTTPException(status_code=422, detail=problem)
         switching = "model" in changes or "ollama_server" in changes
@@ -954,6 +994,9 @@ def create_app(
         changes.pop("prompt_id", None)
         changes.pop("name", None)
         changes.pop("stt_engine", None)
+        # The voice server only matters to the call when it is another one.
+        if changes.get("chatterbox_server") == speaking_with:
+            del changes["chatterbox_server"]
         if switching:
             # A new model goes with the server it is on (found now if none was sent),
             # as a running call may have to move to it.

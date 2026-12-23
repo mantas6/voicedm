@@ -2130,3 +2130,15 @@ textarea {
     min-height: 52px;
   }
 }
+
+/* What changed with the voice server picked, or why another one is used. */
+.voice-server-note {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.35;
+  color: var(--warn);
+}
+
+.voice-server-note:empty {
+  display: none;
+}

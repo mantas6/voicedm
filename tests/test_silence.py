@@ -44,7 +44,7 @@ from voicedm.silence import (
 from voicedm.storage import MIGRATIONS, SILENCE, Storage, migrate
 from voicedm.upstream import Upstreams
 
-CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=("http://tts.test",))
 OFFERED = list(SILENCE_TIMEOUTS)
 DEFAULT = "[The user has said nothing for a while.]"
 OWN = "Go on with the story."
@@ -819,7 +819,9 @@ async def test_the_call_sends_the_sessions_message_and_follows_changes(store, mo
     bot = Bot(Config(data_dir=store.path.parent))
     bot.whisper = FakeWhisper()
     http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
-    upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", http)
+    upstreams = Upstreams(
+        {"ollama.test": "http://ollama.test"}, {"tts.test": "http://tts.test"}, http
+    )
     call = ActiveCall(session["id"])
     tasks: set[asyncio.Task] = set()
     connection = SmallWebRTCConnection()

@@ -237,9 +237,10 @@ class Call:
         self.store = store
         self.session_id = session["id"]
         self.tts_requests: list[dict] = []
+        self.tts_hosts: list[str] = []  # the voice server of each of them
         self.ollama = FakeOllama(replies)
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(self._route))
-        upstreams = Upstreams(SERVERS, "http://tts.test", self.http)
+        upstreams = Upstreams(SERVERS, {"tts.test": "http://tts.test"}, self.http)
         self.notices: list[str] = []  # what the call told the page of the reasoning
         self.llm = MemoryLLMService(
             summary=session["summary"],
@@ -352,6 +353,7 @@ class Call:
 
     def _tts(self, request: httpx.Request) -> httpx.Response:
         self.tts_requests.append(json.loads(request.content))
+        self.tts_hosts.append(request.url.host)
         if self.tts_status != 200:
             return httpx.Response(self.tts_status, json={"detail": "the voice server broke"})
         return httpx.Response(200, content=wav_bytes())
@@ -917,6 +919,45 @@ async def test_a_model_on_another_server_takes_the_call_there_from_the_next_turn
         "model-a",
         "model-b",
     ]
+
+
+async def test_another_voice_server_takes_the_call_from_the_next_reply(store):
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    hold = asyncio.Event()
+    replies = [["One."], ["Two. Still", hold, " two."], ["Three."]]
+    async with Call(store, session, [], replies) as call:
+        await call.say("First")
+        await call.wait_for_messages(2)
+        await call.say("Second")
+
+        async def speaking() -> bool:
+            return len(call.tts_requests) == 2  # "Two." is on its way to the voice
+
+        await eventually(speaking)
+        # Picked while a reply is being spoken: all of it stays on the old server.
+        changes = {
+            "voice": "Beta.wav",
+            "chatterbox_url": "http://tts-b.test",
+            "chatterbox_service": "the voice server (Chatterbox) at tts-b.test",
+        }
+        await call.worker.queue_frames(settings_frames(changes))
+        await asyncio.sleep(0.1)
+        hold.set()
+        await call.wait_for_messages(4)
+        await call.say("Third")
+        messages = await call.wait_for_messages(6)
+    spoken = [
+        (host, r["voice"], r["input"])
+        for host, r in zip(call.tts_hosts, call.tts_requests, strict=True)
+    ]
+    assert spoken == [
+        ("tts.test", "Alpha.wav", "One."),
+        ("tts.test", "Alpha.wav", "Two."),
+        ("tts.test", "Alpha.wav", "Still two."),
+        ("tts-b.test", "Beta.wav", "Three."),
+    ]
+    replies = [(m["content"], m["interrupted"]) for m in messages if m["role"] == "assistant"]
+    assert replies == [("One.", False), ("Two. Still two.", False), ("Three.", False)]
 
 
 async def test_requests_carry_the_context_size_and_a_new_one_applies_next_turn(store):

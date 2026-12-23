@@ -13,6 +13,10 @@ records as spoken, and so the transcript and the history, stay as the model wrot
 With ``sound_tags`` on (the model is asked for the tags, see ``sound_tags``), the tags
 in brackets are cleaned after that: near misses such as ``[laughs]`` become the tag,
 other short ones are left out, and a sentence with nothing left to say is not sent.
+
+The voice server is a setting like the voice (``base_url``, with ``service``: how
+messages name it), so a call moved to another Chatterbox server takes the server and
+its voice in one settings update, between two sentences.
 """
 
 from __future__ import annotations
@@ -21,13 +25,13 @@ import asyncio
 import io
 import wave
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 import numpy as np
 from loguru import logger
 from pipecat.frames.frames import ErrorFrame, Frame, TTSAudioRawFrame
-from pipecat.services.settings import TTSSettings
+from pipecat.services.settings import NOT_GIVEN, NotGiven, TTSSettings
 from pipecat.services.tts_service import TTSService
 
 from voicedm.expressions import with_sound_tags
@@ -78,10 +82,19 @@ def parse_wav(data: bytes) -> PcmAudio:
     return PcmAudio(pcm=pcm, sample_rate=rate)
 
 
+@dataclass
+class ChatterboxSettings(TTSSettings):
+    """The TTS settings, with the Chatterbox server the sentences go to: its base URL
+    (``base_url``) and how messages name it (``service``, see ``upstream.explain``)."""
+
+    base_url: str | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    service: str | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+
+
 class ChatterboxTTSService(TTSService):
     """Speaks each sentence with one ``/v1/audio/speech`` request."""
 
-    Settings = TTSSettings
+    Settings = ChatterboxSettings
     _settings: Settings
 
     def __init__(
@@ -92,11 +105,18 @@ class ChatterboxTTSService(TTSService):
         client: httpx.AsyncClient,
         timeout: float = 120.0,
         model: str = "chatterbox",
+        service: str = CHATTERBOX,
         expressions: bool = False,
         sound_tags: bool = False,
         **kwargs,
     ) -> None:
-        settings = self.Settings(model=model, voice=voice, language=None)
+        settings = self.Settings(
+            model=model,
+            voice=voice,
+            language=None,
+            base_url=base_url.rstrip("/"),
+            service=service,
+        )
         kwargs.setdefault("push_start_frame", True)
         kwargs.setdefault("push_stop_frames", True)
         # The base class closes a reply's audio context after this long without new
@@ -105,7 +125,6 @@ class ChatterboxTTSService(TTSService):
         # (3 s) is too short; outlast the request timeout instead.
         kwargs.setdefault("stop_frame_timeout_s", timeout + STOP_FRAME_MARGIN)
         super().__init__(settings=settings, **kwargs)
-        self._url = f"{base_url.rstrip('/')}{SPEECH_PATH}"
         self._client = client
         self._timeout = timeout
         # Whether actions such as *laughs* are sent as sound tags; may change mid-call.
@@ -136,6 +155,7 @@ class ChatterboxTTSService(TTSService):
         cannot be used.
         """
         text = self.request_text(text)
+        url = f"{self._settings.base_url}{SPEECH_PATH}"
         body = {
             "model": self._settings.model,
             "input": text,
@@ -148,7 +168,7 @@ class ChatterboxTTSService(TTSService):
         try:
             async with asyncio.timeout(self._timeout):
                 response = await self._client.post(
-                    self._url, json=body, timeout=self._timeout, headers=NO_KEEP_ALIVE
+                    url, json=body, timeout=self._timeout, headers=NO_KEEP_ALIVE
                 )
         except TimeoutError as e:
             raise UpstreamError(f"timed out after {self._timeout:g}s", "timeout") from e
@@ -179,13 +199,14 @@ class ChatterboxTTSService(TTSService):
         except UpstreamError as e:
             self.failures_in_a_row += 1
             logger.warning(f"{self}: Chatterbox TTS failed: {e}")
-            yield ErrorFrame(error=explain(e, CHATTERBOX, self._settings.voice))
+            yield ErrorFrame(error=explain(e, self._settings.service, self._settings.voice))
             return
         except WavError as e:
             self.failures_in_a_row += 1
             logger.warning(f"{self}: Chatterbox TTS returned unusable audio: {e}")
+            service = self._settings.service
             yield ErrorFrame(
-                error="The voice server (Chatterbox) sent audio that could not be played."
+                error=f"{service[0].upper()}{service[1:]} sent audio that could not be played."
             )
             return
         self.failures_in_a_row = 0

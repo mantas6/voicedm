@@ -1,4 +1,4 @@
-"""Access to the upstream services: Ollama and the Chatterbox TTS server."""
+"""Access to the upstream services: the Ollama servers and the Chatterbox TTS servers."""
 
 from __future__ import annotations
 
@@ -132,10 +132,15 @@ def ollama_service(server: str) -> str:
     return f"{OLLAMA} at {server}"
 
 
+def chatterbox_service(server: str) -> str:
+    """How messages name the Chatterbox server ``server`` when several are configured."""
+    return f"{CHATTERBOX} at {server}"
+
+
 def explain(error: UpstreamError, service: str, what: str = "") -> str:
     """A message for the page about a failed request to ``service`` (``OLLAMA``, an
-    ``ollama_service``, or ``CHATTERBOX``). ``what`` names the model or voice the
-    request was for."""
+    ``ollama_service``, ``CHATTERBOX`` or a ``chatterbox_service``). ``what`` names
+    the model or voice the request was for."""
     ollama = service.startswith(OLLAMA)
     if error.kind == "unreachable":
         return f"Cannot reach {service}."
@@ -156,25 +161,27 @@ def explain(error: UpstreamError, service: str, what: str = "") -> str:
 
 
 class Upstreams:
-    """Thin client for the Ollama servers and Chatterbox over one shared
+    """Thin client for the Ollama and Chatterbox servers over one shared
     ``httpx.AsyncClient``.
 
-    ``ollama`` maps each Ollama server's name (see ``config.server_name``) to its base
-    URL, in the configured order. Methods for one Ollama server take its name; None
-    means the first one.
+    ``ollama`` and ``chatterbox`` map each server's name (see ``config.server_name``)
+    to its base URL, in the configured order. Methods for one server take its name;
+    None means the first one.
     """
 
     def __init__(
         self,
         ollama: dict[str, str],
-        chatterbox_url: str,
+        chatterbox: dict[str, str],
         client: httpx.AsyncClient,
         tts_timeout: float = 120.0,
     ) -> None:
         if not ollama:
             raise ValueError("at least one Ollama server is needed")
+        if not chatterbox:
+            raise ValueError("at least one Chatterbox server is needed")
         self.ollama = {name: url.rstrip("/") for name, url in ollama.items()}
-        self.chatterbox_url = chatterbox_url.rstrip("/")
+        self.chatterbox = {name: url.rstrip("/") for name, url in chatterbox.items()}
         self.client = client
         self.tts_timeout = tts_timeout
         # What ``/api/show`` said a model can do, by server, name and digest (``shown``).
@@ -193,6 +200,27 @@ class Upstreams:
         if len(self.ollama) == 1:
             return OLLAMA
         return ollama_service(server or self.first_server)
+
+    @property
+    def first_voice_server(self) -> str:
+        return next(iter(self.chatterbox))
+
+    def voice_server(self, stored: str | None) -> str:
+        """The Chatterbox server a session speaks with: the ``stored`` one while it is
+        configured, else the first one (the default). Sessions from before several
+        could be configured have none stored, and a stored one can have been removed
+        from the configuration since."""
+        return stored if stored in self.chatterbox else self.first_voice_server
+
+    def chatterbox_url(self, server: str | None = None) -> str:
+        return self.chatterbox[server or self.first_voice_server]
+
+    def voice_service(self, server: str | None = None) -> str:
+        """How messages name a Chatterbox server: as plain "Chatterbox" while there is
+        only one, like ``service``."""
+        if len(self.chatterbox) == 1:
+            return CHATTERBOX
+        return chatterbox_service(server or self.first_voice_server)
 
     @staticmethod
     def _failed(method: str, url: str, e: httpx.HTTPError) -> UpstreamError:
@@ -237,8 +265,8 @@ class Upstreams:
     async def ollama_ok(self, server: str | None = None) -> bool:
         return await self._reachable(f"{self.ollama_url(server)}/api/tags")
 
-    async def chatterbox_ok(self) -> bool:
-        url = f"{self.chatterbox_url}/v1/audio/voices"
+    async def chatterbox_ok(self, server: str | None = None) -> bool:
+        url = f"{self.chatterbox_url(server)}/v1/audio/voices"
         return await self._reachable(url, headers=NO_KEEP_ALIVE)
 
     async def ollama_health(self) -> dict[str, bool]:
@@ -246,23 +274,31 @@ class Upstreams:
         answers = await asyncio.gather(*(self.ollama_ok(name) for name in self.ollama))
         return dict(zip(self.ollama, answers, strict=True))
 
+    async def chatterbox_health(self) -> dict[str, bool]:
+        """Whether each Chatterbox server answers, by name."""
+        answers = await asyncio.gather(*(self.chatterbox_ok(name) for name in self.chatterbox))
+        return dict(zip(self.chatterbox, answers, strict=True))
+
     async def health(
         self, chatterbox: bool = False
-    ) -> tuple[dict[str, bool | None], dict[str, bool]]:
-        """Which upstreams answer, and which Ollama servers, by name. ``ollama`` is
-        true while at least one Ollama server answers: a session can then be moved to
-        a model there, while a call on a server that is down still fails.
+    ) -> tuple[dict[str, bool | None], dict[str, bool], dict[str, bool | None]]:
+        """Which upstreams answer, which Ollama servers and which Chatterbox servers,
+        by name. ``ollama`` is true while at least one Ollama server answers: a
+        session can then be moved to a model there, while a call on a server that is
+        down still fails; ``chatterbox`` likewise.
 
-        Chatterbox is asked only with ``chatterbox``, else reported as None: the page
-        checks the health every half minute while it is open, and a voice server that
-        is stopped after a while without requests must not be kept running (or
-        started) by that.
+        The Chatterbox servers are asked only with ``chatterbox``, else each is
+        reported as None: the page checks the health every half minute while it is
+        open, and a voice server that is stopped after a while without requests must
+        not be kept running (or started) by that.
         """
         if not chatterbox:
             servers = await self.ollama_health()
-            return {"ollama": any(servers.values()), "chatterbox": None}, servers
-        servers, voice = await asyncio.gather(self.ollama_health(), self.chatterbox_ok())
-        return {"ollama": any(servers.values()), "chatterbox": voice}, servers
+            voices = dict.fromkeys(self.chatterbox)
+            return {"ollama": any(servers.values()), "chatterbox": None}, servers, voices
+        servers, voices = await asyncio.gather(self.ollama_health(), self.chatterbox_health())
+        upstreams = {"ollama": any(servers.values()), "chatterbox": any(voices.values())}
+        return upstreams, servers, voices
 
     async def installed_models(
         self, server: str | None = None, *, capabilities: bool = False
@@ -376,9 +412,9 @@ class Upstreams:
                     return name
         return self.first_server
 
-    async def list_voices(self) -> list[str]:
-        """Voices offered by the Chatterbox server."""
-        url = f"{self.chatterbox_url}/v1/audio/voices"
+    async def list_voices(self, server: str | None = None) -> list[str]:
+        """Voices offered by one Chatterbox server."""
+        url = f"{self.chatterbox_url(server)}/v1/audio/voices"
         body = await self._request("GET", url, LIST_TIMEOUT, headers=NO_KEEP_ALIVE)
         try:
             voices = body["voices"]
@@ -408,14 +444,38 @@ class Upstreams:
             raise UpstreamError("Ollama has no models installed", "empty")
         raise next(iter(listings.values()))  # no server answered: why the first did not
 
-    async def resolve_voice(self, preferred: str | None) -> str:
-        """``preferred`` if set, else the first listed voice."""
+    async def resolve_voice(self, preferred: str | None, server: str | None = None) -> str:
+        """``preferred`` if set, else the first voice Chatterbox server ``server``
+        lists."""
         if preferred:
             return preferred
-        voices = await self.list_voices()
+        voices = await self.list_voices(server)
         if not voices:
             raise UpstreamError("Chatterbox lists no voices", "empty")
         return voices[0]
+
+    async def voice_on(
+        self, server: str, voice: str, preferred: str | None = None
+    ) -> tuple[str, str | None]:
+        """The voice a session that speaks with ``voice`` gets when it moves to
+        Chatterbox server ``server``, and why it cannot move there, if so.
+
+        Voices belong to a server, so one that ``server`` does not offer gives way to
+        ``preferred`` (the configured default voice) if it is there, else to the
+        first voice it lists. A server that cannot be asked right now does not block
+        the move: the voice stays, and the call says what is wrong. One that offers
+        no voices does.
+        """
+        try:
+            voices = await self.list_voices(server)
+        except UpstreamError as e:
+            logger.info(f"Not checking the voices of {server}: not available: {e}")
+            return voice, None
+        if voice in voices:
+            return voice, None
+        if not voices:
+            return voice, explain(UpstreamError("no voices", "empty"), self.voice_service(server))
+        return (preferred if preferred in voices else voices[0]), None
 
     async def chat(
         self,
@@ -507,9 +567,9 @@ class Upstreams:
             f"{context_size}: ready in {time.monotonic() - started:.1f}s"
         )
 
-    async def warm_up_chatterbox(self, voice: str) -> None:
+    async def warm_up_chatterbox(self, voice: str, server: str | None = None) -> None:
         """Synthesize one word so a stopped TTS server starts and loads its model."""
-        url = f"{self.chatterbox_url}/v1/audio/speech"
+        url = f"{self.chatterbox_url(server)}/v1/audio/speech"
         body = {"model": "chatterbox", "input": WARMUP_TEXT, "voice": voice}
         await self._request("POST", url, self.tts_timeout, json=body, headers=NO_KEEP_ALIVE)
 
@@ -527,13 +587,15 @@ class Upstreams:
             return explain(e, self.service(server), model)
         return None
 
-    async def warm_up_voice(self, voice: str) -> str | None:
-        """Start Chatterbox with ``voice``. None if it answered, else why not."""
+    async def warm_up_voice(self, voice: str, server: str | None = None) -> str | None:
+        """Start Chatterbox server ``server`` with ``voice``. None if it answered,
+        else why not."""
         try:
-            await self.warm_up_chatterbox(voice)
+            await self.warm_up_chatterbox(voice, server)
         except UpstreamError as e:
-            logger.warning(f"Warm-up of Chatterbox failed: {e}")
-            return explain(e, CHATTERBOX, voice)
+            where = server or self.first_voice_server
+            logger.warning(f"Warm-up of Chatterbox on {where} failed: {e}")
+            return explain(e, self.voice_service(server), voice)
         return None
 
     async def loaded_context(self, model: str, server: str | None) -> int | None:
@@ -657,15 +719,17 @@ class Upstreams:
         where = "Ollama" if len(self.ollama) == 1 else (server or "any Ollama server")
         return f"The model “{model}” is not available on {where}."
 
-    async def check_voice(self, voice: str) -> str | None:
-        """Whether Chatterbox offers ``voice``, like ``check_model``."""
+    async def check_voice(self, voice: str, server: str | None = None) -> str | None:
+        """Whether Chatterbox server ``server`` offers ``voice``, like ``check_model``."""
+        where = server or self.first_voice_server
         try:
-            available = await self.list_voices()
+            available = await self.list_voices(server)
         except UpstreamError as e:
-            logger.info(f"Not checking the voice {voice!r}: Chatterbox not available: {e}")
+            logger.info(f"Not checking the voice {voice!r}: {where} not available: {e}")
             return None
         if voice not in available:
-            return f"The voice “{voice}” is not available on Chatterbox."
+            name = "Chatterbox" if len(self.chatterbox) == 1 else where
+            return f"The voice “{voice}” is not available on {name}."
         return None
 
 

@@ -1,7 +1,8 @@
 # NixOS VM test: the module on a server with its firewall on, fake Ollama and
 # Chatterbox next to it (two Ollama servers with a model each, the second of which
 # gives its model at most 8192 tokens of context, and a third configured one that is
-# down), and a client machine that checks the API and makes one real
+# down; two Chatterbox servers with a voice each, the session moved to the second),
+# and a client machine that checks the API and makes one real
 # WebRTC call (Silero VAD and Whisper run on the server, so the hardened unit is
 # shown to run inference, not just to start), with a typed message after the spoken
 # question.
@@ -54,13 +55,17 @@ pkgs.testers.runNixOSTest {
         "http://127.0.0.1:11435/"
         "http://127.0.0.1:11439" # nothing listens here
       ];
-      chatterboxUrl = "http://127.0.0.1:8004";
+      chatterboxUrls = [
+        "http://127.0.0.1:8004"
+        "http://127.0.0.1:8005"
+      ];
       whisperModelPath = whisperTinyEn;
       environment.VOICEDM_TTS_TIMEOUT = 30;
     };
     systemd.services.fake-ollama = stub "ollama" 11434 "";
     systemd.services.fake-ollama-2 = stub "ollama" 11435 "second-model:latest 8192";
     systemd.services.fake-chatterbox = stub "chatterbox" 8004 "";
+    systemd.services.fake-chatterbox-2 = stub "chatterbox" 8005 "second-voice.wav";
     networking.firewall.enable = true;
     virtualisation.memorySize = 2048;
     virtualisation.cores = 2;
@@ -90,7 +95,11 @@ pkgs.testers.runNixOSTest {
 
     with subtest("health reports the upstreams and each Ollama server"):
         # The voice server is only asked when asked for: the page polls the health.
-        assert get("/api/health")["upstreams"] == {"ollama": True, "chatterbox": None}
+        polled = get("/api/health")
+        assert polled["upstreams"] == {"ollama": True, "chatterbox": None}, polled
+        assert polled["chatterbox_servers"] == {
+            "127.0.0.1:8004": None, "127.0.0.1:8005": None
+        }, polled
         health = get("/api/health?chatterbox=true")
         assert health == {
             "status": "ok",
@@ -98,6 +107,7 @@ pkgs.testers.runNixOSTest {
             "ollama_servers": {
                 "127.0.0.1:11434": True, "127.0.0.1:11435": True, "127.0.0.1:11439": False
             },
+            "chatterbox_servers": {"127.0.0.1:8004": True, "127.0.0.1:8005": True},
             "call": None,
             "naming": None,
             # Parakeet is offered (as by default), though nothing of it is loaded yet.
@@ -127,12 +137,15 @@ pkgs.testers.runNixOSTest {
         assert [m["error"] for m in models[:2]] == [None, None], models
         assert "Cannot reach" in models[2]["error"], models
         assert get("/api/voices") == ["stub-voice.wav"], get("/api/voices")
+        second = get("/api/voices?server=127.0.0.1:8005")
+        assert second == ["second-voice.wav"], second
 
     with subtest("sessions are stored in the state directory"):
         created = send("POST", "/api/sessions", {})
         assert created["model"] == "stub-model:latest", created
         assert created["ollama_server"] == "127.0.0.1:11434", created
         assert created["voice"] == "stub-voice.wav", created
+        assert created["chatterbox_server"] == "127.0.0.1:8004", created
         assert created["context_size"] == 4096, created
         assert created["keep_alive"] == 7200, created
         assert created["title"] is None, created  # no messages yet
@@ -154,6 +167,15 @@ pkgs.testers.runNixOSTest {
             "journalctl -u fake-ollama | grep -q "
             "'/api/generate model=stub-model:latest num_ctx=None keep_alive=0'"
         )
+
+    with subtest("the session is moved to the second voice server"):
+        # That server does not offer the session's voice, so it gets that server's.
+        spoken = send(
+            "PATCH", f"/api/sessions/{created['id']}", {"chatterbox_server": "127.0.0.1:8005"}
+        )
+        assert (spoken["chatterbox_server"], spoken["voice"]) == (
+            "127.0.0.1:8005", "second-voice.wav"
+        ), spoken
 
     with subtest("a context size is picked"):
         resized = send("PATCH", f"/api/sessions/{created['id']}", {"context_size": 16384})
@@ -311,6 +333,14 @@ pkgs.testers.runNixOSTest {
         server.succeed(
             "journalctl -u voicedm | grep -q 'model second-model:latest on 127.0.0.1:11435'"
         )
+        # It spoke with the second voice server, and its voice, only.
+        server.succeed(
+            "journalctl -u voicedm | grep -q 'voice second-voice.wav on 127.0.0.1:8005'"
+        )
+        server.succeed(
+            "journalctl -u fake-chatterbox-2 | grep -q 'speech voice=second-voice.wav'"
+        )
+        server.fail("journalctl -u fake-chatterbox | grep -q 'audio/speech'")
 
     with subtest("after the call the session's model names it, at the end of the chat"):
         # The fake model answers every request that is not streamed with its one reply;
@@ -387,6 +417,19 @@ pkgs.testers.runNixOSTest {
         loaded = json.loads(server.succeed("curl -sf http://127.0.0.1:11435/api/ps"))
         assert loaded == {"models": []}, loaded
         assert [s["models"] for s in get("/api/memory")["servers"]] == [[], [], []]
+
+    with subtest("a voice server that is down is named"):
+        server.succeed("systemctl stop fake-chatterbox-2")
+        health = get("/api/health?chatterbox=true")
+        assert health["chatterbox_servers"] == {
+            "127.0.0.1:8004": True, "127.0.0.1:8005": False
+        }, health
+        down = json.loads(client.succeed(
+            "curl -s 'http://server:8780/api/voices?server=127.0.0.1:8005'"
+        ))
+        assert down == {
+            "detail": "Cannot reach the voice server (Chatterbox) at 127.0.0.1:8005."
+        }, down
 
     with subtest("the service ran hardened, without network access to Hugging Face"):
         print(server.succeed("systemd-analyze security voicedm.service"))

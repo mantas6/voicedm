@@ -13,7 +13,7 @@ from voicedm import app as app_module
 from voicedm.config import REASONINGS, VAD_LEVELS, Config
 from voicedm.photos import CAMERA_INTRO, PHOTO_END, PHOTO_INTRO, PHOTO_KEEP_ALIVES
 
-CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=("http://tts.test",))
 
 
 def client() -> TestClient:
@@ -222,7 +222,14 @@ SECTIONS = {
         "photo-prompt",
         "reset-photo-prompt",
     ],
-    "voice": ["voice", "expressions", "sound-tags", "sound-tag-prompt", "reset-sound-tags"],
+    "voice": [
+        "voice-server",
+        "voice",
+        "expressions",
+        "sound-tags",
+        "sound-tag-prompt",
+        "reset-sound-tags",
+    ],
     "listening": [
         "stt-engine",
         "noise-filter",
@@ -731,3 +738,66 @@ def test_the_stricter_detection_levels_point_to_the_microphone_level():
     assert list(texts) == ["normal", "lower", "lowest"]
     assert "Automatic microphone" not in texts["normal"]
     assert "Automatic microphone " in texts["lower"] and "Automatic microphone" in texts["lowest"]
+
+
+# -- the voice server (Voice) --
+
+
+def test_the_voice_server_is_chosen_above_the_voice_only_when_there_are_several():
+    with client() as c:
+        page = c.get("/").text
+        script = c.get("/app.js").text
+    voice = page.split('<div id="panel-voice"', 1)[1].split('<div id="panel-', 1)[0]
+    assert voice.index('id="voice-server"') < voice.index('id="voice"')
+    assert '<div id="voice-server-field" class="wide size-field" hidden>' in voice
+    render = function_body(script, "renderVoiceServer")
+    assert "els.voiceServerField.hidden = names.length < 2;" in render
+    # Named and marked down as the Ollama servers are in the model screen.
+    assert "`${label} (not reachable)`" in render
+    assert "`${label} (not reachable)`" in function_body(script, "renderModelScreen")
+    assert "hostLabel(name, voiceServers())" in function_body(script, "voiceServerLabel")
+    assert "hostLabel(name, servers())" in function_body(script, "serverLabel")
+    # The servers come from the health check, which does not ask them anything.
+    assert "state.health?.chatterbox_servers" in function_body(script, "voiceServers")
+    assert "renderVoiceServer(s)" in function_body(script, "renderSettings")
+
+
+def test_only_the_session_s_voice_server_is_asked_for_its_voices():
+    with client() as c:
+        script = c.get("/app.js").text
+    load = function_body(script, "loadVoices")
+    assert "sessionVoiceServer(state.session)" in load
+    assert "`?server=${encodeURIComponent(server)}`" in load
+    assert "/api/voices${query}" in load
+    # A list of another server is not shown as the session's.
+    assert "state.voicesServer === sessionVoiceServer(session)" in function_body(
+        script, "voicesOfSession"
+    )
+    # A server whose voices could not be listed is marked; one that answers is not.
+    assert "state.voiceServersDown.add(server)" in load
+    assert "state.voiceServersDown.delete(server)" in load
+
+
+def test_a_voice_server_picked_says_when_the_voice_changed_and_applies_from_the_next_reply():
+    with client() as c:
+        script = c.get("/app.js").text
+    choose = function_body(script, "chooseVoiceServer")
+    assert "patchSession({ chatterbox_server: server })" in choose
+    assert "state.session.voice !== before" in choose
+    assert "so this session now speaks with" in choose
+    assert "await loadVoices();" in choose
+    assert "chooseVoiceServer(els.voiceServer.value)" in script
+    body = function_body(script, "patchSession")
+    assert 'if ("chatterbox_server" in changes) when = "from the next reply";' in body
+    # A session whose server was removed says which one it speaks with instead.
+    assert "is no longer configured, so it speaks with" in function_body(
+        script, "renderVoiceServer"
+    )
+
+
+def test_the_settings_button_names_the_voice_server_when_there_are_several():
+    with client() as c:
+        script = c.get("/app.js").text
+    assert "voiceLabel(s)" in function_body(script, "renderSettings")
+    assert "lines.voice = voiceLabel(s);" in function_body(script, "renderSectionStates")
+    assert "voiceServerLabel(sessionVoiceServer(session))" in function_body(script, "voiceLabel")

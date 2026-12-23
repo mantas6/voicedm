@@ -14,7 +14,7 @@ from voicedm.host_memory import host_memory
 
 CONFIG = Config(
     ollama_urls=("http://gpu.test:11434", "http://cpu.test:11434", "http://down.test:11434"),
-    chatterbox_url="http://tts.test",
+    chatterbox_urls=("http://tts.test",),
 )
 GB = 1024**3
 

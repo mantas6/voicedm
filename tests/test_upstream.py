@@ -27,7 +27,7 @@ def make(
     handler, tts_timeout: float = 5.0, servers: dict[str, str] = ONE
 ) -> tuple[Upstreams, httpx.AsyncClient]:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return Upstreams(servers, "http://tts.test", client, tts_timeout), client
+    return Upstreams(servers, {"tts.test": "http://tts.test"}, client, tts_timeout), client
 
 
 def three_servers(request: httpx.Request) -> httpx.Response:
@@ -518,7 +518,7 @@ async def test_describe_models_asks_for_both_lists_at_the_same_time():
         return detailed(httpx.Response(200, json=PS))(request)
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    ups = Upstreams(ONE, "http://tts.test", client)
+    ups = Upstreams(ONE, {"tts.test": "http://tts.test"}, client)
     async with client:
         models = await ups.describe_models()
     assert sorted(asked[:2]) == ["/api/ps", "/api/tags"]

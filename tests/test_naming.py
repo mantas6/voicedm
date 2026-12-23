@@ -72,7 +72,9 @@ class FakeServer:
 @asynccontextmanager
 async def namer_for(store: Storage, server: FakeServer):
     async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
-        namer = SessionNamer(store, Upstreams(SERVERS, "http://tts.test", client), INSTRUCTION)
+        namer = SessionNamer(
+            store, Upstreams(SERVERS, {"tts.test": "http://tts.test"}, client), INSTRUCTION
+        )
         yield namer
         await namer.close()
 
@@ -408,7 +410,7 @@ async def test_older_sessions_have_no_name_and_keep_their_title(tmp_path, monkey
     s.close()
 
 
-CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=("http://tts.test",))
 
 
 @asynccontextmanager

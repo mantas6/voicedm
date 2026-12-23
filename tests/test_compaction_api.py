@@ -10,7 +10,7 @@ from fakes import FakeBot, fake_upstreams, make_offer_async
 from voicedm.app import create_app
 from voicedm.config import DEFAULT_COMPACTION_PROMPT, Config
 
-CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
+CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=("http://tts.test",))
 
 
 @asynccontextmanager

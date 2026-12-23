@@ -13,7 +13,9 @@ from voicedm.upstream import UpstreamError, Upstreams
 
 def services():
     client = httpx.AsyncClient()
-    upstreams = Upstreams({"ollama.test": "http://ollama.test"}, "http://tts.test", client)
+    upstreams = Upstreams(
+        {"ollama.test": "http://ollama.test"}, {"tts.test": "http://tts.test"}, client
+    )
     llm = OllamaChatLLMService(
         upstreams=upstreams, settings=OllamaChatLLMService.Settings(model="small:1b")
     )

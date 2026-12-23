@@ -55,6 +55,9 @@ const els = {
   refreshMemory: $("refresh-memory"),
   voice: $("voice"),
   voiceNote: $("voice-note"),
+  voiceServerField: $("voice-server-field"),
+  voiceServer: $("voice-server"),
+  voiceServerNote: $("voice-server-note"),
   expressions: $("expressions"),
   soundTags: $("sound-tags"),
   soundTagField: $("sound-tag-field"),
@@ -167,11 +170,19 @@ const state = {
   modelFilter: "",
   // A model picked in the model screen and being saved: { sessionId, server, model }.
   modelPick: null,
-  // The voices Chatterbox offers; null until Settings is first opened. They are not
-  // asked for before: a voice server stopped while it is not needed would be started
-  // again just by opening the page.
+  // The voices the session's Chatterbox server offers; null until Settings is first
+  // opened. They are not asked for before: a voice server stopped while it is not
+  // needed would be started again just by opening the page. Only that one server is
+  // asked, for the same reason; with several, `voicesServer` is the one they are of.
   voices: null,
+  voicesServer: null,
+  voicesRequest: 0, // the number of the latest /api/voices request
   voicesError: null, // why the voices could not be listed, shown under the voice
+  // The Chatterbox servers whose voices could not be listed the last time they were
+  // asked, marked as not reachable in the server choice.
+  voiceServersDown: new Set(),
+  // What changed with the voice server last picked: { sessionId, text }.
+  voiceServerNote: null,
   pc: null,
   mic: null,
   muted: false,
@@ -573,15 +584,58 @@ function splitServer(name) {
   return match ? { host: match[1], port: match[2] ?? "" } : { host: name, port: "" };
 }
 
-// The short name a server is shown under next to its models: its host, as the port
-// is the same on most setups and only takes room. Servers on the same host keep
-// their port so the labels stay apart. With one server there is nothing to tell
-// apart, so there is no label.
-function serverLabel(name) {
-  if (!manyServers() || !name) return null;
+// The short name a server is shown under among `names`: its host, as the port is the
+// same on most setups and only takes room. Servers on the same host keep their port
+// so the labels stay apart.
+function hostLabel(name, names) {
   const host = splitServer(name).host;
   const same = (other) => splitServer(other).host.toLowerCase() === host.toLowerCase();
-  return servers().filter(same).length > 1 ? name : host;
+  return names.filter(same).length > 1 ? name : host;
+}
+
+// The short name an Ollama server is shown under next to its models. With one server
+// there is nothing to tell apart, so there is no label.
+function serverLabel(name) {
+  if (!manyServers() || !name) return null;
+  return hostLabel(name, servers());
+}
+
+// The Chatterbox servers, in the configured order (from the health check, which
+// names them without asking them anything).
+function voiceServers() {
+  return Object.keys(state.health?.chatterbox_servers ?? {});
+}
+
+function manyVoiceServers() {
+  return voiceServers().length > 1;
+}
+
+// The Chatterbox server a session speaks with, as the server works it out: the
+// stored one while it is configured, else the first (the default).
+function sessionVoiceServer(session) {
+  const names = voiceServers();
+  if (names.includes(session.chatterbox_server)) return session.chatterbox_server;
+  return names[0] ?? session.chatterbox_server ?? null;
+}
+
+// The short name of a Chatterbox server, as `serverLabel`; none with one server.
+function voiceServerLabel(name) {
+  if (!manyVoiceServers() || !name) return null;
+  return hostLabel(name, voiceServers());
+}
+
+// The session's voice as the page names it, with its server's label ahead of it when
+// there are several.
+function voiceLabel(session) {
+  const label = voiceServerLabel(sessionVoiceServer(session));
+  return label ? `${label} · ${shortVoice(session.voice)}` : shortVoice(session.voice);
+}
+
+// Whether `state.voices` are those of the session's server (with one server, they
+// always are).
+function voicesOfSession(session) {
+  if (state.voices === null) return false;
+  return !manyVoiceServers() || state.voicesServer === sessionVoiceServer(session);
 }
 
 // A model as the page names it, with its server's label ahead of it when there are several.
@@ -870,9 +924,13 @@ async function pickModel(option) {
 function renderSettings() {
   const s = state.session;
   renderModels(s);
-  // Before the voices are listed, the session's own stands alone, not marked as gone.
-  fillSelect(els.voice, state.voices ?? [s.voice], s.voice, shortVoice);
-  els.voiceNote.textContent = state.voicesError ?? "";
+  // Before the voices of its server are listed, the session's own stands alone, not
+  // marked as gone.
+  const listed = voicesOfSession(s);
+  fillSelect(els.voice, listed ? state.voices : [s.voice], s.voice, shortVoice);
+  const forThisServer = !manyVoiceServers() || state.voicesServer === sessionVoiceServer(s);
+  els.voiceNote.textContent = forThisServer ? (state.voicesError ?? "") : "";
+  renderVoiceServer(s);
   els.contextSize.value = String(s.context_size);
   renderPhotoSettings();
   els.keepAlive.value = String(s.keep_alive);
@@ -893,7 +951,7 @@ function renderSettings() {
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   renderSavedPrompts();
   const model = modelLabel(sessionServer(s), s.model);
-  els.settingsSummary.textContent = `${model} · ${shortVoice(s.voice)}`;
+  els.settingsSummary.textContent = `${model} · ${voiceLabel(s)}`;
   els.openSettings.title = `Settings: ${els.settingsSummary.textContent}`;
   renderSettingsNote();
   renderSettingsNotice();
@@ -901,6 +959,53 @@ function renderSettings() {
   // The session's Ollama server decides whether a call can start; it changes with
   // the session, the model picked, and once the model lists are known.
   renderAvailability();
+}
+
+// The Chatterbox server the session speaks with, shown only when several are
+// configured: each named by its host, marked when its voices could not be listed. A
+// session whose server is no longer configured speaks with the first, and says so.
+function renderVoiceServer(s) {
+  const names = voiceServers();
+  els.voiceServerField.hidden = names.length < 2;
+  if (names.length < 2) return;
+  const current = sessionVoiceServer(s);
+  const down = (name) =>
+    state.voiceServersDown.has(name) || state.health?.chatterbox_servers?.[name] === false;
+  els.voiceServer.replaceChildren(
+    ...names.map((name) => {
+      const label = voiceServerLabel(name);
+      return new Option(down(name) ? `${label} (not reachable)` : label, name);
+    }),
+  );
+  els.voiceServer.value = current;
+  const notes = [];
+  if (s.chatterbox_server && !names.includes(s.chatterbox_server)) {
+    notes.push(
+      `${s.chatterbox_server}, the server this session spoke with, is no longer configured, so it speaks with ${voiceServerLabel(current)}.`,
+    );
+  }
+  if (state.voiceServerNote?.sessionId === s.id) notes.push(state.voiceServerNote.text);
+  els.voiceServerNote.textContent = notes.join(" ");
+}
+
+// Another Chatterbox server picked: the voice stays if that server has it, else the
+// server gives the session one it has, and the page says which. Its voices are then
+// listed (only that server is asked).
+async function chooseVoiceServer(server) {
+  const s = state.session;
+  if (!s || server === sessionVoiceServer(s)) return;
+  const before = s.voice;
+  state.voiceServerNote = null;
+  if (!(await patchSession({ chatterbox_server: server }))) return;
+  if (state.session?.id !== s.id) return;
+  if (state.session.voice !== before) {
+    state.voiceServerNote = {
+      sessionId: s.id,
+      text: `${voiceServerLabel(server)} has no voice “${shortVoice(before)}”, so this session now speaks with “${shortVoice(state.session.voice)}”.`,
+    };
+    renderSettings();
+  }
+  await loadVoices();
 }
 
 // The speech recognisers this server runs (from the health check); the session's own
@@ -1164,8 +1269,9 @@ function renderSettingsNotice() {
     const where = manyServers() ? `on ${listing.server}` : "in Ollama";
     missing.push(`model “${shortModel(s.model)}” is not installed ${where}`);
   }
-  if (state.voices?.length && !state.voices.includes(s.voice)) {
-    missing.push(`voice “${shortVoice(s.voice)}” is not offered by Chatterbox`);
+  if (voicesOfSession(s) && state.voices.length && !state.voices.includes(s.voice)) {
+    const by = voiceServerLabel(sessionVoiceServer(s)) ?? "Chatterbox";
+    missing.push(`voice “${shortVoice(s.voice)}” is not offered by ${by}`);
   }
   const text = missing.length
     ? `This session's ${missing.join(" and its ")}. Pick another in Settings.`
@@ -1266,6 +1372,7 @@ async function patchSession(changes) {
     if ("vad_level" in changes) when = "from the next thing you say";
     if ("silence_timeout" in changes) when = "now";
     if ("silence_message" in changes) when = "the next time you say nothing";
+    if ("chatterbox_server" in changes) when = "from the next reply";
     setSettingsNote(inCall() ? `Saved; applies ${when}.` : "Saved.");
     renderSettings();
     await loadSessions().catch(() => {});
@@ -1492,6 +1599,7 @@ function openSettings() {
   loadPhotoSettings(); // of the app: they may have been changed on another device
   loadAppSettings(); // the same
   // The only time the page asks Chatterbox anything by itself (see state.voices).
+  state.voiceServerNote = null;
   loadVoices();
   // An outcome from the last time the panel was open is old news, unless the
   // prompt typed then is still not stored.
@@ -1696,7 +1804,7 @@ function renderSectionStates() {
     lines.prompt = chosen ? chosen.name : (text.split("\n")[0] || "None");
     const size = els.contextSize.selectedOptions[0]?.textContent;
     lines.model = `${shortModel(shownModel(s).name)}${size ? ` · ${size} context` : ""}`;
-    lines.voice = shortVoice(s.voice);
+    lines.voice = voiceLabel(s);
     const engine = s.stt_engine[0].toUpperCase() + s.stt_engine.slice(1);
     const noise = s.noise_filter && (state.health?.noise_filter ?? true);
     const level = VAD_LEVEL_NAMES[s.vad_level] ?? "";
@@ -4102,6 +4210,9 @@ async function refreshHealth() {
   if (state.session) {
     renderSttEngine(state.session);
     renderNoiseFilter(state.session);
+    // The voice servers are named by the health check: the first one shows them.
+    const named = (health) => Object.keys(health?.chatterbox_servers ?? {}).join(",");
+    if (named(before) !== named(h)) renderSettings();
   }
   if (h.call && !inCall()) loadSessions().catch(() => {});
   // The session of the call that ended here, while the server still ends the call
@@ -4186,16 +4297,31 @@ async function loadModels() {
   if (state.session) renderSettings();
 }
 
-// Shown in Settings, not among the page's notices: nothing asks again once Settings
-// is closed, so a notice would stay after the voice server is back.
+// The voices of the session's Chatterbox server, and only of that one. Shown in
+// Settings, not among the page's notices: nothing asks again once Settings is closed,
+// so a notice would stay after the voice server is back.
 async function loadVoices() {
+  const server = state.session ? sessionVoiceServer(state.session) : null;
+  const many = manyVoiceServers();
+  const query = server && many ? `?server=${encodeURIComponent(server)}` : "";
+  // A slower answer for a server picked before must not replace a newer one.
+  const request = ++state.voicesRequest;
+  let voices = null;
+  let error = null;
   try {
-    state.voices = await api("GET", "/api/voices");
-    state.voicesError = state.voices.length ? null : "Chatterbox lists no voices.";
+    voices = await api("GET", `/api/voices${query}`);
+    if (!voices.length) error = `${many ? voiceServerLabel(server) : "Chatterbox"} lists no voices.`;
+    state.voiceServersDown.delete(server);
   } catch (err) {
-    state.voices = null; // not known, so none is marked as gone
-    state.voicesError = `Cannot list the voices: ${err.message}`;
+    // Not known, so none is marked as gone. Each message names its server when
+    // there are several.
+    error = `Cannot list the voices: ${err.message}`;
+    if (server && err.status === 502) state.voiceServersDown.add(server);
   }
+  if (request !== state.voicesRequest) return;
+  state.voices = voices;
+  state.voicesServer = server;
+  state.voicesError = error;
   if (state.session) renderSettings();
 }
 
@@ -4265,6 +4391,7 @@ els.modelDialog.addEventListener("click", (event) => {
   modelsPressedOutside = false;
 });
 els.voice.addEventListener("change", () => patchSession({ voice: els.voice.value }));
+els.voiceServer.addEventListener("change", () => chooseVoiceServer(els.voiceServer.value));
 els.contextSize.addEventListener("change", () =>
   patchSession({ context_size: Number(els.contextSize.value) }),
 );
