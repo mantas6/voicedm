@@ -24,6 +24,7 @@ from voicedm.config import (
     DEFAULT_REASONING,
     DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_STT_ENGINE,
+    DEFAULT_VAD_LEVEL,
     DEFAULT_VAD_STOP_MS,
 )
 from voicedm.photos import shown
@@ -224,6 +225,11 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions ADD COLUMN noise_filter INTEGER NOT NULL DEFAULT 0;
     """,
+    # How easily voice detection takes a sound for speech (``config.VAD_LEVELS``).
+    # Older sessions get 'normal', the settings they ran with.
+    """
+    ALTER TABLE sessions ADD COLUMN vad_level TEXT NOT NULL DEFAULT 'normal';
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -235,6 +241,7 @@ SESSION_FIELDS = (
     "context_size",
     "keep_alive",
     "vad_stop_ms",
+    "vad_level",
     "stt_engine",
     "noise_filter",
     "silence_timeout",
@@ -384,6 +391,7 @@ class Storage:
         context_size: int,
         keep_alive: int,
         vad_stop_ms: int,
+        vad_level: str,
         stt_engine: str,
         noise_filter: bool,
         silence_timeout: int,
@@ -400,10 +408,10 @@ class Storage:
         cursor = self._conn.execute(
             "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
             " system_prompt, expressions, context_size, keep_alive, vad_stop_ms,"
-            " stt_engine, noise_filter, silence_timeout, silence_message, reasoning,"
-            " sound_tags, sound_tag_prompt, prompt_id, compaction, compaction_keep,"
-            " compaction_prompt)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " vad_level, stt_engine, noise_filter, silence_timeout, silence_message,"
+            " reasoning, sound_tags, sound_tag_prompt, prompt_id, compaction,"
+            " compaction_keep, compaction_prompt)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 stamp,
                 stamp,
@@ -415,6 +423,7 @@ class Storage:
                 context_size,
                 keep_alive,
                 vad_stop_ms,
+                vad_level,
                 stt_engine,
                 int(noise_filter),
                 silence_timeout,
@@ -483,6 +492,7 @@ class Storage:
         context_size: int = DEFAULT_CONTEXT_SIZE,
         keep_alive: int = DEFAULT_KEEP_ALIVE,
         vad_stop_ms: int = DEFAULT_VAD_STOP_MS,
+        vad_level: str = DEFAULT_VAD_LEVEL,
         stt_engine: str = DEFAULT_STT_ENGINE,
         noise_filter: bool = DEFAULT_NOISE_FILTER,
         silence_timeout: int = DEFAULT_SILENCE_TIMEOUT,
@@ -505,6 +515,7 @@ class Storage:
             context_size,
             keep_alive,
             vad_stop_ms,
+            vad_level,
             stt_engine,
             noise_filter,
             silence_timeout,
@@ -520,11 +531,11 @@ class Storage:
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
         """Change some of model, Ollama server, voice, system prompt, expressions,
-        context size, keep-alive time, speech pause, speech recogniser, noise
-        suppression, silence timer
-        (how long, and the text the model gets), reasoning, sound tags (whether, and
-        the instruction), saved prompt id, compaction (how, how many messages it
-        keeps, and the instruction in the chat) and name. None if no such session;
+        context size, keep-alive time, speech pause and detection level, speech
+        recogniser, noise suppression, silence timer (how long, and the text the model
+        gets), reasoning, sound tags (whether, and the instruction), saved prompt id,
+        compaction (how, how many messages it keeps, and the instruction in the chat)
+        and name. None if no such session;
         IntegrityError for the id of a saved prompt that does not exist."""
         return await self._run(self._update_session, session_id, changes)
 

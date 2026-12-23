@@ -35,6 +35,20 @@ DEFAULT_KEEP_ALIVE = 7200
 VAD_STOP_PAUSES = (200, 400, 600, 800, 1000)
 DEFAULT_VAD_STOP_MS = 200
 
+# How easily voice detection takes a sound for the user's speech (``vad_level``): each
+# level is Silero's confidence, the least loudness (Pipecat's scale: 0 for -110 LUFS
+# to 1 for -10 LUFS, over the last 0.4 s, smoothed) and the seconds a sound must last.
+# "normal" is Pipecat's defaults, as every session had before the setting; the others
+# ignore quieter, so more distant, voices. Measured (see docs/plan.md, Speech
+# detection), a longer time missed short replies such as "yes" without keeping out
+# anything else, so every level keeps 0.2 s. Later sessions copy theirs.
+VAD_LEVELS = {
+    "normal": {"confidence": 0.7, "min_volume": 0.6, "start_secs": 0.2},
+    "lower": {"confidence": 0.8, "min_volume": 0.65, "start_secs": 0.2},
+    "lowest": {"confidence": 0.85, "min_volume": 0.7, "start_secs": 0.2},
+}
+DEFAULT_VAD_LEVEL = "normal"
+
 # The speech recognisers a session can pick (``stt_engine``), and the one of the first
 # session; later sessions copy theirs. Whisper's model is loaded at start; Parakeet's
 # on the first call that uses it.

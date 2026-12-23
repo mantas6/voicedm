@@ -78,6 +78,14 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   default): how long you must be quiet before your speech is transcribed. When
   background voices or a distant microphone cause misheard words, 0.6 to 0.8 seconds
   helps; the bot then starts answering later by the time added.
+- Each session picks which voices count as you speaking (Settings, Listening, "Voices
+  it listens to"): every voice it hears (the default, as before), not voices far away,
+  or only a voice close to the microphone. The stricter levels keep someone across
+  the room or a television from cutting in on the bot, at the cost of missing a
+  softly said one-word answer more often; noise without voices (wind, engines, bangs)
+  does not cut in at any level. A change applies from the next thing you say, also
+  during a call. How the levels were chosen is in [docs/plan.md](docs/plan.md)
+  (Speech detection).
 - Each session can have the server clean the sound from the microphone before speech
   is detected and recognised (Settings, Listening, "Noise suppression"; off by
   default), with [RNNoise](https://github.com/xiph/rnnoise). Voices and announcements

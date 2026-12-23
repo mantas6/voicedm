@@ -32,6 +32,8 @@ const els = {
   contextSize: $("context-size"),
   keepAlive: $("keep-alive"),
   vadStop: $("vad-stop"),
+  vadLevel: $("vad-level"),
+  vadLevelHint: $("vad-level-hint"),
   sttEngine: $("stt-engine"),
   sttHint: $("stt-engine-hint"),
   noiseFilter: $("noise-filter"),
@@ -327,6 +329,24 @@ const STT_NAMES = { whisper: "Whisper (default)", parakeet: "Parakeet (better in
 const STT_HINT = els.sttHint.textContent;
 // The hint under noise suppression as the page has it, for a server that has it.
 const NOISE_HINT = els.noiseHint.textContent;
+// What each speech detection level ignores, and what it costs (see docs/plan.md,
+// Speech detection).
+const VAD_LEVEL_HINTS = {
+  normal:
+    "Takes any voice it hears clearly for yours, also someone across the room or a " +
+    "television, so they can cut in on the bot. Steady noise such as wind, an engine " +
+    "or traffic, and knocks and bangs, do not count as speech at any level.",
+  lower:
+    "Ignores voices much quieter than yours, such as someone at the far end of a large " +
+    "room or in the next room; someone across an ordinary room still cuts in about " +
+    "half the time, and a crowd talking near you always. A one-word answer such as " +
+    "\"yes\" said softly is missed more often.",
+  lowest:
+    "Ignores voices from across the room and most announcements; someone a few steps " +
+    "away, or a crowd near you, can still cut in. Speak at your normal level, close to " +
+    "the microphone: a one-word answer said softly is usually missed.",
+};
+const VAD_LEVEL_NAMES = { normal: "", lower: " · not far voices", lowest: " · close voice only" };
 
 function setCallState(name, text) {
   clearTimeout(state.listenTimer);
@@ -848,6 +868,10 @@ function renderSettings() {
   renderPhotoSettings();
   els.keepAlive.value = String(s.keep_alive);
   els.vadStop.value = String(s.vad_stop_ms);
+  els.vadLevel.value = s.vad_level;
+  els.vadLevelHint.textContent =
+    `${VAD_LEVEL_HINTS[s.vad_level] ?? ""} Applies from the next thing you say, ` +
+    "also during a call.";
   renderSttEngine(s);
   renderNoiseFilter(s);
   els.silenceTimeout.value = String(s.silence_timeout);
@@ -1230,6 +1254,7 @@ async function patchSession(changes) {
     let when = "from the next turn";
     if ("stt_engine" in changes) when = "from the next call";
     if ("noise_filter" in changes) when = "now";
+    if ("vad_level" in changes) when = "from the next thing you say";
     if ("silence_timeout" in changes) when = "now";
     if ("silence_message" in changes) when = "the next time you say nothing";
     setSettingsNote(inCall() ? `Saved; applies ${when}.` : "Saved.");
@@ -1665,7 +1690,9 @@ function renderSectionStates() {
     lines.voice = shortVoice(s.voice);
     const engine = s.stt_engine[0].toUpperCase() + s.stt_engine.slice(1);
     const noise = s.noise_filter && (state.health?.noise_filter ?? true);
-    lines.listening = `${engine} · ${s.vad_stop_ms / 1000} s pause${noise ? " · noise filter" : ""}`;
+    const level = VAD_LEVEL_NAMES[s.vad_level] ?? "";
+    const filter = noise ? " · noise filter" : "";
+    lines.listening = `${engine} · ${s.vad_stop_ms / 1000} s pause${level}${filter}`;
     lines.silence = s.silence_timeout ? `After ${duration(s.silence_timeout)}` : "Off";
     lines.compaction = compactBusy()
       ? "Compacting…"
@@ -4018,6 +4045,7 @@ els.vadStop.addEventListener("change", () =>
   patchSession({ vad_stop_ms: Number(els.vadStop.value) }),
 );
 els.sttEngine.addEventListener("change", () => patchSession({ stt_engine: els.sttEngine.value }));
+els.vadLevel.addEventListener("change", () => patchSession({ vad_level: els.vadLevel.value }));
 els.noiseFilter.addEventListener("change", () =>
   patchSession({ noise_filter: els.noiseFilter.checked }),
 );

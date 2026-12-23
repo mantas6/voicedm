@@ -10,7 +10,7 @@ from fakes import FakeBot
 from fastapi.testclient import TestClient
 
 from voicedm import app as app_module
-from voicedm.config import REASONINGS, Config
+from voicedm.config import REASONINGS, VAD_LEVELS, Config
 from voicedm.photos import PHOTO_END, PHOTO_INTRO, PHOTO_KEEP_ALIVES
 
 CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
@@ -220,7 +220,7 @@ SECTIONS = {
         "reset-photo-prompt",
     ],
     "voice": ["voice", "expressions", "sound-tags", "sound-tag-prompt", "reset-sound-tags"],
-    "listening": ["stt-engine", "noise-filter", "vad-stop", "headset-mute"],
+    "listening": ["stt-engine", "noise-filter", "vad-stop", "vad-level", "headset-mute"],
     "silence": ["silence-timeout", "silence-message", "reset-silence-message"],
     "compaction": [
         "compact-now",
@@ -554,3 +554,32 @@ def test_noise_suppression_is_stored_and_said_to_apply_at_once():
         script = c.get("/app.js").text
     assert "patchSession({ noise_filter: els.noiseFilter.checked })" in script
     assert 'if ("noise_filter" in changes) when = "now";' in function_body(script, "patchSession")
+
+
+# -- speech detection level (Listening) --
+
+
+def test_the_speech_detection_levels_are_offered_with_what_each_ignores():
+    with client() as c:
+        page = c.get("/").text
+        script = c.get("/app.js").text
+    listening = page.split('<div id="panel-listening"', 1)[1].split('<div id="panel-', 1)[0]
+    # Right after the pause, with the server's levels in order, the default first.
+    assert listening.index('id="vad-stop"') < listening.index('id="vad-level"')
+    options = listening.split('id="vad-level"', 1)[1].split("</select>", 1)[0]
+    assert re.findall(r'<option value="(\w+)"', options) == list(VAD_LEVELS)
+    assert "(default)" in options.split("</option>", 1)[0]
+    # Each level has its own hint, shown for the session's level.
+    hints = script.split("const VAD_LEVEL_HINTS = {", 1)[1].split("};", 1)[0]
+    assert re.findall(r"^  (\w+):$", hints, re.M) == list(VAD_LEVELS)
+    render = function_body(script, "renderSettings")
+    assert "els.vadLevel.value = s.vad_level;" in render
+    assert "VAD_LEVEL_HINTS[s.vad_level]" in render
+
+
+def test_the_speech_detection_level_is_stored_and_applies_from_the_next_speech():
+    with client() as c:
+        script = c.get("/app.js").text
+    assert "patchSession({ vad_level: els.vadLevel.value })" in script
+    body = function_body(script, "patchSession")
+    assert 'if ("vad_level" in changes) when = "from the next thing you say";' in body

@@ -180,6 +180,15 @@ pkgs.testers.runNixOSTest {
             f"-d '{{\"vad_stop_ms\": 300}}' http://server:8780/api/sessions/{created['id']}"
         )
 
+    with subtest("a speech detection level is picked"):
+        assert created["vad_level"] == "normal", created
+        picked = send("PATCH", f"/api/sessions/{created['id']}", {"vad_level": "lower"})
+        assert picked["vad_level"] == "lower", picked
+        client.fail(
+            "curl -sf -X PATCH -H 'content-type: application/json' "
+            f"-d '{{\"vad_level\": \"high\"}}' http://server:8780/api/sessions/{created['id']}"
+        )
+
     with subtest("a speech recogniser is picked, and Parakeet is not loaded before a call"):
         assert created["stt_engine"] == "whisper", created
         picked = send("PATCH", f"/api/sessions/{created['id']}", {"stt_engine": "parakeet"})
@@ -287,6 +296,8 @@ pkgs.testers.runNixOSTest {
         server.succeed("journalctl -u voicedm | grep -q 'Turn timing (session'")
         # The call ran with the session's speech pause.
         server.succeed("journalctl -u voicedm | grep -q 'speech pause 800 ms'")
+        # and its detection level, at which the question was still heard (above).
+        server.succeed("journalctl -u voicedm | grep -q 'speech detection lower'")
         server.succeed("journalctl -u voicedm | grep -q 'speech recognition whisper'")
         # RNNoise cleaned the audio in the hardened service, and the question was
         # still understood (above).

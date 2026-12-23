@@ -53,11 +53,13 @@ from voicedm.config import (
     DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_STT_ENGINE,
     DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_VAD_LEVEL,
     DEFAULT_VAD_STOP_MS,
     KEEP_ALIVES,
     REASONINGS,
     SILENCE_TIMEOUTS,
     STT_ENGINES,
+    VAD_LEVELS,
     VAD_STOP_PAUSES,
     Config,
 )
@@ -441,6 +443,15 @@ def offered_vad_stop(milliseconds: int) -> int:
 VadStop = Annotated[StrictInt, AfterValidator(offered_vad_stop)]
 
 
+def offered_vad_level(level: str) -> str:
+    if level not in VAD_LEVELS:
+        raise ValueError(f"the speech detection must be one of {', '.join(VAD_LEVELS)}")
+    return level
+
+
+VadLevel = Annotated[StrictStr, AfterValidator(offered_vad_level)]
+
+
 def offered_silence_timeout(seconds: int) -> int:
     if seconds not in SILENCE_TIMEOUTS:
         raise ValueError(
@@ -569,6 +580,9 @@ class SessionPatch(BaseModel):
     # Milliseconds of silence after which voice detection ends a piece of the user's
     # speech; one of ``VAD_STOP_PAUSES``.
     vad_stop_ms: VadStop = Field(default=None)
+    # How easily voice detection takes a sound for the user's speech; one of
+    # ``VAD_LEVELS``, "normal" being Pipecat's defaults. Also during a call.
+    vad_level: VadLevel = Field(default=None)
     # The speech recogniser of the session's calls, one of ``STT_ENGINES`` that this
     # server runs; a change applies from the next call.
     stt_engine: SttEngine = Field(default=None)
@@ -812,6 +826,7 @@ def create_app(
         stt_engine, silence_timeout = DEFAULT_STT_ENGINE, DEFAULT_SILENCE_TIMEOUT
         silence_message, noise_filter = None, DEFAULT_NOISE_FILTER
         reasoning, sound_tags, sound_tag_text = DEFAULT_REASONING, False, None
+        vad_level = DEFAULT_VAD_LEVEL
         compaction = {
             "compaction": DEFAULT_COMPACTION,
             "compaction_keep": DEFAULT_COMPACTION_KEEP,
@@ -826,6 +841,7 @@ def create_app(
             sound_tags, sound_tag_text = source["sound_tags"], source["sound_tag_prompt"]
             silence_message, noise_filter = source["silence_message"], source["noise_filter"]
             compaction = {name: source[name] for name in compaction}
+            vad_level = source["vad_level"]
             # A recogniser this server no longer runs is not passed on.
             if source["stt_engine"] in config.stt_engines:
                 stt_engine = source["stt_engine"]
@@ -849,6 +865,7 @@ def create_app(
             context_size=context_size,
             keep_alive=keep_alive,
             vad_stop_ms=vad_stop_ms,
+            vad_level=vad_level,
             stt_engine=stt_engine,
             noise_filter=noise_filter,
             silence_timeout=silence_timeout,

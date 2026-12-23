@@ -407,6 +407,17 @@
                   by the time added: 0.6 seconds later at 0.8.</small>
               </div>
             </div>
+            <div class="wide size-field">
+              <label for="vad-level">Voices it listens to</label>
+              <div class="size-row">
+                <select id="vad-level" aria-describedby="vad-level-hint">
+                  <option value="normal">Every voice it hears (default)</option>
+                  <option value="lower">Not voices far away</option>
+                  <option value="lowest">Only a voice close to the microphone</option>
+                </select>
+                <small id="vad-level-hint"></small>
+              </div>
+            </div>
             <label class="wide check">
               <input id="headset-mute" type="checkbox">
               <span>Headset button mutes the microphone

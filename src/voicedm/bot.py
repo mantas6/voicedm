@@ -52,7 +52,14 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
 from pipecat.workers.runner import WorkerRunner
 
-from voicedm.config import PARAKEET, WHISPER, Config
+from voicedm.config import (
+    DEFAULT_VAD_LEVEL,
+    DEFAULT_VAD_STOP_MS,
+    PARAKEET,
+    VAD_LEVELS,
+    WHISPER,
+    Config,
+)
 from voicedm.memory import (
     CallMemory,
     Compaction,
@@ -99,6 +106,9 @@ END_MESSAGE_GRACE = 0.3
 # The session settings the system prompt of the replies is put together from (see
 # ``spoken_system_prompt``).
 PROMPT_FIELDS = ("system_prompt", "sound_tags", "sound_tag_prompt")
+# The session settings the voice detection's settings are put together from (see
+# ``vad_params``).
+VAD_FIELDS = ("vad_stop_ms", "vad_level")
 
 
 @dataclass
@@ -445,22 +455,28 @@ class UserTextInput(FrameProcessor):
         await self.queue_frame(frame)
 
 
-def vad_params(vad_stop_ms: int) -> VADParams:
+def vad_params(
+    vad_stop_ms: int = DEFAULT_VAD_STOP_MS, vad_level: str = DEFAULT_VAD_LEVEL
+) -> VADParams:
     """Voice detection settings for a session: its pause (milliseconds of silence that
-    end a piece of speech), everything else at Pipecat's defaults.
+    end a piece of speech) and its level (``VAD_LEVELS``: Silero's confidence, the
+    least loudness and the time a sound must last to count as speech). The "normal"
+    level is Pipecat's defaults.
 
     A ``VADParamsUpdateFrame`` replaces all of the analyzer's settings, so the call
-    start and a change mid-call both build them here, and only the pause differs.
+    start and a change mid-call both build them here, from both settings.
     """
-    return VADParams(stop_secs=vad_stop_ms / 1000)
+    return VADParams(stop_secs=vad_stop_ms / 1000, **VAD_LEVELS[vad_level])
 
 
-def user_aggregator_params(vad_stop_ms: int) -> LLMUserAggregatorParams:
+def user_aggregator_params(
+    vad_stop_ms: int, vad_level: str = DEFAULT_VAD_LEVEL
+) -> LLMUserAggregatorParams:
     """The user aggregator's settings: voice detection with the session's pause, and
     a silence-based end of turn (the default smart-turn model needs torch), which
     also ends a turn that gave no words (see ``unheard``)."""
     return LLMUserAggregatorParams(
-        vad_analyzer=SileroVADAnalyzer(params=vad_params(vad_stop_ms)),
+        vad_analyzer=SileroVADAnalyzer(params=vad_params(vad_stop_ms, vad_level)),
         user_turn_strategies=UserTurnStrategies(stop=[SpeechStopStrategy()]),
     )
 
@@ -471,15 +487,17 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     The LLM and TTS services apply them when the frames reach them, between turns.
     ``ollama_server`` (the Ollama server a newly picked model is on) goes ahead of the
     model, so no request pairs the new model with the old server. A new speech pause
-    goes to the user aggregator's voice detection, which applies it as the frame
+    or detection level goes to the user aggregator's voice detection, with the other
+    of the two (the call sends both when one changes), which applies them as the frame
     passes, so from the next piece of speech on. Noise suppression is switched in the
     input transport, on the next chunk of audio. The system instruction is put
     together from the system prompt and the sound tag settings that come with it (the
     call sends all of them when one changes).
     """
     frames: list[Frame] = []
-    if "vad_stop_ms" in changes:
-        frames.append(VADParamsUpdateFrame(params=vad_params(changes["vad_stop_ms"])))
+    if changes.keys() & set(VAD_FIELDS):
+        vad = {name: changes[name] for name in VAD_FIELDS if name in changes}
+        frames.append(VADParamsUpdateFrame(params=vad_params(**vad)))
     if "noise_filter" in changes:
         frames.append(FilterEnableFrame(enable=changes["noise_filter"]))
     if changes.get("ollama_server"):
@@ -653,7 +671,8 @@ class Bot:
         # How long Ollama keeps the model loaded after each request; every request
         # sends it, as one without it would keep whatever time the last one set.
         keep_alive = session["keep_alive"]
-        vad_stop_ms = session["vad_stop_ms"]
+        # The voice detection's settings, kept whole: a change to one sends both.
+        vad = {name: session[name] for name in VAD_FIELDS}
         silence_timeout = session["silence_timeout"]
         # The text the model gets for a silence; a change is sent the next time the
         # timer fires.
@@ -685,7 +704,8 @@ class Bot:
         logger.info(
             f"Call {pc_id} on session {call.session_id}: model {model} on {server}, context "
             f"{context_size}, kept loaded {keep_alive}s, reasoning {reasoning}, voice "
-            f"{voice}, speech pause {vad_stop_ms} ms, speech recognition {engine}, noise "
+            f"{voice}, speech pause {vad['vad_stop_ms']} ms, speech detection {vad['vad_level']}, "
+            f"speech recognition {engine}, noise "
             f"suppression {noise}, silence timer "
             f"{f'{silence_timeout}s' if silence_timeout else 'off'}, sound tags "
             f"{'on' if prompt['sound_tags'] else 'off'}, {len(history)} earlier "
@@ -776,7 +796,7 @@ class Bot:
             context,
             written=lambda: llm.written,
             connected=connection.is_connected,
-            user_params=user_aggregator_params(vad_stop_ms),
+            user_params=user_aggregator_params(**vad),
             on_unheard=on_unheard,
         )
         # Summarises with the call's current model, server, context size and keep-alive
@@ -924,6 +944,9 @@ class Bot:
             if changes.keys() & prompt.keys():
                 prompt.update((name, changes[name]) for name in PROMPT_FIELDS if name in changes)
                 changes = {**changes, **prompt}
+            if changes.keys() & vad.keys():
+                vad.update((name, changes[name]) for name in VAD_FIELDS if name in changes)
+                changes = {**changes, **vad}
             if "expressions" in changes:
                 tts.expressions = changes["expressions"]
             if "sound_tags" in changes:

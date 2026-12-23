@@ -84,7 +84,9 @@ transport.input()  (RNNoise on the incoming audio, if the session asks for it)
   a turn without words, see Speech without words); Pipecat's default stop strategy is the
   smart-turn model, which needs torch. Smart turn is a later improvement if the
   silence-based end-of-turn feels too eager or too slow. The VAD's `stop_secs` is the
-  session's speech pause (see Speech pause); its other values are Pipecat's defaults.
+  session's speech pause (see Speech pause); its confidence, least loudness and start
+  time come from the session's detection level, "normal" being Pipecat's defaults
+  (see Speech detection).
 - **STT:** Pipecat `WhisperSTTService` (faster-whisper), English-only model, CPU, `int8`.
   The default model is `base.en`; `small.en` is configurable if the CPU keeps up. The
   model is loaded once at startup. A session can pick Parakeet instead (see Speech
@@ -432,7 +434,8 @@ does): the slider took its range and steps and the photo was the whole frame.
 
 ### Settings and mid-call changes
 
-Each session stores its own model, context size, keep-alive time, speech pause, voice,
+Each session stores its own model, context size, keep-alive time, speech pause and
+detection level, voice,
 system prompt, silence timer with the message it sends, whether actions are voiced as
 sounds and whether the model is asked for sound tags, with the instruction for them
 (below). The UI can
@@ -441,7 +444,8 @@ change them at any time:
 - Between calls, the new values apply to the next call.
 - During a call, the server pushes Pipecat update-settings frames (LLM model, system
   instruction, context size and keep-alive time, TTS voice) into the running
-  pipeline, and a `VADParamsUpdateFrame` for the speech pause. These take
+  pipeline, and a `VADParamsUpdateFrame` for the speech pause and detection level
+  (both in one, see Speech detection). These take
   effect from the next turn. (The system prompt is the LLM service's `system_instruction` setting, not a
   message in the context: Pipecat deprecates system messages in `LLMContext`.)
   Voicing actions as sounds switches from the next sentence, and the silence timer
@@ -469,9 +473,10 @@ names alone, from `/api/tags`.
 
 A new session copies the settings of a session named in the request (the page sends the
 one it shows), else of the most recently used session, including the Ollama server its
-model is on, its context size, its keep-alive time, its speech pause and its silence
+model is on, its context size, its keep-alive time, its speech pause and detection
+level and its silence
 timer and message. The very first session gets a context size of 4096, a keep-alive time of 2 hours,
-a speech pause of 0.2 s, no silence timer and `VOICEDM_DEFAULT_MODEL` (on the first server
+a speech pause of 0.2 s, the "normal" detection level, no silence timer and `VOICEDM_DEFAULT_MODEL` (on the first server
 that lists it) or else the first model of the first server that answers,
 `VOICEDM_DEFAULT_VOICE` or else the first listed voice, and a built-in default system
 prompt. An empty system prompt is a valid value: no system message.
@@ -497,10 +502,63 @@ once per call when `stop_secs` is not 0.2, as its STT latency figures assume tha
 The analyzer gets `VADParams(stop_secs=...)` at call start. A change during a call is
 sent as a `VADParamsUpdateFrame`: it passes the input transport and the STT service,
 and the user aggregator's VAD controller calls `set_params` on the running analyzer.
-That replaces all VAD values, so the frame carries Pipecat's defaults for the others,
+That replaces all VAD values, so the frame carries the session's detection level too,
 built by the same function as at call start. `set_params` also resets the analyzer's
 speech state: a change that arrives while the user is mid-phrase may end that piece
 early if it lands in a short pause; from the next phrase on, the new pause holds.
+
+### Speech detection
+
+How easily the VAD takes a sound for the user's speech is a session setting too
+(`vad_level`), stored, copied and changed mid-call like the pause, in the same
+`VADParamsUpdateFrame` (the call keeps both settings and sends both when one changes,
+so a change of one never resets the other). Each level is Silero's `confidence`,
+the least loudness (`min_volume`: Pipecat's BS.1770 loudness over 0.4 s, 0 for
+−110 LUFS to 1 for −10 LUFS, smoothed) and `start_secs`:
+
+| Level | Page | confidence | min_volume | start_secs |
+|---|---|---|---|---|
+| `normal` (default; Pipecat's values, so also every session from before) | Every voice it hears | 0.7 | 0.6 (−50 LUFS) | 0.2 |
+| `lower` | Not voices far away | 0.8 | 0.65 (−45 LUFS) | 0.2 |
+| `lowest` | Only a voice close to the microphone | 0.85 | 0.7 (−40 LUFS) | 0.2 |
+
+The levels were chosen by measurement, through the same offline path as for Noise
+suppression (Silero with the VAD controller's rules, the recogniser's buffer), with
+the person's speech at −26 LUFS (a close microphone, after the browser's processing)
+and other voices made distant by a room's reverb and a drop of 15 to 25 dB.
+
+- Nothing but voices starts a turn, at any level: the generated wind, engine, garden
+  tool, hammer blows, birds, a dog, coughs and knocks never got Silero above 0.52.
+  So the levels are about other people.
+- Other voices alone, 10 utterances each (filter off), how many reached the
+  recogniser (Parakeet) and became words for the model:
+
+  | Level | 15 dB under | 20 dB under | 25 dB under | four talkers 10 dB under | announcement |
+  |---|---|---|---|---|---|
+  | normal | 10 | 10 | 8 | 10.7 turns/min | 8.7 turns/min |
+  | lower | 10 | 6 | 0 | 11.3 turns/min | 6.0 turns/min |
+  | lowest | 9 | 0 | 0 | about 16 turns/min | 2.0 turns/min |
+
+  A crowd close by gets through at every level (at the strictest it is cut into more,
+  shorter pieces); with noise suppression on as well, `lowest` let none of it or of
+  the announcement through, but then lost 5 of 48 of the person's own sentences
+  spoken over the crowd and cut the first word of 10 more.
+- The person's own speech: no sentence was missed at any level, spoken at −26 or
+  10 dB softer (−36 LUFS), and the only first word cut was 1 of 48 at `lowest` at
+  −36; words wrong with Parakeet 3.9 / 2.9 / 2.2% at −26. Spoken 16 dB softer (−42 LUFS), `lower` cut the first word of 2 of 48
+  sentences and `lowest` missed 44 of 48. One-word answers ("yes", "no", "stop",
+  "okay", "thanks", "why?") are the weak spot, already at `normal`: of 30 at −26 LUFS,
+  6 / 6 / 7 gave no words (the VAD missed 2 / 4 / 6 of them; the recogniser dropped
+  the rest); 10 dB softer, 9 / 15 / 25.
+- A longer `start_secs` kept nothing more out (none of the noises reach the
+  confidence anyway) and missed one-word answers: 7 of 30 at 0.3 s, 19 of 30 at
+  0.4 s, against 2 at 0.2 s. So every level keeps 0.2 s, and no level adds delay.
+- With the browser's automatic gain simulated (a distant voice brought up to the
+  person's level), every level let all of the distant voices through: the levels work
+  by loudness at the microphone, so they need the gain left alone and the microphone
+  close to the mouth.
+
+The levels are described on the page by what they ignore, and by what they miss.
 
 ### Speech recognition
 
@@ -940,6 +998,7 @@ sessions (
   context_size  INTEGER NOT NULL DEFAULT 4096, -- tokens Ollama loads the model with
   keep_alive    INTEGER NOT NULL DEFAULT 7200, -- seconds Ollama keeps it loaded; -1: no limit
   vad_stop_ms   INTEGER NOT NULL DEFAULT 200,  -- silence that ends a piece of speech (VAD)
+  vad_level     TEXT NOT NULL DEFAULT 'normal', -- how easily the VAD hears speech: normal, lower, lowest
   stt_engine    TEXT NOT NULL DEFAULT 'whisper', -- speech recogniser: whisper or parakeet
   noise_filter  INTEGER NOT NULL DEFAULT 0, -- RNNoise on the caller's audio
   silence_timeout INTEGER NOT NULL DEFAULT 0, -- seconds of silence the model is told of; 0: off
@@ -1359,7 +1418,7 @@ are settings of each session; the budget follows each session's context size.
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `noise_filter` (a boolean; at once), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules), `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) or `name` (at most 100 characters, whitespace tidied; null or empty clears it). Sessions come with `name` and `title` (the name, else the last message), `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default`; `compaction` (`separate` or `chat`), `compaction_keep` (-1, 0, 2, 4, 6, 8, 10, 16 or 20) and `compaction_prompt` (the rules of `sound_tag_prompt`), with `compaction_prompt_effective` and `compaction_prompt_default`, and `compacting` (a compaction asked for without a call runs on it) |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `vad_level` (`normal`, `lower` or `lowest`), `stt_engine` (from the next call), `noise_filter` (a boolean; at once), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules), `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) or `name` (at most 100 characters, whitespace tidied; null or empty clears it). Sessions come with `name` and `title` (the name, else the last message), `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default`; `compaction` (`separate` or `chat`), `compaction_keep` (-1, 0, 2, 4, 6, 8, 10, 16 or 20) and `compaction_prompt` (the rules of `sound_tag_prompt`), with `compaction_prompt_effective` and `compaction_prompt_default`, and `compacting` (a compaction asked for without a call runs on it) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -1388,7 +1447,7 @@ answer by name (the page warns about the one its session uses). `PATCH` validate
 fields (422 for unknown fields, nulls, an empty model or voice, a `context_size` that
 is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is not
 one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 400,
-600, 800 and 1000, a `silence_timeout` that is not one of 0, 15, 30, 60, 120 and 300,
+600, 800 and 1000, a `vad_level` that is not one of `normal`, `lower` and `lowest`, a `silence_timeout` that is not one of 0, 15, 30, 60, 120 and 300,
 a `reasoning` that is not one of `default`, `on` and `off`,
 an `stt_engine` that the server does not offer, `noise_filter: true` on a server
 without RNNoise, an `ollama_server` that is
@@ -1447,7 +1506,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   | Model | the model and its server ("Change"), context size, keep-alive, reasoning |
   | Photos | for every session: the photo model, how long it stays loaded, the photo prompt |
   | Voice | the voice, "voice actions as sounds", "ask the model for sound tags" with its instruction in a text field under it |
-  | Listening | speech recognition, noise suppression (shown off and not to be ticked where the server has no RNNoise), the pause that ends what you said, "Headset button mutes the microphone" (a setting of the browser, not the session: see Headset button) |
+  | Listening | speech recognition, noise suppression (shown off and not to be ticked where the server has no RNNoise), the pause that ends what you said, the voices it listens to (the speech detection level, with a hint for the level picked), "Headset button mutes the microphone" (a setting of the browser, not the session: see Headset button) |
   | Silence | "When you say nothing", and under it "Said to the model for you", the message a silence sends |
   | Compaction | the earlier conversation's compaction (see below) |
   | Sessions | for every session: "Name sessions by themselves" |
@@ -1478,7 +1537,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   its state where there is something worth showing: the saved prompt's name (else the
   first line of the prompt, or "None"), the model's short name and context size
   ("stub-model · 8k context"), the photo model or "None", the voice, the speech
-  recognition and pause ("Whisper · 0.2 s pause", with "· noise filter" when noise
+  recognition and pause ("Whisper · 0.2 s pause", with "· not far voices" or "· close voice
+  only" for a detection level other than normal and "· noise filter" when noise
   suppression is on), "Off" or "After 30 seconds" for
   the silence timer, how the summary is written ("Compacting…" while one runs),
   and whether sessions are named by themselves; nothing for Server memory, whose figures are read only while it is shown. A row
