@@ -97,7 +97,7 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   nearby then cut in on the bot far less often, but it changes your own voice too and
   more of your words are misheard, also in quiet: on synthetic test speech Parakeet got
   9% of the words wrong with it against 4% without, Whisper 15% against 11%. Only an
-  engine's noise went better, and only with Whisper. It costs the server about 8% of a
+  engine's noise went better, and only with Whisper. It costs the server about 5% of a
   CPU core during a call and adds about 30 ms before speech is heard. It switches at
   once, also during a call. Where the `pyrnnoise` library is missing, the setting shows
   as not available.

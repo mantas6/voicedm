@@ -531,13 +531,14 @@ and other voices made distant by a room's reverb and a drop of 15 to 25 dB.
   tool, hammer blows, birds, a dog, coughs and knocks never got Silero above 0.52.
   So the levels are about other people.
 - Other voices alone, 10 utterances each (filter off), how many reached the
-  recogniser (Parakeet) and became words for the model:
+  recogniser and became words for the model (Parakeet / Whisper), and how often a
+  crowd or an announcement started a turn:
 
   | Level | 15 dB under | 20 dB under | 25 dB under | four talkers 10 dB under | announcement |
   |---|---|---|---|---|---|
-  | normal | 10 | 10 | 8 | 10.7 turns/min | 8.7 turns/min |
-  | lower | 10 | 6 | 0 | 11.3 turns/min | 6.0 turns/min |
-  | lowest | 9 | 0 | 0 | about 16 turns/min | 2.0 turns/min |
+  | normal | 10 / 10 | 10 / 10 | 8 / 3 | 10.7 turns/min | 8.7 turns/min |
+  | lower | 10 / 10 | 6 / 5 | 0 / 0 | 11.3 turns/min | 6.0 turns/min |
+  | lowest | 9 / 9 | 0 / 0 | 0 / 0 | about 16 turns/min | 2.0 turns/min |
 
   A crowd close by gets through at every level (at the strictest it is cut into more,
   shorter pieces); with noise suppression on as well, `lowest` let none of it or of
@@ -545,11 +546,15 @@ and other voices made distant by a room's reverb and a drop of 15 to 25 dB.
   spoken over the crowd and cut the first word of 10 more.
 - The person's own speech: no sentence was missed at any level, spoken at −26 or
   10 dB softer (−36 LUFS), and the only first word cut was 1 of 48 at `lowest` at
-  −36; words wrong with Parakeet 3.9 / 2.9 / 2.2% at −26. Spoken 16 dB softer (−42 LUFS), `lower` cut the first word of 2 of 48
-  sentences and `lowest` missed 44 of 48. One-word answers ("yes", "no", "stop",
-  "okay", "thanks", "why?") are the weak spot, already at `normal`: of 30 at −26 LUFS,
-  6 / 6 / 7 gave no words (the VAD missed 2 / 4 / 6 of them; the recogniser dropped
-  the rest); 10 dB softer, 9 / 15 / 25.
+  −36. Words wrong at −26, `normal` / `lower` / `lowest`: Parakeet 3.9 / 2.9 / 2.2%,
+  Whisper 11.0 / 11.0 / 12.4%. Spoken 16 dB softer (−42 LUFS), `lower` cut the
+  first word of 2 of 48 sentences and `lowest` missed 44 of 48. Over four talkers
+  10 dB under, Parakeet got 23.7 / 20.2 / 20.7% wrong but Whisper 29.5 / 29.3 /
+  52.2%: at `lowest` the person's speech is cut into pieces where the crowd masks
+  it, which Whisper copes with badly. One-word answers ("yes", "no", "stop", "okay",
+  "thanks", "why?") are the weak spot, already at `normal`: of 30 at −26 LUFS, the
+  VAD missed 2 / 4 / 6, and no words came of 6 / 6 / 7 with Parakeet (it drops some
+  short ones) and 2 / 4 / 6 with Whisper; 10 dB softer, 9 / 15 / 25 and 7 / 13 / 24.
 - A longer `start_secs` kept nothing more out (none of the noises reach the
   confidence anyway) and missed one-word answers: 7 of 30 at 0.3 s, 19 of 30 at
   0.4 s, against 2 at 0.2 s. So every level keeps 0.2 s, and no level adds delay.
@@ -643,8 +648,9 @@ into the speech of the person when other voices are close in level. What it does
 is keep other voices from starting a turn: with today's VAD settings, four talkers
 10 dB under the person started 3.3 turns a minute instead of 10.7, an announcement
 none instead of 8.7, and a voice 15 dB under the person (with reverb) 5 of 24
-utterances instead of all. It cost 77 ms of CPU per second of audio on a 12-thread
-laptop CPU (Silero: 7 ms), on the event loop, and delays the audio by about 27 ms. So
+utterances instead of all. It cost 51 ms of CPU per second of audio on an otherwise
+idle 12-thread laptop CPU (77 ms with other work running; Silero: 5 ms), on the
+event loop, and delays the audio by about 27 ms. So
 it is off by default, offered for places where other voices keep cutting in.
 
 ### Speech without words

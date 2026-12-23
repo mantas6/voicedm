@@ -346,8 +346,9 @@ const VAD_LEVEL_HINTS = {
   lowest:
     "Ignores voices from across the room and most announcements; someone a few steps " +
     "away, or a crowd near you, can still cut in. Speak at your normal level, close to " +
-    "the microphone: a one-word answer said softly is usually missed. Works best with " +
-    "Automatic microphone level off.",
+    "the microphone: a one-word answer said softly is usually missed, and with Whisper " +
+    "what you say over a crowd is misheard more. Works best with Automatic microphone " +
+    "level off.",
 };
 const VAD_LEVEL_NAMES = { normal: "", lower: " · not far voices", lowest: " · close voice only" };
 
