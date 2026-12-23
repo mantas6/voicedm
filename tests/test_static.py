@@ -220,7 +220,14 @@ SECTIONS = {
         "reset-photo-prompt",
     ],
     "voice": ["voice", "expressions", "sound-tags", "sound-tag-prompt", "reset-sound-tags"],
-    "listening": ["stt-engine", "noise-filter", "vad-stop", "vad-level", "headset-mute"],
+    "listening": [
+        "stt-engine",
+        "noise-filter",
+        "vad-stop",
+        "vad-level",
+        "auto-gain",
+        "headset-mute",
+    ],
     "silence": ["silence-timeout", "silence-message", "reset-silence-message"],
     "compaction": [
         "compact-now",
@@ -375,7 +382,7 @@ def test_the_camera_asks_for_video_alone_and_leaves_the_call_alone():
     # The microphone is asked for by the call and, only if it was lost, again.
     asked = re.findall(r"getUserMedia\(\{([^}]*)\}\)", script)
     assert sorted(asked) == sorted(
-        [" audio: MIC_AUDIO ", " audio: MIC_AUDIO ", " video, audio: false "]
+        [" audio: micAudio() ", " audio: micAudio() ", " video, audio: false "]
     )
     recover = function_body(script, "recoverMic")
     assert "replaceTrack(track)" in recover and "applyMute()" in recover
@@ -583,3 +590,59 @@ def test_the_speech_detection_level_is_stored_and_applies_from_the_next_speech()
     assert "patchSession({ vad_level: els.vadLevel.value })" in script
     body = function_body(script, "patchSession")
     assert 'if ("vad_level" in changes) when = "from the next thing you say";' in body
+
+
+# -- automatic microphone level (Listening; a setting of the browser) --
+
+
+def test_automatic_microphone_level_is_on_until_turned_off_in_this_browser():
+    with client() as c:
+        page = c.get("/").text
+        script = c.get("/app.js").text
+    listening = page.split('<div id="panel-listening"', 1)[1].split('<div id="panel-', 1)[0]
+    field = listening.split('<input id="auto-gain"', 1)[1].split("</label>", 1)[0]
+    tag = field.split(">", 1)[0]
+    assert 'type="checkbox"' in tag and "checked" in tag
+    text = " ".join(field.split(">", 1)[1].split())
+    assert "Automatic microphone level" in text and "this browser only" in text
+    # Kept in the browser, stored only when off; read before anything opens the mic.
+    assert 'const AUTO_GAIN_KEY = "voicedm-auto-gain";' in script
+    assert 'localStorage.getItem(AUTO_GAIN_KEY) !== "off"' in function_body(
+        script, "storedAutoGain"
+    )
+    assert "autoGain.on = storedAutoGain();" in script
+    assert 'els.autoGain.addEventListener("change", () => setAutoGain(els.autoGain.checked));' in (
+        script
+    )
+
+
+def test_every_microphone_the_page_opens_asks_for_the_set_level():
+    with client() as c:
+        script = c.get("/app.js").text
+    assert "MIC_AUDIO" not in script
+    assert "autoGainControl: autoGain.on" in function_body(script, "micAudio")
+    for name in ("call", "recoverMic"):
+        assert "getUserMedia({ audio: micAudio() })" in function_body(script, name), name
+    # The camera asks for video alone, so no other place opens a microphone.
+    assert script.count("getUserMedia(") == 3
+    # Muting only switches the track, and leaves the level alone.
+    assert "applyConstraints" not in function_body(script, "applyMute")
+
+
+def test_a_change_during_a_call_is_applied_where_the_browser_can_else_said_to_wait():
+    with client() as c:
+        script = c.get("/app.js").text
+    body = function_body(script, "setAutoGain")
+    assert "await track.applyConstraints(micAudio());" in body
+    assert "track.getSettings().autoGainControl === on" in body
+    assert "applies now" in body and "applies from the next call" in body
+
+
+def test_the_stricter_detection_levels_point_to_the_microphone_level():
+    with client() as c:
+        script = c.get("/app.js").text
+    hints = script.split("const VAD_LEVEL_HINTS = {", 1)[1].split("};", 1)[0]
+    texts = dict(re.findall(r"^  (\w+):\n(.*?)(?=^  \w+:|\Z)", hints, re.M | re.S))
+    assert list(texts) == ["normal", "lower", "lowest"]
+    assert "Automatic microphone" not in texts["normal"]
+    assert "Automatic microphone " in texts["lower"] and "Automatic microphone" in texts["lowest"]

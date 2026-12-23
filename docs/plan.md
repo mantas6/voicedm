@@ -520,7 +520,7 @@ the least loudness (`min_volume`: Pipecat's BS.1770 loudness over 0.4 s, 0 for
 |---|---|---|---|---|
 | `normal` (default; Pipecat's values, so also every session from before) | Every voice it hears | 0.7 | 0.6 (−50 LUFS) | 0.2 |
 | `lower` | Not voices far away | 0.8 | 0.65 (−45 LUFS) | 0.2 |
-| `lowest` | Only a voice close to the microphone | 0.85 | 0.7 (−40 LUFS) | 0.2 |
+| `lowest` | Only a voice close by | 0.85 | 0.7 (−40 LUFS) | 0.2 |
 
 The levels were chosen by measurement, through the same offline path as for Noise
 suppression (Silero with the VAD controller's rules, the recogniser's buffer), with
@@ -1506,7 +1506,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   | Model | the model and its server ("Change"), context size, keep-alive, reasoning |
   | Photos | for every session: the photo model, how long it stays loaded, the photo prompt |
   | Voice | the voice, "voice actions as sounds", "ask the model for sound tags" with its instruction in a text field under it |
-  | Listening | speech recognition, noise suppression (shown off and not to be ticked where the server has no RNNoise), the pause that ends what you said, the voices it listens to (the speech detection level, with a hint for the level picked), "Headset button mutes the microphone" (a setting of the browser, not the session: see Headset button) |
+  | Listening | speech recognition, noise suppression (shown off and not to be ticked where the server has no RNNoise), the pause that ends what you said, the voices it listens to (the speech detection level, with a hint for the level picked), "Automatic microphone level" (of the browser: see Automatic microphone level), "Headset button mutes the microphone" (a setting of the browser, not the session: see Headset button) |
   | Silence | "When you say nothing", and under it "Said to the model for you", the message a silence sends |
   | Compaction | the earlier conversation's compaction (see below) |
   | Sessions | for every session: "Name sessions by themselves" |
@@ -1767,6 +1767,29 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
 The browser's echo cancellation and noise suppression are requested on the mic track,
 which is what makes barge-in work on a phone speaker. The server's own noise
 suppression (see Noise suppression) is a separate setting, after these.
+
+### Automatic microphone level
+
+"Automatic microphone level" (Settings, Listening; on by default) is the browser's
+`autoGainControl` on the mic track. It is a matter of the browser and the microphone,
+not of the conversation, so like the headset button it is kept per browser in
+`localStorage` (`voicedm-auto-gain`, stored only as `off`; on where nothing is
+stored or storage fails). Every place that opens the microphone asks for it through
+`micAudio()`: the call (`call`) and a microphone taken again after the camera
+(`recoverMic`); muting only switches the track's `enabled` and leaves it alone.
+
+Automatic gain brings a quiet, distant voice up towards the level of a close one. That
+undoes the stricter speech detection levels, which tell voices apart by loudness at
+the microphone: with it simulated, every level let all distant voices through (see
+Speech detection). So their hints say they work best with it off and the microphone
+close to the mouth, and its own hint says to turn it off when voices around keep
+cutting in. On stays the default: it is what every call had, and it keeps a quiet
+or distant microphone usable at the normal level.
+
+A change during a call goes to the running track with `applyConstraints(micAudio())`.
+Whether a browser can change automatic gain on a running microphone differs; the page
+reads `getSettings().autoGainControl` afterwards and says "applies now" when it took
+and "applies from the next call" when it did not (or the browser does not report it).
 
 ### Headset button
 

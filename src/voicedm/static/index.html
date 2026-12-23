@@ -413,11 +413,21 @@
                 <select id="vad-level" aria-describedby="vad-level-hint">
                   <option value="normal">Every voice it hears (default)</option>
                   <option value="lower">Not voices far away</option>
-                  <option value="lowest">Only a voice close to the microphone</option>
+                  <option value="lowest">Only a voice close by</option>
                 </select>
                 <small id="vad-level-hint"></small>
               </div>
             </div>
+            <label class="wide check">
+              <input id="auto-gain" type="checkbox" checked aria-describedby="auto-gain-hint">
+              <span>Automatic microphone level
+                <small id="auto-gain-hint">The browser turns your microphone up when it
+                  hears little and down when it is loud. Turn it off if voices around you
+                  keep cutting in: distant voices then stay quiet, which "Voices it
+                  listens to" needs to tell them from yours, so keep the microphone close
+                  to your mouth and speak up. Set for this browser only.</small>
+              </span>
+            </label>
             <label class="wide check">
               <input id="headset-mute" type="checkbox">
               <span>Headset button mutes the microphone

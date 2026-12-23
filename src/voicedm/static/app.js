@@ -84,6 +84,7 @@ const els = {
   dot: $("state-dot"),
   mute: $("mute"),
   headsetMute: $("headset-mute"),
+  autoGain: $("auto-gain"),
   call: $("call"),
   remote: $("remote"),
   notices: $("notices"),
@@ -340,11 +341,13 @@ const VAD_LEVEL_HINTS = {
     "Ignores voices much quieter than yours, such as someone at the far end of a large " +
     "room or in the next room; someone across an ordinary room still cuts in about " +
     "half the time, and a crowd talking near you always. A one-word answer such as " +
-    "\"yes\" said softly is missed more often.",
+    "\"yes\" said softly is missed more often. Works best with Automatic microphone " +
+    "level off and the microphone close to your mouth.",
   lowest:
     "Ignores voices from across the room and most announcements; someone a few steps " +
     "away, or a crowd near you, can still cut in. Speak at your normal level, close to " +
-    "the microphone: a one-word answer said softly is usually missed.",
+    "the microphone: a one-word answer said softly is usually missed. Works best with " +
+    "Automatic microphone level off.",
 };
 const VAD_LEVEL_NAMES = { normal: "", lower: " · not far voices", lowest: " · close voice only" };
 
@@ -2429,8 +2432,12 @@ function micError(err) {
   }
 }
 
-// What the call asks of the microphone.
-const MIC_AUDIO = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+// What the call asks of the microphone: the browser's echo cancellation and noise
+// suppression always, its automatic level as set for this browser (see Automatic
+// microphone level).
+function micAudio() {
+  return { echoCancellation: true, noiseSuppression: true, autoGainControl: autoGain.on };
+}
 
 // Browsers only give pages on a secure origin (HTTPS or localhost) the microphone.
 function micUnavailable() {
@@ -2473,7 +2480,7 @@ async function call(takeOver = false) {
   prepareCues();
   let mic;
   try {
-    mic = await navigator.mediaDevices.getUserMedia({ audio: MIC_AUDIO });
+    mic = await navigator.mediaDevices.getUserMedia({ audio: micAudio() });
   } catch (err) {
     if (state.call === call) endCall("Call failed", "error");
     setNotice("mic", "error", micError(err));
@@ -2809,6 +2816,56 @@ function setHeadsetMute(on) {
     prepareCues();
     startHeadset();
   }
+}
+
+// -- automatic microphone level: a setting of this browser, like the headset button --
+//
+// The browser's automatic gain (`autoGainControl`) brings a distant voice up towards
+// the level of a close one, which undoes what the stricter speech detection levels
+// go by (see docs/plan.md, Speech detection). On by default, as before; stored only
+// when turned off. A change during a call is applied to the call's microphone where
+// the browser can (`applyConstraints`, checked in `getSettings`), else from the next
+// call. Muting (`track.enabled`) leaves it alone.
+const AUTO_GAIN_KEY = "voicedm-auto-gain";
+const autoGain = { on: true };
+
+function storedAutoGain() {
+  try {
+    return localStorage.getItem(AUTO_GAIN_KEY) !== "off";
+  } catch {
+    return true;
+  }
+}
+
+async function setAutoGain(on) {
+  autoGain.on = on;
+  try {
+    if (on) localStorage.removeItem(AUTO_GAIN_KEY);
+    else localStorage.setItem(AUTO_GAIN_KEY, "off");
+  } catch {
+    // Only until the page is loaded again.
+  }
+  const track = state.mic?.getAudioTracks()[0];
+  if (!inCall() || !track) {
+    setSettingsNote("Saved for this browser.");
+    return;
+  }
+  try {
+    await track.applyConstraints(micAudio());
+  } catch {
+    // Checked below.
+  }
+  // Turned again meanwhile: the later change tells.
+  if (autoGain.on !== on) return;
+  // A browser that cannot change it on a running microphone keeps its setting (or
+  // does not report one).
+  const applied = track.getSettings().autoGainControl === on;
+  setSettingsNote(
+    applied
+      ? "Saved for this browser; applies now."
+      : "Saved for this browser; applies from the next call (this browser cannot " +
+          "change it during one).",
+  );
 }
 
 // A WAV file of silence: 8 kHz, 8 bits, one channel.
@@ -3706,7 +3763,7 @@ async function recoverMic(lost) {
   if (!call || !old || old.getAudioTracks()[0] !== lost || state.recoveringMic) return;
   state.recoveringMic = true;
   try {
-    const mic = await navigator.mediaDevices.getUserMedia({ audio: MIC_AUDIO });
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: micAudio() });
     if (state.call !== call || state.mic !== old) {
       for (const track of mic.getTracks()) track.stop();
       return;
@@ -4004,6 +4061,9 @@ els.mute.addEventListener("click", () => {
 headset.on = storedHeadsetMute();
 els.headsetMute.checked = headset.on;
 els.headsetMute.addEventListener("change", () => setHeadsetMute(els.headsetMute.checked));
+autoGain.on = storedAutoGain();
+els.autoGain.checked = autoGain.on;
+els.autoGain.addEventListener("change", () => setAutoGain(els.autoGain.checked));
 els.newSession.addEventListener("click", newSession);
 els.menu.addEventListener("click", openDrawer);
 els.scrim.addEventListener("click", closeDrawer);
