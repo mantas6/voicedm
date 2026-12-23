@@ -199,7 +199,7 @@ class Config:
     session_max_age_days: int = 14
     # A session with at least this many messages (as the session list counts them:
     # silences left out) is never deleted for its age; 0 lets every unused session go.
-    session_keep_messages: int = 200
+    session_keep_messages: int = 100
     # Loguru level for the service's log; DEBUG adds Pipecat's per-frame detail
     # (including conversation text).
     log_level: str = "INFO"

@@ -1183,7 +1183,7 @@ prompts (                        -- saved system prompts, never pruned
   (default 14; 0 turns this off) is deleted with its messages: once at startup, then
   hourly from a background task that ends with the app. The session a call is running
   on is never deleted. Neither is a long session: one with at least
-  `VOICEDM_SESSION_KEEP_MESSAGES` messages (default 200; 0 turns this off, so that
+  `VOICEDM_SESSION_KEEP_MESSAGES` messages (default 100; 0 turns this off, so that
   every unused session goes), however old it is. Its messages are counted as the
   session list counts them: the stored user and assistant messages, silences left
   out. The query that picks the sessions to delete counts them; nothing is loaded.
@@ -2087,7 +2087,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_SUMMARY_TIMEOUT` | `300` | Seconds for one summarisation request |
 | `VOICEDM_TITLE_PROMPT` | built in | What the model is asked, at the end of the chat, for a session's name |
 | `VOICEDM_SESSION_MAX_AGE_DAYS` | `14` | Sessions not used for this many days are deleted; `0` keeps them all |
-| `VOICEDM_SESSION_KEEP_MESSAGES` | `200` | Sessions with at least this many messages (silences not counted) are never deleted for their age; `0` lets them go too |
+| `VOICEDM_SESSION_KEEP_MESSAGES` | `100` | Sessions with at least this many messages (silences not counted) are never deleted for their age; `0` lets them go too |
 | `VOICEDM_LOG_LEVEL` | `INFO` | Log level; `DEBUG` adds Pipecat's per-frame detail, including conversation text |
 
 The summary settings and the title prompt have no dedicated NixOS module options; set
@@ -2150,7 +2150,7 @@ docs/
   - `whisperModelPath`: a local CTranslate2 Whisper model directory used instead of
     `whisperModel`, with `HF_HUB_OFFLINE=1`, for hosts without Hugging Face access
     (and the VM test). `VOICEDM_WHISPER_MODEL` takes a model name or such a directory.
-  - `sessionMaxAgeDays` (default 14) and `sessionKeepMessages` (default 200), as
+  - `sessionMaxAgeDays` (default 14) and `sessionKeepMessages` (default 100), as
     `VOICEDM_SESSION_MAX_AGE_DAYS` and `VOICEDM_SESSION_KEEP_MESSAGES`
   - `parakeet.enable` (default true) and `parakeet.variant` (`fp32` or `int8`), as
     `VOICEDM_PARAKEET`. Parakeet is downloaded by the first call that uses it, into

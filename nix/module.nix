@@ -184,7 +184,7 @@ in
 
     sessionKeepMessages = mkOption {
       type = types.ints.unsigned;
-      default = 200;
+      default = 100;
       example = 0;
       description = ''
         A session with at least this many messages (silences not counted) is never

@@ -21,7 +21,7 @@ def test_defaults():
     assert config.summary_prompt == DEFAULT_SUMMARY_PROMPT
     assert config.summary_timeout == 300.0
     assert config.session_max_age_days == 14
-    assert config.session_keep_messages == 200
+    assert config.session_keep_messages == 100
 
 
 def test_overrides():
