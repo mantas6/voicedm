@@ -380,6 +380,17 @@
                   it downloads its model. A change applies from the next call.</small>
               </div>
             </div>
+            <label class="wide check">
+              <input id="noise-filter" type="checkbox" aria-describedby="noise-filter-hint">
+              <span>Noise suppression
+                <small id="noise-filter-hint">Cleans the sound on the server before it is
+                  listened to. Voices and announcements around you then cut in far less
+                  often, and with Whisper an engine's noise costs fewer words. But it
+                  changes your own voice too, so more of your words are misheard, also in a
+                  quiet place: leave it off unless other voices keep interrupting the bot.
+                  Switches at once, also during a call.</small>
+              </span>
+            </label>
             <div class="wide size-field">
               <label for="vad-stop">Pause that ends what you said</label>
               <div class="size-row">

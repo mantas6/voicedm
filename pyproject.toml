@@ -10,7 +10,7 @@ dependencies = [
     "fastapi>=0.115",
     "httpx>=0.27",
     "onnx-asr[cpu,hub]>=0.12",
-    "pipecat-ai[ollama,silero,webrtc,whisper]>=1.16",
+    "pipecat-ai[ollama,rnnoise,silero,webrtc,whisper]>=1.16",
     "uvicorn[standard]>=0.30",
 ]
 

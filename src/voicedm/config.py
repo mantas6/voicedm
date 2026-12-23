@@ -43,6 +43,11 @@ PARAKEET = "parakeet"
 STT_ENGINES = (WHISPER, PARAKEET)
 DEFAULT_STT_ENGINE = WHISPER
 
+# Whether a session's calls take noise out of the caller's audio on the server
+# (``noise_filter``; RNNoise, see ``noise``) before speech is detected and recognised,
+# and the setting of the first session; later sessions copy theirs.
+DEFAULT_NOISE_FILTER = False
+
 # How long (seconds) the user may say nothing after the bot has spoken before the
 # model is told so (see ``silence``); 0 is off, the default. Later sessions copy
 # theirs.
@@ -204,6 +209,12 @@ class Config:
         if self.parakeet is None or importlib.util.find_spec("onnx_asr") is None:
             return (WHISPER,)
         return STT_ENGINES
+
+    @property
+    def noise_filter(self) -> bool:
+        """Whether this server can take noise out of the caller's audio: whether
+        RNNoise's library is installed."""
+        return importlib.util.find_spec("pyrnnoise") is not None
 
     @property
     def ollama_servers(self) -> dict[str, str]:

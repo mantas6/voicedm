@@ -23,7 +23,8 @@ def test_fresh_database_gets_the_schema(tmp_path):
     assert columns == {
         "id", "created_at", "updated_at", "model", "ollama_server", "voice",
         "system_prompt", "summary", "summary_upto", "expressions", "context_size",
-        "prompt_id", "keep_alive", "vad_stop_ms", "stt_engine", "silence_timeout",
+        "prompt_id", "keep_alive", "vad_stop_ms", "stt_engine", "noise_filter",
+        "silence_timeout",
         "reasoning", "sound_tags", "sound_tag_prompt", "silence_message",
         "compaction", "compaction_keep", "compaction_prompt", "name",
     }  # fmt: skip

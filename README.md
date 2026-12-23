@@ -78,6 +78,16 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   default): how long you must be quiet before your speech is transcribed. When
   background voices or a distant microphone cause misheard words, 0.6 to 0.8 seconds
   helps; the bot then starts answering later by the time added.
+- Each session can have the server clean the sound from the microphone before speech
+  is detected and recognised (Settings, Listening, "Noise suppression"; off by
+  default), with [RNNoise](https://github.com/xiph/rnnoise). Voices and announcements
+  nearby then cut in on the bot far less often, but it changes your own voice too and
+  more of your words are misheard, also in quiet: on synthetic test speech Parakeet got
+  9% of the words wrong with it against 4% without, Whisper 15% against 11%. Only an
+  engine's noise went better, and only with Whisper. It costs the server about 8% of a
+  CPU core during a call and adds about 30 ms before speech is heard. It switches at
+  once, also during a call. Where the `pyrnnoise` library is missing, the setting shows
+  as not available.
 - Each session picks its speech recognition in Settings: Whisper (the default) or
   NVIDIA's [Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2),
   run on the CPU through [onnx-asr](https://github.com/istupakov/onnx-asr). Parakeet

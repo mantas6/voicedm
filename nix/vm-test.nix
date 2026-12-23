@@ -102,6 +102,8 @@ pkgs.testers.runNixOSTest {
             "naming": None,
             # Parakeet is offered (as by default), though nothing of it is loaded yet.
             "stt_engines": ["whisper", "parakeet"],
+            # RNNoise is installed with the package.
+            "noise_filter": True,
         }, health
 
     with subtest("models of every server and voices come through the proxy"):
@@ -192,6 +194,11 @@ pkgs.testers.runNixOSTest {
         server.fail("ls -d /var/lib/voicedm/models/*parakeet*")
         server.fail("journalctl -u voicedm | grep -i parakeet")
 
+    with subtest("noise suppression is turned on (off by default)"):
+        assert created["noise_filter"] is False, created
+        cleaned = send("PATCH", f"/api/sessions/{created['id']}", {"noise_filter": True})
+        assert cleaned["noise_filter"] is True, cleaned
+
     with subtest("a silence timer is picked, with the session's own message"):
         assert created["silence_timeout"] == 0, created
         timed = send("PATCH", f"/api/sessions/{created['id']}", {"silence_timeout": 15})
@@ -281,6 +288,11 @@ pkgs.testers.runNixOSTest {
         # The call ran with the session's speech pause.
         server.succeed("journalctl -u voicedm | grep -q 'speech pause 800 ms'")
         server.succeed("journalctl -u voicedm | grep -q 'speech recognition whisper'")
+        # RNNoise cleaned the audio in the hardened service, and the question was
+        # still understood (above).
+        server.succeed("journalctl -u voicedm | grep -q 'noise suppression on'")
+        server.succeed("journalctl -u voicedm | grep -q 'RNNoise filter enabling resampling'")
+        server.fail("journalctl -u voicedm | grep -q 'Failed to initialize RNNoise'")
         server.succeed("journalctl -u voicedm | grep -q 'reasoning on'")
         server.succeed("journalctl -u voicedm | grep -q 'sound tags on'")
         # The fake servers refuse models they do not have, so the answer came from

@@ -48,6 +48,7 @@ from voicedm.config import (
     DEFAULT_COMPACTION_PROMPT,
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_KEEP_ALIVE,
+    DEFAULT_NOISE_FILTER,
     DEFAULT_REASONING,
     DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_STT_ENGINE,
@@ -571,6 +572,10 @@ class SessionPatch(BaseModel):
     # The speech recogniser of the session's calls, one of ``STT_ENGINES`` that this
     # server runs; a change applies from the next call.
     stt_engine: SttEngine = Field(default=None)
+    # Whether the session's calls take noise out of the caller's audio on the server
+    # (RNNoise), before speech is detected and recognised; also during a call. Only
+    # where the server has the library (``Config.noise_filter``).
+    noise_filter: StrictBool = Field(default=None)
     # Seconds the user may say nothing after a reply before the model is told so, 0
     # for never; one of ``SILENCE_TIMEOUTS``.
     silence_timeout: SilenceTimeout = Field(default=None)
@@ -722,7 +727,8 @@ def create_app(
     @app.get("/api/health")
     async def health(request: Request, chatterbox: bool = False) -> dict:
         """Liveness, whether Ollama answers, the running call, the session being
-        named after a call (``naming``), and the speech recognisers this server runs.
+        named after a call (``naming``), the speech recognisers this server runs, and
+        whether it can take noise out of the caller's audio (``noise_filter``).
 
         ``upstreams.ollama`` is true while at least one Ollama server answers;
         ``ollama_servers`` has each server's answer, by name. Whether Chatterbox
@@ -740,6 +746,7 @@ def create_app(
             "call": call,
             "naming": {"session_id": named} if named is not None else None,
             "stt_engines": list(config.stt_engines),
+            "noise_filter": config.noise_filter,
         }
 
     @app.get("/api/models")
@@ -803,7 +810,7 @@ def create_app(
         expressions, context_size, prompt_id = False, DEFAULT_CONTEXT_SIZE, None
         keep_alive, vad_stop_ms = DEFAULT_KEEP_ALIVE, DEFAULT_VAD_STOP_MS
         stt_engine, silence_timeout = DEFAULT_STT_ENGINE, DEFAULT_SILENCE_TIMEOUT
-        silence_message = None
+        silence_message, noise_filter = None, DEFAULT_NOISE_FILTER
         reasoning, sound_tags, sound_tag_text = DEFAULT_REASONING, False, None
         compaction = {
             "compaction": DEFAULT_COMPACTION,
@@ -817,7 +824,7 @@ def create_app(
             keep_alive, vad_stop_ms = source["keep_alive"], source["vad_stop_ms"]
             silence_timeout, reasoning = source["silence_timeout"], source["reasoning"]
             sound_tags, sound_tag_text = source["sound_tags"], source["sound_tag_prompt"]
-            silence_message = source["silence_message"]
+            silence_message, noise_filter = source["silence_message"], source["noise_filter"]
             compaction = {name: source[name] for name in compaction}
             # A recogniser this server no longer runs is not passed on.
             if source["stt_engine"] in config.stt_engines:
@@ -843,6 +850,7 @@ def create_app(
             keep_alive=keep_alive,
             vad_stop_ms=vad_stop_ms,
             stt_engine=stt_engine,
+            noise_filter=noise_filter,
             silence_timeout=silence_timeout,
             silence_message=silence_message,
             reasoning=reasoning,
@@ -862,7 +870,8 @@ def create_app(
     @app.patch("/api/sessions/{session_id}")
     async def patch_session(request: Request, session_id: int, body: SessionPatch) -> dict:
         """Change settings; a call running on the session picks them up from its next
-        turn, except the speech recogniser, which applies from the next call.
+        turn, except the speech recogniser, which applies from the next call, and noise
+        suppression, which switches at once.
 
         A model is checked on the server sent with it, or without one on all of them
         (and the server is then found when the model is used). A server sent alone
@@ -882,6 +891,10 @@ def create_app(
         if engine is not None and engine not in config.stt_engines:
             raise HTTPException(
                 status_code=422, detail=f"This server cannot run {engine.capitalize()}."
+            )
+        if changes.get("noise_filter") and not config.noise_filter:
+            raise HTTPException(
+                status_code=422, detail="This server cannot take noise out of your audio."
             )
         if "model" in changes and server is None:
             changes["ollama_server"] = None

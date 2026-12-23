@@ -6,6 +6,7 @@
   lib,
   callPackage,
   python313,
+  libsndfile,
   zlib,
   pyproject-nix,
   uv2nix,
@@ -21,6 +22,17 @@ let
     docopt = prev.docopt.overrideAttrs (old: {
       nativeBuildInputs =
         (old.nativeBuildInputs or [ ]) ++ final.resolveBuildSystem { setuptools = [ ]; };
+    });
+
+    # RNNoise (noise suppression) reads audio through audiolab, which imports
+    # soundfile. The lock's wheel of it carries no libsndfile and looks for one on
+    # the host; point it at the one from nixpkgs.
+    soundfile = prev.soundfile.overrideAttrs (old: {
+      postInstall = (old.postInstall or "") + ''
+        substituteInPlace $out/${python313.sitePackages}/soundfile.py \
+          --replace-fail "_explicit_libname = 'libsndfile.so'" \
+            "_explicit_libname = '${lib.getLib libsndfile}/lib/libsndfile.so'"
+      '';
     });
 
     voicedm = prev.voicedm.overrideAttrs (old: {

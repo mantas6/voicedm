@@ -220,7 +220,7 @@ SECTIONS = {
         "reset-photo-prompt",
     ],
     "voice": ["voice", "expressions", "sound-tags", "sound-tag-prompt", "reset-sound-tags"],
-    "listening": ["stt-engine", "vad-stop", "headset-mute"],
+    "listening": ["stt-engine", "noise-filter", "vad-stop", "headset-mute"],
     "silence": ["silence-timeout", "silence-message", "reset-silence-message"],
     "compaction": [
         "compact-now",
@@ -528,3 +528,29 @@ def test_a_photo_taken_while_the_bot_speaks_leaves_its_reply_going():
         script = c.get("/app.js").text
     assert "finishBotReply" not in function_body(script, "sendPhoto")
     assert "if (live.bot) finishBotReply(false);" in function_body(script, "addPhotoText")
+
+
+# -- noise suppression on the server (Listening) --
+
+
+def test_noise_suppression_shows_as_unavailable_where_the_server_has_none():
+    with client() as c:
+        page = c.get("/").text
+        script = c.get("/app.js").text
+    listening = page.split('<div id="panel-listening"', 1)[1].split('<div id="panel-', 1)[0]
+    assert 'id="noise-filter" type="checkbox"' in listening
+    render = function_body(script, "renderNoiseFilter")
+    # Offered as the health check says, and off and not to be ticked where it is not.
+    assert "state.health?.noise_filter" in render
+    assert "els.noiseFilter.disabled = !available" in render
+    assert "els.noiseFilter.checked = available && s.noise_filter" in render
+    # Rendered with the settings and again when the health check comes in.
+    assert "renderNoiseFilter(s)" in function_body(script, "renderSettings")
+    assert "renderNoiseFilter(state.session)" in script
+
+
+def test_noise_suppression_is_stored_and_said_to_apply_at_once():
+    with client() as c:
+        script = c.get("/app.js").text
+    assert "patchSession({ noise_filter: els.noiseFilter.checked })" in script
+    assert 'if ("noise_filter" in changes) when = "now";' in function_body(script, "patchSession")

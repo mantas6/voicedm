@@ -66,7 +66,7 @@ Speech-to-text runs inside the voicedm process.
 ### Pipeline (Pipecat)
 
 ```
-transport.input()
+transport.input()  (RNNoise on the incoming audio, if the session asks for it)
   → STT (faster-whisper, or Parakeet: the session's choice)
   → user context aggregator
   → LLM (Ollama)
@@ -448,7 +448,8 @@ change them at any time:
   at once; a new silence message is sent the next time the timer fires. A change to asking for sound tags, or to its instruction, goes to the LLM
   service as a new system instruction from the next turn (the TTS service cleans tags
   from the next sentence).
-  The speech recogniser is the exception: it applies from the next call.
+  The speech recogniser is the exception: it applies from the next call. Noise
+  suppression switches at once (a `FilterEnableFrame`, see Noise suppression).
 
 The model list comes from each Ollama server's `/api/tags` and the voice list from
 Chatterbox `/v1/audio/voices` (asked for when Settings is opened, see the voice server
@@ -536,6 +537,57 @@ got 40% (8% with a 0.8 s speech pause), at about the speed of `small.en`.
   `int8` got about a sixth more words wrong (15.3% against 12.9% at a 0.2 s pause,
   7.9% against 6.9% at 0.8 s) for about 10% less time per clip, so `fp32` is the
   default. Each loads in about 3 s once on disk.
+
+### Noise suppression
+
+Each session can have its calls take noise out of the caller's audio on the server
+(`noise_filter`, off by default, also for sessions from before the setting), before
+the VAD and the speech recogniser hear it. It is Pipecat's `RNNoiseFilter` as the
+input transport's `audio_in_filter`, through `pyrnnoise` (the `rnnoise` extra of
+`pipecat-ai`, a wheel that carries RNNoise as a library of its own; in the Nix
+package, `soundfile`, which it imports through `audiolab`, is pointed at nixpkgs'
+`libsndfile`). RNNoise reads 48 kHz in 10 ms frames, so the filter resamples the
+call's 16 kHz audio up and back down.
+
+- `noise.NoiseFilter` wraps it: it can start switched off, and a change during a call
+  is a `FilterEnableFrame`, which passes RTVI and the input transport hands to its
+  filter, from the next chunk of audio on. Switched off it passes the audio on
+  untouched. Every call has one where the library is installed, so the setting can
+  be turned on mid-call.
+- Without `pyrnnoise` (`importlib.util.find_spec`), the server still starts:
+  `/api/health` says `noise_filter: false`, the page shows the box off and not to be
+  ticked, `PATCH` refuses turning it on (422), and calls run without a filter.
+  Pipecat's filter module logs an error when imported without the library, so it is
+  imported only when a filter is made.
+
+Measured offline through the call's audio path (20 ms chunks → filter → Pipecat's
+Silero analyzer with the VAD controller's start/stop rules → the segmented
+recogniser's buffer, 1 s before speech, 0.5 s of silence after), on 48 sentences
+synthesised locally with flite and espeak-ng (Harvard sentences and assistant-style
+requests, five voices) at −26 LUFS, mixed with generated noise: wind (low-frequency
+buffeting in gusts), a diesel engine at idle, a two-stroke garden tool, hammer blows
+(peaks 6 dB above the speech), four talkers in a room, and a loudspeaker announcement
+with a long echo. Share of words wrong, filter off → on (Whisper `base.en`; Parakeet
+fp32):
+
+| | Whisper | Parakeet |
+|---|---|---|
+| clean | 11.0% → 15.1% | 3.9% → 8.8% |
+| wind, SNR 10 / 5 / 0 dB | 27.8 → 27.3 / 48.0 → 51.5 / 72.0 → 84.9% | 15.9 → 19.0 / 32.4 → 39.0 / 61.7 → 72.0% |
+| engine, 10 / 5 dB | 20.5 → 15.9 / 32.9 → 21.5% | 5.6 → 8.0 / 11.5 → 12.2% |
+| garden tool, 10 dB | 33.4 → 33.4% | 16.3 → 30.7% |
+| hammer blows | 14.6 → 18.0% | 5.4 → 10.7% |
+| other talkers, 10 dB | 29.3 → 57.3% | 21.2 → 56.6% |
+| announcement, 5 dB | 29.8 → 37.8% | 21.0 → 28.3% |
+
+The filter's artefacts cost words of clean speech with both recognisers, and it eats
+into the speech of the person when other voices are close in level. What it does well
+is keep other voices from starting a turn: with today's VAD settings, four talkers
+10 dB under the person started 3.3 turns a minute instead of 10.7, an announcement
+none instead of 8.7, and a voice 15 dB under the person (with reverb) 5 of 24
+utterances instead of all. It cost 77 ms of CPU per second of audio on a 12-thread
+laptop CPU (Silero: 7 ms), on the event loop, and delays the audio by about 27 ms. So
+it is off by default, offered for places where other voices keep cutting in.
 
 ### Speech without words
 
@@ -889,6 +941,7 @@ sessions (
   keep_alive    INTEGER NOT NULL DEFAULT 7200, -- seconds Ollama keeps it loaded; -1: no limit
   vad_stop_ms   INTEGER NOT NULL DEFAULT 200,  -- silence that ends a piece of speech (VAD)
   stt_engine    TEXT NOT NULL DEFAULT 'whisper', -- speech recogniser: whisper or parakeet
+  noise_filter  INTEGER NOT NULL DEFAULT 0, -- RNNoise on the caller's audio
   silence_timeout INTEGER NOT NULL DEFAULT 0, -- seconds of silence the model is told of; 0: off
   reasoning     TEXT NOT NULL DEFAULT 'default', -- Ollama's think: default (not sent), on, off
   sound_tags    INTEGER NOT NULL DEFAULT 0, -- ask the model for sound tags, clean them
@@ -1306,7 +1359,7 @@ are settings of each session; the budget follows each session's context size.
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
-| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules), `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) or `name` (at most 100 characters, whitespace tidied; null or empty clears it). Sessions come with `name` and `title` (the name, else the last message), `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default`; `compaction` (`separate` or `chat`), `compaction_keep` (-1, 0, 2, 4, 6, 8, 10, 16 or 20) and `compaction_prompt` (the rules of `sound_tag_prompt`), with `compaction_prompt_effective` and `compaction_prompt_default`, and `compacting` (a compaction asked for without a call runs on it) |
+| `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `context_size`, `keep_alive`, `vad_stop_ms`, `stt_engine` (from the next call), `noise_filter` (a boolean; at once), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules), `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) or `name` (at most 100 characters, whitespace tidied; null or empty clears it). Sessions come with `name` and `title` (the name, else the last message), `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default`; `compaction` (`separate` or `chat`), `compaction_keep` (-1, 0, 2, 4, 6, 8, 10, 16 or 20) and `compaction_prompt` (the rules of `sound_tag_prompt`), with `compaction_prompt_effective` and `compaction_prompt_default`, and `compacting` (a compaction asked for without a call runs on it) |
 | `GET` | `/api/prompts` | Saved prompts, by name: `[{"id", "name", "text", "created_at", "updated_at"}]` |
 | `POST` | `/api/prompts` | Save a prompt: `{"name": ..., "text": ...}`; 201 with the prompt, 409 if the name is taken |
 | `PATCH` | `/api/prompts/{id}` | Change a saved prompt's `name` and/or `text`; 409 if the name is taken |
@@ -1319,7 +1372,7 @@ are settings of each session; the budget follows each session's context size.
 | `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "reasoning", "max_bytes"}` (model and server null for none, prompt null for the built-in one; `keep_alives` the times that can be chosen) |
 | `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none), the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null), `keep_alive` (one of 0, 300, 1800, 7200, 28800 and -1, else 422) and `reasoning` (`default`, `on` or `off`, else 422) |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
-| `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, the running call (`call`), the session being named after a call (`naming`: `{"session_id": ...}` or null), and the speech recognisers offered (`stt_engines`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null) |
+| `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, the running call (`call`), the session being named after a call (`naming`: `{"session_id": ...}` or null), the speech recognisers offered (`stt_engines`) and whether noise suppression is (`noise_filter`); with `?chatterbox=true` also of Chatterbox (`upstreams.chatterbox`, else null) |
 
 Only one call runs at a time. A second offer while a call is active gets HTTP 409 with
 `{"detail": {"message": ..., "session_id": ..., "title": ...}}` (the title of the
@@ -1337,7 +1390,8 @@ is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is
 one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 400,
 600, 800 and 1000, a `silence_timeout` that is not one of 0, 15, 30, 60, 120 and 300,
 a `reasoning` that is not one of `default`, `on` and `off`,
-an `stt_engine` that the server does not offer, an `ollama_server` that is
+an `stt_engine` that the server does not offer, `noise_filter: true` on a server
+without RNNoise, an `ollama_server` that is
 not configured, and a model or voice that the server or Chatterbox does not list; a
 model sent without a server is looked for on all of them, and one sent alone moves the
 current model to that server; a service that cannot be asked right now does not block
@@ -1393,7 +1447,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   | Model | the model and its server ("Change"), context size, keep-alive, reasoning |
   | Photos | for every session: the photo model, how long it stays loaded, the photo prompt |
   | Voice | the voice, "voice actions as sounds", "ask the model for sound tags" with its instruction in a text field under it |
-  | Listening | speech recognition, the pause that ends what you said, "Headset button mutes the microphone" (a setting of the browser, not the session: see Headset button) |
+  | Listening | speech recognition, noise suppression (shown off and not to be ticked where the server has no RNNoise), the pause that ends what you said, "Headset button mutes the microphone" (a setting of the browser, not the session: see Headset button) |
   | Silence | "When you say nothing", and under it "Said to the model for you", the message a silence sends |
   | Compaction | the earlier conversation's compaction (see below) |
   | Sessions | for every session: "Name sessions by themselves" |
@@ -1424,7 +1478,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   its state where there is something worth showing: the saved prompt's name (else the
   first line of the prompt, or "None"), the model's short name and context size
   ("stub-model · 8k context"), the photo model or "None", the voice, the speech
-  recognition and pause ("Whisper · 0.2 s pause"), "Off" or "After 30 seconds" for
+  recognition and pause ("Whisper · 0.2 s pause", with "· noise filter" when noise
+  suppression is on), "Off" or "After 30 seconds" for
   the silence timer, how the summary is written ("Compacting…" while one runs),
   and whether sessions are named by themselves; nothing for Server memory, whose figures are read only while it is shown. A row
   opens its section in the whole sheet, with Back at the top left and the section's
@@ -1650,7 +1705,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   Safari 16.4; on iOS/iPadOS from a home-screen icon only since 18.4.
 
 The browser's echo cancellation and noise suppression are requested on the mic track,
-which is what makes barge-in work on a phone speaker.
+which is what makes barge-in work on a phone speaker. The server's own noise
+suppression (see Noise suppression) is a separate setting, after these.
 
 ### Headset button
 

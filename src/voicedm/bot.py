@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     ErrorFrame,
+    FilterEnableFrame,
     Frame,
     InputAudioRawFrame,
     LLMFullResponseEndFrame,
@@ -62,6 +63,7 @@ from voicedm.memory import (
     ollama_summariser,
 )
 from voicedm.naming import chat_end
+from voicedm.noise import NoiseFilter
 from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOption
 from voicedm.replies import context_aggregators, continued, resume_point
 from voicedm.silence import SilenceTimer, effective_silence_message
@@ -470,13 +472,16 @@ def settings_frames(changes: dict[str, Any]) -> list[Frame]:
     ``ollama_server`` (the Ollama server a newly picked model is on) goes ahead of the
     model, so no request pairs the new model with the old server. A new speech pause
     goes to the user aggregator's voice detection, which applies it as the frame
-    passes, so from the next piece of speech on. The system instruction is put
+    passes, so from the next piece of speech on. Noise suppression is switched in the
+    input transport, on the next chunk of audio. The system instruction is put
     together from the system prompt and the sound tag settings that come with it (the
     call sends all of them when one changes).
     """
     frames: list[Frame] = []
     if "vad_stop_ms" in changes:
         frames.append(VADParamsUpdateFrame(params=vad_params(changes["vad_stop_ms"])))
+    if "noise_filter" in changes:
+        frames.append(FilterEnableFrame(enable=changes["noise_filter"]))
     if changes.get("ollama_server"):
         frames.append(OllamaServerFrame(server=changes["ollama_server"]))
     llm: dict[str, Any] = {}
@@ -670,11 +675,18 @@ class Bot:
                 "Parakeet speech recognition is not available on this server, so this "
                 "call uses Whisper."
             )
+        # Noise taken out of the caller's audio before speech detection and recognition
+        # hear it, if the session asks for it; a change during the call switches it.
+        # None where the server has no RNNoise: the page shows the setting as
+        # unavailable then.
+        noise_filter = NoiseFilter(session["noise_filter"]) if config.noise_filter else None
+        noise = "unavailable" if noise_filter is None else "on" if noise_filter.enabled else "off"
         context = LLMContext(messages=build_context(session, history))
         logger.info(
             f"Call {pc_id} on session {call.session_id}: model {model} on {server}, context "
             f"{context_size}, kept loaded {keep_alive}s, reasoning {reasoning}, voice "
-            f"{voice}, speech pause {vad_stop_ms} ms, speech recognition {engine}, silence timer "
+            f"{voice}, speech pause {vad_stop_ms} ms, speech recognition {engine}, noise "
+            f"suppression {noise}, silence timer "
             f"{f'{silence_timeout}s' if silence_timeout else 'off'}, sound tags "
             f"{'on' if prompt['sound_tags'] else 'off'}, {len(history)} earlier "
             f"messages, {len(context.messages)} of them after the summary "
@@ -698,7 +710,9 @@ class Bot:
 
         transport = SmallWebRTCTransport(
             webrtc_connection=connection,
-            params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
+            params=TransportParams(
+                audio_in_enabled=True, audio_out_enabled=True, audio_in_filter=noise_filter
+            ),
         )
 
         def stt_fell_back(message: str) -> None:
@@ -919,6 +933,8 @@ class Bot:
             if "silence_message" in changes:
                 silence.message = effective_silence_message(changes["silence_message"])
             compaction.update(changes)
+            if noise_filter is None:
+                changes = {name: value for name, value in changes.items() if name != "noise_filter"}
             frames = settings_frames(changes)
             if frames:
                 await worker.queue_frames(frames)

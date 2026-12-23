@@ -34,6 +34,8 @@ const els = {
   vadStop: $("vad-stop"),
   sttEngine: $("stt-engine"),
   sttHint: $("stt-engine-hint"),
+  noiseFilter: $("noise-filter"),
+  noiseHint: $("noise-filter-hint"),
   silenceTimeout: $("silence-timeout"),
   unloadModels: $("unload-models"),
   nameSessions: $("name-sessions"),
@@ -323,6 +325,8 @@ const UPSTREAM_NAMES = {
 const STT_NAMES = { whisper: "Whisper (default)", parakeet: "Parakeet (better in noise)" };
 // The hint under the select as the page has it, for a server that offers Parakeet.
 const STT_HINT = els.sttHint.textContent;
+// The hint under noise suppression as the page has it, for a server that has it.
+const NOISE_HINT = els.noiseHint.textContent;
 
 function setCallState(name, text) {
   clearTimeout(state.listenTimer);
@@ -845,6 +849,7 @@ function renderSettings() {
   els.keepAlive.value = String(s.keep_alive);
   els.vadStop.value = String(s.vad_stop_ms);
   renderSttEngine(s);
+  renderNoiseFilter(s);
   els.silenceTimeout.value = String(s.silence_timeout);
   els.reasoning.value = s.reasoning;
   els.expressions.checked = s.expressions;
@@ -882,6 +887,18 @@ function renderSttEngine(s) {
   els.sttHint.textContent = engines.includes("parakeet")
     ? STT_HINT
     : "This server runs Whisper only (Parakeet is switched off or not installed).";
+}
+
+// Noise suppression, where the server has it (from the health check; taken to be
+// there until the check says otherwise). Elsewhere the box is off and cannot be
+// ticked, and says why; the session keeps its setting for a server that has it.
+function renderNoiseFilter(s) {
+  const available = state.health?.noise_filter ?? true;
+  els.noiseFilter.disabled = !available;
+  els.noiseFilter.checked = available && s.noise_filter;
+  els.noiseHint.textContent = available
+    ? NOISE_HINT
+    : "Not available on this server: its noise suppression library is not installed.";
 }
 
 // The text for the prompt field: what was typed and not stored yet, else the session's.
@@ -1212,6 +1229,7 @@ async function patchSession(changes) {
     if (!inCall()) state.session.messages = messages;
     let when = "from the next turn";
     if ("stt_engine" in changes) when = "from the next call";
+    if ("noise_filter" in changes) when = "now";
     if ("silence_timeout" in changes) when = "now";
     if ("silence_message" in changes) when = "the next time you say nothing";
     setSettingsNote(inCall() ? `Saved; applies ${when}.` : "Saved.");
@@ -1646,7 +1664,8 @@ function renderSectionStates() {
     lines.model = `${shortModel(shownModel(s).name)}${size ? ` · ${size} context` : ""}`;
     lines.voice = shortVoice(s.voice);
     const engine = s.stt_engine[0].toUpperCase() + s.stt_engine.slice(1);
-    lines.listening = `${engine} · ${s.vad_stop_ms / 1000} s pause`;
+    const noise = s.noise_filter && (state.health?.noise_filter ?? true);
+    lines.listening = `${engine} · ${s.vad_stop_ms / 1000} s pause${noise ? " · noise filter" : ""}`;
     lines.silence = s.silence_timeout ? `After ${duration(s.silence_timeout)}` : "Off";
     lines.compaction = compactBusy()
       ? "Compacting…"
@@ -3826,7 +3845,10 @@ async function refreshHealth() {
     if (back) loadModels();
   }
   renderAvailability();
-  if (state.session) renderSttEngine(state.session);
+  if (state.session) {
+    renderSttEngine(state.session);
+    renderNoiseFilter(state.session);
+  }
   if (h.call && !inCall()) loadSessions().catch(() => {});
   // The session of the call that ended here, while the server still ends the call
   // or names the session; once it is done, its name (if it got one) is shown.
@@ -3996,6 +4018,9 @@ els.vadStop.addEventListener("change", () =>
   patchSession({ vad_stop_ms: Number(els.vadStop.value) }),
 );
 els.sttEngine.addEventListener("change", () => patchSession({ stt_engine: els.sttEngine.value }));
+els.noiseFilter.addEventListener("change", () =>
+  patchSession({ noise_filter: els.noiseFilter.checked }),
+);
 els.silenceTimeout.addEventListener("change", () =>
   patchSession({ silence_timeout: Number(els.silenceTimeout.value) }),
 );

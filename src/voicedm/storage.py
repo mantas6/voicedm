@@ -20,6 +20,7 @@ from voicedm.config import (
     DEFAULT_COMPACTION_KEEP,
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_KEEP_ALIVE,
+    DEFAULT_NOISE_FILTER,
     DEFAULT_REASONING,
     DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_STT_ENGINE,
@@ -218,6 +219,11 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE photo_settings ADD COLUMN reasoning TEXT NOT NULL DEFAULT 'off';
     """,
+    # Whether the session's calls take noise out of the caller's audio on the server
+    # (see ``noise``). Off for older sessions, as they ran.
+    """
+    ALTER TABLE sessions ADD COLUMN noise_filter INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -230,6 +236,7 @@ SESSION_FIELDS = (
     "keep_alive",
     "vad_stop_ms",
     "stt_engine",
+    "noise_filter",
     "silence_timeout",
     "silence_message",
     "reasoning",
@@ -306,7 +313,7 @@ def session_from(row: sqlite3.Row) -> dict:
     session = dict(row)
     last = auto_title(session.pop("last_message") or "") or None
     title = session["name"] or last
-    flags = {name: bool(row[name]) for name in ("expressions", "sound_tags")}
+    flags = {name: bool(row[name]) for name in ("expressions", "sound_tags", "noise_filter")}
     return {**session, "title": title, **flags}
 
 
@@ -378,6 +385,7 @@ class Storage:
         keep_alive: int,
         vad_stop_ms: int,
         stt_engine: str,
+        noise_filter: bool,
         silence_timeout: int,
         silence_message: str | None,
         reasoning: str,
@@ -392,9 +400,10 @@ class Storage:
         cursor = self._conn.execute(
             "INSERT INTO sessions (created_at, updated_at, model, ollama_server, voice,"
             " system_prompt, expressions, context_size, keep_alive, vad_stop_ms,"
-            " stt_engine, silence_timeout, silence_message, reasoning, sound_tags,"
-            " sound_tag_prompt, prompt_id, compaction, compaction_keep, compaction_prompt)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " stt_engine, noise_filter, silence_timeout, silence_message, reasoning,"
+            " sound_tags, sound_tag_prompt, prompt_id, compaction, compaction_keep,"
+            " compaction_prompt)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 stamp,
                 stamp,
@@ -407,6 +416,7 @@ class Storage:
                 keep_alive,
                 vad_stop_ms,
                 stt_engine,
+                int(noise_filter),
                 silence_timeout,
                 silence_message,
                 reasoning,
@@ -474,6 +484,7 @@ class Storage:
         keep_alive: int = DEFAULT_KEEP_ALIVE,
         vad_stop_ms: int = DEFAULT_VAD_STOP_MS,
         stt_engine: str = DEFAULT_STT_ENGINE,
+        noise_filter: bool = DEFAULT_NOISE_FILTER,
         silence_timeout: int = DEFAULT_SILENCE_TIMEOUT,
         silence_message: str | None = None,
         reasoning: str = DEFAULT_REASONING,
@@ -495,6 +506,7 @@ class Storage:
             keep_alive,
             vad_stop_ms,
             stt_engine,
+            noise_filter,
             silence_timeout,
             silence_message,
             reasoning,
@@ -508,7 +520,8 @@ class Storage:
 
     async def update_session(self, session_id: int, **changes: Any) -> dict | None:
         """Change some of model, Ollama server, voice, system prompt, expressions,
-        context size, keep-alive time, speech pause, speech recogniser, silence timer
+        context size, keep-alive time, speech pause, speech recogniser, noise
+        suppression, silence timer
         (how long, and the text the model gets), reasoning, sound tags (whether, and
         the instruction), saved prompt id, compaction (how, how many messages it
         keeps, and the instruction in the chat) and name. None if no such session;

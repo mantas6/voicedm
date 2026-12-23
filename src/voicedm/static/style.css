@@ -499,6 +499,12 @@ body {
   cursor: pointer;
 }
 
+/* A setting the server cannot offer: shown, but plainly not to be ticked. */
+.settings-body .check:has(input:disabled) {
+  color: var(--muted);
+  cursor: default;
+}
+
 .check input {
   flex: none;
   width: 1.4rem;

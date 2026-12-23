@@ -42,6 +42,7 @@ def test_both_upstreams_up():
         "call": None,
         "naming": None,
         "stt_engines": ["whisper", "parakeet"],
+        "noise_filter": True,
     }
     assert sorted(seen) == ["http://ollama.test/api/tags", "http://tts.test/v1/audio/voices"]
 
@@ -71,6 +72,7 @@ def test_unreachable_upstreams_reported_down():
         "call": None,
         "naming": None,
         "stt_engines": ["whisper", "parakeet"],
+        "noise_filter": True,
     }
 
 
