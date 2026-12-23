@@ -604,6 +604,7 @@
         </header>
         <div id="camera-view" class="camera-view">
           <video id="camera-video" autoplay playsinline muted disablepictureinpicture></video>
+          <p id="continuous-state" class="continuous-state" hidden></p>
           <p id="camera-note" class="camera-note" role="status" hidden></p>
           <div id="camera-zoom" class="camera-zoom" hidden>
             <button id="zoom-out" type="button" class="zoom-step" aria-label="Zoom out">
@@ -625,7 +626,14 @@
           </div>
         </div>
         <footer class="camera-controls">
-          <span class="camera-side"></span>
+          <span class="camera-side">
+            <label class="camera-continuous"
+                   title="Take a photo by itself each time the bot has answered">
+              <input id="continuous-photos" type="checkbox" role="switch"
+                     aria-describedby="continuous-state">
+              <span>Continuous</span>
+            </label>
+          </span>
           <button id="take-photo" type="button" class="shutter" aria-label="Take the photo"
                   disabled></button>
           <span class="camera-side">
@@ -649,8 +657,9 @@
         </header>
         <div class="photo-dialog-body">
           <img id="photo-dialog-image" class="photo-dialog-image" alt="The photo" hidden>
-          <p id="photo-dialog-note" class="photo-dialog-note" hidden>The picture is kept only
-            while the page is open; this is what the photo model saw in it.</p>
+          <p id="photo-dialog-note" class="photo-dialog-note" hidden>The page keeps only the
+            last 20 pictures, and only while it is open; this is what the photo model saw
+            in it.</p>
           <p id="photo-dialog-text" class="photo-dialog-text"></p>
         </div>
       </div>

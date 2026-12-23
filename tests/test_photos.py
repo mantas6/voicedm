@@ -19,9 +19,11 @@ from loguru import logger
 from voicedm.app import create_app
 from voicedm.config import Config
 from voicedm.photos import (
+    CAMERA_INTRO,
     DEFAULT_PHOTO_PROMPT,
     MAX_PHOTO_BYTES,
     PHOTO_CONTEXT,
+    PHOTO_END,
     PHOTO_KEEP_ALIVE,
     PHOTO_KEEP_ALIVES,
     PHOTO_REASONING_TIMEOUT,
@@ -173,6 +175,23 @@ def test_the_description_is_wrapped_on_one_line_and_found_again():
     assert auto_title(wrapped) == "Photo: A sign (yellow) reads STOP."
 
 
+def test_a_photo_taken_by_itself_is_the_camera_s_view_now():
+    """In continuous mode the chat model is told the photo is what the camera shows
+    after its reply, which may be what it saw before; the same description gives the
+    same text, byte for byte, as the context and the model's cache rely on."""
+    wrapped = wrap("A sign reads STOP.", continuous=True)
+    assert wrapped == f"{CAMERA_INTRO}A sign reads STOP.{PHOTO_END}"
+    assert wrapped != wrap("A sign reads STOP.")
+    assert wrapped == wrap("A sign reads STOP.", continuous=True)
+    assert "taken by itself after your last reply" in CAMERA_INTRO
+    assert "it may show the same as before" in CAMERA_INTRO
+    assert "this description is not the user's words" in CAMERA_INTRO
+    # One line and no brackets of its own, so the page finds it again.
+    assert "\n" not in CAMERA_INTRO and "]" not in CAMERA_INTRO[1:]
+    assert shown(f"{wrapped} And this?") == "Photo: A sign reads STOP. And this?"
+    assert auto_title(wrapped) == "Photo: A sign reads STOP."
+
+
 def test_the_owner_s_prompt_is_stored_only_when_it_is_their_own():
     assert stored_photo_prompt(None) is None
     assert stored_photo_prompt("  ") is None
@@ -274,6 +293,25 @@ def test_a_photo_is_described_and_goes_to_the_call_as_a_photo(tmp_path, offer):
     # Another model than the call's: its own context size and a short keep-alive.
     assert request["options"] == {"num_ctx": PHOTO_CONTEXT, "num_predict": PHOTO_REPLY_TOKENS}
     assert request["keep_alive"] == PHOTO_KEEP_ALIVE
+
+
+def test_a_photo_taken_by_itself_goes_to_the_call_as_the_camera_s_view(tmp_path, offer):
+    bot, ollama = FakeBot(), FakeOllama([DESCRIPTION, DESCRIPTION])
+    with client_for(tmp_path, ollama, bot) as client:
+        sid = in_call(client, offer)
+        choose(client, "eyes:4b")
+        sent = client.post(
+            f"/api/sessions/{sid}/photos?continuous=true",
+            content=PICTURE,
+            headers={"content-type": "image/png"},
+        )
+        assert sent.status_code == 200 and sent.json() == {"description": DESCRIPTION}
+        assert send(client, sid).status_code == 200
+    assert bot.typed == [wrap(DESCRIPTION, continuous=True), wrap(DESCRIPTION)]
+    assert bot.kinds == [PHOTO, PHOTO]
+    # The photo model is asked the same either way.
+    first, second = ollama.chats
+    assert first["messages"] == second["messages"]
 
 
 def test_the_call_s_own_model_keeps_the_call_s_settings(tmp_path, offer):
@@ -592,5 +630,9 @@ async def test_photo_settings_and_messages_are_stored(tmp_path):
         (message,) = await store.messages(session["id"])
         assert message["kind"] == PHOTO
         assert (await store.get_session(session["id"]))["title"] == f"Photo: {DESCRIPTION}"
+        # One taken by itself in continuous mode is titled the same way.
+        other = await store.create_session("m", "v", "p")
+        await store.add_message(other["id"], "user", wrap(DESCRIPTION, continuous=True), kind=PHOTO)
+        assert (await store.get_session(other["id"]))["title"] == f"Photo: {DESCRIPTION}"
     finally:
         store.close()

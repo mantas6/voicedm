@@ -1091,11 +1091,12 @@ def create_app(
         return bytes(data)
 
     @app.post("/api/sessions/{session_id}/photos")
-    async def send_photo(request: Request, session_id: int) -> dict:
+    async def send_photo(request: Request, session_id: int, continuous: bool = False) -> dict:
         """A photo sent during a call (the body: a JPEG or PNG): the photo model
         describes it, and the call takes the description as the user's turn, as for
         a typed message, marked as a photo (see ``photos``). The description is
-        answered with.
+        answered with. ``continuous``: the page took it by itself after the bot's
+        reply, and the chat model is told so (``photos.CAMERA_INTRO``).
 
         A photo model that is the call's own model on its server keeps the call's
         context size and keep-alive time, so the model is not reloaded; another one
@@ -1141,7 +1142,8 @@ def create_app(
             )
         # A call that reconnected meanwhile is another one, on the same session.
         call = active_call(session_id)
-        if call is None or not await call.send_text(wrap(description), PHOTO):
+        text = wrap(description, continuous=continuous)
+        if call is None or not await call.send_text(text, PHOTO):
             raise HTTPException(
                 status_code=409, detail="The call ended before the photo was described."
             )

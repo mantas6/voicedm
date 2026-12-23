@@ -288,7 +288,7 @@ described, the silence timer waits (the user is waiting for it, not silent).
 - **Privacy:** the picture is held in memory for the one request, never stored, never
   logged (not even at debug level: the log has its size in KB and the time taken) and
   never put into the conversation; only the description is kept. The page keeps a
-  preview of each photo for as long as it is open.
+  preview of the last 20 photos for as long as it is open (see Continuous photos).
 
 **What each choice costs on the model server.** Ollama keeps a model loaded with one
 context size and its cache of what it has read last.
@@ -304,9 +304,12 @@ context size and its cache of what it has read last.
   chat model's room (Ollama would unload it sooner, but only once the chat model is
   asked for, and that reply waits).
 - **The chat model itself:** no second model, no reload: the request keeps the
-  session's own context size and keep-alive time, as a summary does. But it replaces
-  the model's cache of the conversation with the photo, so the next reply reads the
-  whole conversation again.
+  session's own context size and keep-alive time, as a summary does. On a server that
+  keeps one cache per model it replaces the model's cache of the conversation with the
+  photo, so the next reply reads the whole conversation again. An Ollama that answers
+  several requests at once keeps a cache for each, and there the conversation stays
+  read: on the test server, a conversation of about 3800 tokens took 0.3 s for its
+  next reply right after a photo, and 21 s read afresh.
 
 **How long the photo model stays loaded** after a description is a setting with it
 (`keep_alive` in `photo_settings`): unloaded right after the description (Ollama's
@@ -431,6 +434,79 @@ Chromium with a 1280 by 960 fake camera: at 2× the photo sent and kept was the
 390 pixels wide, as the view showed; the model then described the sign as a close-up.
 The camera's own zoom was checked against a track made to offer it (no fake camera
 does): the slider took its range and steps and the photo was the whole frame.
+
+### Continuous photos
+
+A switch in the camera view, Continuous, makes the page take a photo by itself each
+time the bot has finished a reply, with the view staying open, so the conversation
+goes photo, description, reply, next photo. It starts off each time the view opens:
+a mode that sends pictures by itself is one to choose each time, not to find on.
+
+- **When.** "Finished" is the page's own signal that the bot went quiet: the moment
+  the status goes back to Listening after a reply has been spoken to its end
+  (`scheduleListening`), or a turn that ended without one (speech without words that
+  cut off a reply with nothing to go on). A reply that ended while a photo was being
+  described (one to what the person said meanwhile) is not followed by a photo: the
+  reply to the photo is. So there is never a second photo while one is described, nor
+  one taken over the bot's reply. The first photo is taken when the switch goes on,
+  unless the bot is answering; then after that reply. The shutter still works: it
+  takes the photo now (when none is being described) in place of the next one, and the
+  one after comes after the reply to it.
+- **Speech goes on as in any call.** The person can talk over the bot and can speak
+  while a photo is described; their words and the description reach the chat in the
+  order they arrive, as two typed or spoken messages do. A reply to speech starts the
+  next photo when it ends, as any reply does.
+- **What the chat model is told.** Told each time that "the user sent a photo", a
+  small model described the same sign again every turn ("The picture is of a yellow
+  sign on a gray post that says the bridge is closed…"). A photo taken by itself is
+  wrapped instead as what the camera shows now, taken after the bot's last reply and
+  maybe the same as before, with "say what is new or changed, briefly; if nothing is,
+  say so in a few words or go on with the conversation" (`photos.CAMERA_INTRO`, sent
+  with `?continuous=true`); the model then said "Still the same sign.", and "Now
+  there is a bar chart showing apples sold." when the view changed. The first photo of
+  a run, and one taken with the shutter, go as photos the user sent: before them there
+  is nothing to compare. The wording is fixed, not a setting, so the context holds the
+  same bytes for the same description (`messages.context_text` stays null for them).
+- **Silence.** A remark after a silence is a reply too, and is followed by a photo:
+  the person asked for a photo after each reply, and is often quiet because the camera
+  is doing the showing. It rarely comes up: the silence timer waits while a photo is
+  being described, and the next photo starts within a second of each reply.
+- **Mute.** Photos go on while the microphone is muted, by the headset or on the
+  page: mute is about what the microphone hears, and someone who mutes while the camera
+  shows the way (in a noisy street, say) would not expect the pictures to stop.
+- **Pauses.** It waits while the call reconnects, while the page is out of sight (the
+  camera is off then, and opens again when the page is back), and while another dialog
+  covers the view, and takes the photo that came due once that is over. The page keeps
+  the screen on whenever it is in sight, call or not (see the wake lock), so nothing
+  more is asked for while the mode is on.
+- **Stops.** When the switch goes off, the view closes, the call ends (hanging up, or
+  a take-over from another tab or device, which closes the view), when a photo is not
+  described, and when the bot could not answer: the view then says "Continuous photos
+  stopped:" and why, and the failed photo keeps its reason in the transcript. It is
+  not tried again against a server that failed.
+- **What the view shows.** A red dot and what it is doing now over the top of the
+  picture: "Continuous · Taking a photo…", "Looking at the photo…", "Next photo after
+  the reply", or what it waits for. The switch names that line as its description for
+  a screen reader; the line itself is not read out at each change, as the transcript
+  already says each photo and reply.
+- **Memory.** Each photo becomes a compact item in the transcript, as any photo. The
+  page keeps the pictures of the last 20 (`KEPT_PICTURES`, a few megabytes); an older
+  one is let go (`URL.revokeObjectURL`), its item shows the camera sign, and its dialog
+  the description with the line that says so.
+
+Measured in headless Chromium with a fake camera (a sign, then shapes, then a chart)
+and a fake microphone asking "What colour is it?" every 90 s, the small model on the
+test server (without a graphics card) for both chat and photos, reasoning off, and the
+stub voice server: 22 photos in 3.5 minutes, 9.2 s a round (6 to 14 s), of which about
+5 s describing the photo and 1.5 to 2.5 s for the reply, before it is spoken (a real
+voice speaks for longer than the stub). Never more than one photo at once; the
+question, asked while a photo was being described, was answered between photos. With
+the same model for chat and photos, the conversation was not read again each round:
+that Ollama answers several requests at once and keeps a cache for each, so each reply
+read about 1 s of prompt whatever the length of the conversation (up to about 2400
+tokens). Read afresh, the same conversation at about 3800 tokens took 21 s; on a
+server that keeps one cache per model every round would pay that, growing with the
+conversation, so there a photo model other than the chat model is the better choice.
 
 ### Settings and mid-call changes
 
@@ -1431,7 +1507,7 @@ are settings of each session; the budget follows each session's context size.
 | `DELETE` | `/api/prompts/{id}` | Delete a saved prompt (204) |
 | `POST` | `/api/sessions/{id}/compact` | Compact now (see Memory): during a call 202 `{"state": "started"}`, and the call tells how it goes; without one 200 `{"state": "done", "summary", "summary_upto", "folded", "kept"}` once stored; 409 with a plain-words `detail` for too little to compact, one running already, the call still starting, or a call that started meanwhile; 502 when the model failed |
 | `POST` | `/api/sessions/{id}/messages` | A message typed during a call: `{"text": ...}` goes to the call running on the session as the user's turn (see Typed messages); 204, 409 if no call runs on it, 422 for text that is empty after trimming or over 2000 characters |
-| `POST` | `/api/sessions/{id}/photos` | A photo sent during a call (the body: a JPEG or PNG, at most 10 MB): the photo model describes it and the call takes the description as the user's turn (see Photos); `{"description": ...}`, 409 if no call runs on it or no photo model is chosen, 413, 415, 502 when it could not be described |
+| `POST` | `/api/sessions/{id}/photos` | A photo sent during a call (the body: a JPEG or PNG, at most 10 MB): the photo model describes it and the call takes the description as the user's turn (see Photos); `{"description": ...}`, 409 if no call runs on it or no photo model is chosen, 413, 415, 502 when it could not be described. `?continuous=true`: taken by itself in continuous mode, and wrapped as the camera's view now (see Continuous photos) |
 | `GET` | `/api/app-settings` | Settings of the app as a whole: `{"name_sessions": true or false}` |
 | `PATCH` | `/api/app-settings` | Change them: `name_sessions` (a boolean, else 422); turning it off stops a title being written |
 | `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "reasoning", "max_bytes"}` (model and server null for none, prompt null for the built-in one; `keep_alives` the times that can be chosen) |
@@ -1721,7 +1797,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   phone the sheet sits above the on-screen keyboard: the page lifts it by the part of
   the screen the visual viewport says is covered. Hanging up closes it.
 - Photo: a button beside Type, there only during a call, opens the camera view (see
-  The camera); there is no file picker. With no photo model chosen it says so in a
+  The camera), with zoom and, with Continuous switched on, a photo taken by itself
+  after each reply (see Continuous photos); there is no file picker. With no photo model chosen it says so in a
   notice whose link opens Settings at the choice. The shutter sends the photo; the
   transcript shows it as one small item, never the description itself: the picture's
   thumbnail while the page still has it (a camera sign otherwise, as after a reload),
@@ -1731,9 +1808,10 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   screen reader) that opens a dialog with the picture, larger, and the description
   (the description alone, not the sentence the call wraps it in). Close, Escape and a
   press beside the dialog close it, and the focus goes back to the item; on a phone it
-  is a sheet from the bottom that scrolls when the description is long. A stored photo
-  has no picture: the dialog then shows the description with a line saying the picture
-  is kept only while the page is open. A photo that could not be described stays an
+  is a sheet from the bottom that scrolls when the description is long. A stored photo,
+  or one older than the last 20, has no picture: the dialog then shows the
+  description with a line saying the page keeps only the last 20 pictures, and only
+  while it is open. A photo that could not be described stays an
   item that cannot be pressed, with "Not described:" and the reason under it in the
   transcript. A photo taken while the bot speaks leaves its reply going: the reply ends
   when the description arrives, as one the user talks over, and the photo comes after

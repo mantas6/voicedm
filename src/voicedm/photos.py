@@ -88,8 +88,24 @@ PHOTO_INTRO = (
     "[The user sent a photo. Another model looked at it and described it; this "
     "description is not the user's words: "
 )
+# A photo the page took by itself in continuous mode, after the bot's last reply:
+# the camera's view now, which may well be the same as the last one (the first of a
+# run goes as a photo the user sent). Told each time that the user sent a photo, a
+# small model described the same sign again every turn in a call ("The picture is of a
+# yellow sign on a gray post that says the bridge is closed…"); told this, it said
+# "Still the same sign." and, when the view changed, "Now there is a bar chart showing
+# apples sold." Fixed, as the context holds it word for word (``wrap``).
+CAMERA_INTRO = (
+    "[What the user's camera shows now, taken by itself after your last reply; it may "
+    "show the same as before. Another model looked at it and described it; this "
+    "description is not the user's words. Say what is new or changed, briefly; if "
+    "nothing is, say so in a few words or go on with the conversation: "
+)
 PHOTO_END = "]"
-_WRAPPED = re.compile(re.escape(PHOTO_INTRO) + r"([^\]]*)" + re.escape(PHOTO_END))
+_WRAPPED = re.compile(
+    "(?:" + re.escape(PHOTO_INTRO) + "|" + re.escape(CAMERA_INTRO) + r")([^\]]*)"
+    + re.escape(PHOTO_END)
+)  # fmt: skip
 
 # The kinds of picture taken, by how their bytes start: what every model server reads.
 _SIGNATURES = {b"\xff\xd8\xff": "image/jpeg", b"\x89PNG\r\n\x1a\n": "image/png"}
@@ -128,9 +144,13 @@ def tidy(description: str) -> str:
     return text.replace("[", "(").replace("]", ")")
 
 
-def wrap(description: str) -> str:
-    """The user's turn for a photo with ``description`` (tidied, see ``tidy``)."""
-    return f"{PHOTO_INTRO}{description}{PHOTO_END}"
+def wrap(description: str, *, continuous: bool = False) -> str:
+    """The user's turn for a photo with ``description`` (tidied, see ``tidy``): one
+    the user took, or with ``continuous`` one the page took by itself after a reply.
+    The same description gives the same text, byte for byte, as the context and the
+    model's cache of it rely on."""
+    intro = CAMERA_INTRO if continuous else PHOTO_INTRO
+    return f"{intro}{description}{PHOTO_END}"
 
 
 def shown(text: str) -> str:

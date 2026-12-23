@@ -173,7 +173,8 @@ camera in the page (zoom with two fingers or the − and + below the picture); t
 shutter sends the picture, a model that can see (chosen in Settings,
 under Photos, where you also choose whether it reasons first: Off, the fastest, by
 default) describes it, and the bot answers the description. The picture itself is
-never stored, and the camera is on only while that view is open. The first start downloads the Whisper model
+never stored, and the camera is on only while that view is open. With **Continuous**
+switched on in that view, it takes a photo by itself each time the bot has answered. The first start downloads the Whisper model
 into `VOICEDM_DATA_DIR`. Outside the dev shell, the binary wheels in uv's `.venv` need
 `libstdc++` and `zlib` on `LD_LIBRARY_PATH` (the Nix package below does not).
 

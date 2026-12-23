@@ -105,6 +105,8 @@ const els = {
   cameraVideo: $("camera-video"),
   cameraNote: $("camera-note"),
   cameraView: $("camera-view"),
+  continuousPhotos: $("continuous-photos"),
+  continuousState: $("continuous-state"),
   cameraZoom: $("camera-zoom"),
   zoomLevel: $("zoom-level"),
   zoomOut: $("zoom-out"),
@@ -253,6 +255,8 @@ const state = {
   recoveringMic: false, // a new microphone is being asked for (`recoverMic`)
   // Each photo's preview, by its description, for as long as the page is open.
   photoPreviews: new Map(),
+  // The object URLs of the pictures kept, oldest first (see `keepPicture`).
+  photoPictures: [],
 };
 
 // -- helpers --
@@ -363,6 +367,7 @@ function setCallState(name, text) {
   els.dot.dataset.state = name;
   renderStatus();
   renderMessageControls();
+  continuousTick();
 }
 
 // The status line; while upstreams warm up (which can take tens of seconds on a cold
@@ -1985,7 +1990,7 @@ function removeEmptyHint() {
 function addUserText(text) {
   const live = state.live;
   if (!live || !text.trim()) return;
-  if (text.includes(PHOTO_INTRO)) {
+  if (nextPhoto(text).at >= 0) {
     for (const part of photoParts(text)) {
       if (part.photo) addPhotoText(part.text);
       else addUserText(part.text);
@@ -2171,10 +2176,14 @@ function waitForIceGathering(peer) {
   });
 }
 
+// The bot has gone quiet after a reply: the call listens again, and in continuous
+// mode the next photo is due.
 function scheduleListening() {
   clearTimeout(state.listenTimer);
   state.listenTimer = setTimeout(() => {
-    if (!replyInProgress()) setCallState("listening");
+    if (replyInProgress()) return;
+    setCallState("listening");
+    replyEnded();
   }, LISTEN_DELAY_MS);
 }
 
@@ -2358,6 +2367,8 @@ function onAppMessage(call, data) {
       setNotice(`call-${data.service}`, "error", data.message);
       // A reply that failed leaves nothing to wait for.
       if (data.service === "llm" && state.callState === "thinking") setCallState("listening");
+      // Another photo would only ask the failing model again.
+      if (data.service === "llm") stopContinuous("the bot could not answer.");
       break;
     case "saved":
       showSaved(call);
@@ -2373,6 +2384,7 @@ function onAppMessage(call, data) {
         setCallState("listening");
         state.unheard = true;
         renderStatus();
+        replyEnded(); // the turn is over, a reply it cut off with it
       }
       break;
     case "silence":
@@ -3113,11 +3125,26 @@ function followKeyboard() {
 // models that see take in at once, and a few hundred kilobytes.
 const PHOTO_SIDE = 1568;
 const PHOTO_QUALITY = 0.85;
-// How the server wraps a description for the chat model (photos.PHOTO_INTRO): the
-// page finds it again in the transcript and in stored messages.
+// How the server wraps a description for the chat model (photos.PHOTO_INTRO, and
+// CAMERA_INTRO for a photo taken by itself in continuous mode): the page finds it
+// again in the transcript and in stored messages.
 const PHOTO_INTRO =
   "[The user sent a photo. Another model looked at it and described it; this description is not the user's words: ";
+const CAMERA_INTRO =
+  "[What the user's camera shows now, taken by itself after your last reply; it may show the same as before. Another model looked at it and described it; this description is not the user's words. Say what is new or changed, briefly; if nothing is, say so in a few words or go on with the conversation: ";
 const PHOTO_END = "]";
+const PHOTO_INTROS = [PHOTO_INTRO, CAMERA_INTRO];
+
+// Where the first photo in `text` from `from` on starts, and the length of its
+// wording: { at: -1 } for none.
+function nextPhoto(text, from = 0) {
+  let found = { at: -1, length: 0 };
+  for (const intro of PHOTO_INTROS) {
+    const at = text.indexOf(intro, from);
+    if (at >= 0 && (found.at < 0 || at < found.at)) found = { at, length: intro.length };
+  }
+  return found;
+}
 
 // The settings of the app as a whole (not of a session): whether sessions are named.
 async function loadAppSettings() {
@@ -3160,11 +3187,11 @@ function photoParts(text) {
   const parts = [];
   let rest = text;
   for (;;) {
-    const start = rest.indexOf(PHOTO_INTRO);
-    const end = start < 0 ? -1 : rest.indexOf(PHOTO_END, start + PHOTO_INTRO.length);
+    const { at: start, length } = nextPhoto(rest);
+    const end = start < 0 ? -1 : rest.indexOf(PHOTO_END, start + length);
     if (end < 0) break;
     if (rest.slice(0, start).trim()) parts.push({ photo: false, text: rest.slice(0, start).trim() });
-    parts.push({ photo: true, text: rest.slice(start + PHOTO_INTRO.length, end) });
+    parts.push({ photo: true, text: rest.slice(start + length, end) });
     rest = rest.slice(end + PHOTO_END.length);
   }
   if (rest.trim()) parts.push({ photo: false, text: rest.trim() });
@@ -3186,10 +3213,7 @@ function photoNode(description, preview = state.photoPreviews.get(description)) 
     image.alt = "";
     button.append(image);
   } else {
-    const sign = el("span", "photo-sign");
-    sign.setAttribute("aria-hidden", "true");
-    sign.innerHTML = PHOTO_SIGN;
-    button.append(sign);
+    button.append(photoSign());
   }
   const words = el("span", "photo-words");
   words.append(el("span", "photo-label", "Photo"), el("span", "photo-state"));
@@ -3199,6 +3223,34 @@ function photoNode(description, preview = state.photoPreviews.get(description)) 
   if (description === null) setPhotoState(item, "describing");
   else setPhotoState(item, "described", description);
   return item;
+}
+
+function photoSign() {
+  const sign = el("span", "photo-sign");
+  sign.setAttribute("aria-hidden", "true");
+  sign.innerHTML = PHOTO_SIGN;
+  return sign;
+}
+
+// The pictures kept for the photo dialog: the newest KEPT_PICTURES, a few megabytes
+// (a photo is a JPEG of some tens to a few hundred kilobytes), so a long run of
+// continuous photos does not fill the page's memory. An older one is let go, and its
+// item shows the camera sign, as after a reload.
+const KEPT_PICTURES = 20;
+
+function keepPicture(url) {
+  state.photoPictures.push(url);
+  while (state.photoPictures.length > KEPT_PICTURES) dropPicture(state.photoPictures.shift());
+}
+
+function dropPicture(url) {
+  for (const [description, kept] of state.photoPreviews) {
+    if (kept === url) state.photoPreviews.delete(description);
+  }
+  for (const image of els.transcript.querySelectorAll(".photo-thumb")) {
+    if (image.src === url) image.replaceWith(photoSign());
+  }
+  URL.revokeObjectURL(url);
 }
 
 // A camera, drawn as on the Photo button, for a photo whose picture the page has not.
@@ -3340,8 +3392,9 @@ function shownPart(video, zoom) {
 }
 
 // A photo taken in the camera view (a JPEG): the photo model describes it, and the
-// call takes the description as the user's turn.
-async function sendPhoto(blob) {
+// call takes the description as the user's turn; `continuous`: one the page took by
+// itself after a reply, which the chat model is told.
+async function sendPhoto(blob, { continuous = false } = {}) {
   if (!canType() || state.describing) {
     setNotice("photo", "error", "The photo was not sent: the call is not connected.");
     return;
@@ -3349,7 +3402,9 @@ async function sendPhoto(blob) {
   const call = state.call;
   state.describing = true;
   renderPhotoControls();
+  renderCamera();
   const preview = URL.createObjectURL(blob);
+  keepPicture(preview);
   const node = photoNode(null, preview);
   removeEmptyHint();
   // A reply being spoken goes on until the description reaches the call, which then
@@ -3358,7 +3413,8 @@ async function sendPhoto(blob) {
   els.transcript.append(node);
   scrollTranscript();
   try {
-    const response = await fetch(`/api/sessions/${call.sessionId}/photos`, {
+    const query = continuous ? "?continuous=true" : "";
+    const response = await fetch(`/api/sessions/${call.sessionId}/photos${query}`, {
       method: "POST",
       headers: { "Content-Type": "image/jpeg" },
       body: blob,
@@ -3376,9 +3432,14 @@ async function sendPhoto(blob) {
       showDescribed(node, data.description);
       node.dataset.sent = data.description;
     }
+    // The next photo is due once the bot has answered this one, whatever reply ended
+    // while it was being described.
+    if (state.camera?.continuous) state.camera.continuous.due = false;
   } catch (err) {
     setPhotoState(node, "failed", `Not described: ${err.message}`);
     if (els.transcript.lastElementChild === node) scrollTranscript();
+    // No second try against a server that failed.
+    stopContinuous(`the photo was not described. ${err.message}`);
     if (err.status === 409 && /No model is chosen/.test(err.message)) {
       state.photo = state.photo && { ...state.photo, model: null, server: null };
       pickPhoto();
@@ -3386,6 +3447,7 @@ async function sendPhoto(blob) {
   } finally {
     state.describing = false;
     renderPhotoControls();
+    renderCamera();
   }
 }
 
@@ -3450,8 +3512,11 @@ function openCamera() {
     devices: [],
     request: 0,
     zoom: null,
+    // Continuous mode while it is on (see `setContinuous`): { due, taking, seen }.
+    continuous: null,
   };
-  els.takePhoto.disabled = true;
+  els.continuousPhotos.checked = false;
+  renderCamera();
   els.switchCamera.hidden = true;
   els.cameraVideo.classList.remove("mirrored");
   showCameraNote(null);
@@ -3467,7 +3532,7 @@ function stopCamera(camera) {
   camera.stream = null;
   camera.zoom = null;
   els.cameraVideo.srcObject = null;
-  els.takePhoto.disabled = true;
+  renderCamera();
   renderZoom();
 }
 
@@ -3689,18 +3754,121 @@ function pinchUp(event) {
 
 // The shutter: the frame shown now goes to be described, and the view closes so the
 // transcript, where the photo is being looked at, is in sight. No second step: the
-// next photo is one more press away.
-async function takePhoto() {
+// next photo is one more press away. In continuous mode the view stays open, and the
+// photo taken now stands for the one that would have come next.
+function takePhoto() {
+  if (state.camera) shoot(state.camera);
+}
+
+// Take the frame shown now and send it: by the shutter, or by itself (`continuous`).
+async function shoot(camera, { continuous = false } = {}) {
   const video = els.cameraVideo;
-  if (!state.camera?.stream || !video.videoWidth) return;
-  const canvas = cameraFrame(video, digitalZoom(state.camera));
-  closeCamera();
+  if (!camera.stream || !video.videoWidth || state.describing || camera.continuous?.taking) return;
+  const canvas = cameraFrame(video, digitalZoom(camera));
+  const auto = camera.continuous;
+  // The first photo of a run goes as one the person took: there is nothing before it
+  // for the bot to compare it with.
+  const wording = continuous && Boolean(auto?.seen);
+  if (auto) {
+    auto.seen = true;
+    auto.due = false;
+    auto.taking = true;
+    showCameraNote(null);
+    renderCamera();
+  } else {
+    closeCamera();
+  }
   const blob = await new Promise((done) => canvas.toBlob(done, "image/jpeg", PHOTO_QUALITY));
+  if (auto) auto.taking = false;
   if (!blob) {
     setNotice("photo", "error", "The photo could not be made.");
+    stopContinuous("the photo could not be made.");
+    renderCamera();
     return;
   }
-  sendPhoto(blob);
+  sendPhoto(blob, { continuous: wording });
+}
+
+// -- continuous photos: one taken by itself each time the bot has answered --
+//
+// While the switch is on, the view stays open and takes a photo each time the bot has
+// finished a reply: spoken to its end, or cut off and the turn over (`replyEnded`,
+// from the page's own signal that the bot went quiet). The first is taken when the
+// switch goes on, unless the bot is answering then. Never two at once: a reply that
+// ends while a photo is described (one to what the person said meanwhile) is not
+// followed by another; the reply to the photo is. It waits while the call reconnects,
+// the page is out of sight (the camera is off then) or another dialog covers the view,
+// and stops when the switch goes off, the view closes, the call ends, a photo is not
+// described or the bot could not answer. The page keeps the screen on while it is in
+// sight, call or not (`keepScreenOn`), so nothing more is asked for here.
+
+function setContinuous(on) {
+  const camera = state.camera;
+  if (!camera) return;
+  camera.continuous = on ? { due: true, taking: false, seen: false } : null;
+  els.continuousPhotos.checked = on;
+  if (on) showCameraNote(null);
+  continuousTick();
+}
+
+function stopContinuous(why) {
+  if (!state.camera?.continuous) return;
+  setContinuous(false);
+  showCameraNote(`Continuous photos stopped: ${why}`);
+}
+
+// The bot has finished a reply, or the turn is over without one: the next photo is due.
+function replyEnded() {
+  const auto = state.camera?.continuous;
+  if (!auto) return;
+  auto.due = true;
+  continuousTick();
+}
+
+function otherDialogOpen() {
+  return [...document.querySelectorAll("dialog[open]")].some((d) => d !== els.cameraDialog);
+}
+
+// What a photo that is due waits for, if anything.
+function continuousWait() {
+  const camera = state.camera;
+  if (camera.continuous.taking || state.describing) return "describing";
+  if (!canType()) return "call";
+  if (["thinking", "speaking"].includes(state.callState) || replyInProgress()) return "reply";
+  if (otherDialogOpen()) return "covered";
+  if (document.hidden || !camera.stream || !els.cameraVideo.videoWidth) return "camera";
+  return null;
+}
+
+// Take the photo that is due, if nothing stands in the way.
+function continuousTick() {
+  const camera = state.camera;
+  const auto = camera?.continuous;
+  if (auto?.due && !continuousWait()) shoot(camera, { continuous: true });
+  renderCamera();
+}
+
+// What continuous mode is doing now, over the picture.
+const CONTINUOUS_STATES = {
+  taking: "Taking a photo…",
+  describing: "Looking at the photo…",
+  reply: "Next photo after the reply",
+  call: "Waiting for the call",
+  covered: "Paused under another window",
+  camera: "Waiting for the camera",
+};
+
+function renderCamera() {
+  const camera = state.camera;
+  const auto = camera?.continuous;
+  els.takePhoto.disabled =
+    !camera?.stream || !els.cameraVideo.videoWidth || state.describing || Boolean(auto?.taking);
+  els.cameraDialog.classList.toggle("continuous", Boolean(auto));
+  els.continuousState.hidden = !auto;
+  if (!auto) return;
+  let now = auto.taking ? "taking" : state.describing ? "describing" : "reply";
+  if (auto.due && now === "reply") now = continuousWait() ?? "taking";
+  els.continuousState.textContent = `Continuous · ${CONTINUOUS_STATES[now]}`;
 }
 
 // Close the view and let the camera go: Cancel, Escape, a photo taken, the call's end
@@ -3708,6 +3876,7 @@ async function takePhoto() {
 function closeCamera() {
   const camera = state.camera;
   state.camera = null;
+  els.continuousPhotos.checked = false; // continuous mode ends with the view
   if (camera) stopCamera(camera);
   if (els.cameraDialog.open) els.cameraDialog.close();
   if (camera) micAfterCamera();
@@ -3840,7 +4009,7 @@ function photoHint(photo) {
     return "On another server than this session's model, so describing a photo does not touch the chat model's memory.";
   }
   if (s.model === photo.model) {
-    return "The chat model itself: describing a photo replaces what it has read of the conversation, so the next reply reads it all again.";
+    return "The chat model itself: on a server that keeps one conversation per model, describing a photo replaces what it has read of the conversation, so the next reply reads it all again.";
   }
   return "On the same server as this session's model: both must fit in its memory, or describing a photo pushes the chat model out, and the next reply waits for it to load and read the conversation again.";
 }
@@ -4227,14 +4396,18 @@ for (const type of ["pointerup", "pointercancel", "pointerleave"]) {
   els.cameraView.addEventListener(type, pinchUp);
 }
 els.cameraVideo.addEventListener("loadedmetadata", () => {
-  els.takePhoto.disabled = !state.camera?.stream;
   if (state.camera) fitDigitalZoom(state.camera, els.cameraVideo);
+  renderCamera();
+  continuousTick(); // a photo that came due while the camera was off
 });
 // A phone turned sideways gives frames of another shape.
 els.cameraVideo.addEventListener("resize", () => {
   if (state.camera) fitDigitalZoom(state.camera, els.cameraVideo);
 });
 els.switchCamera.addEventListener("click", switchCamera);
+els.continuousPhotos.addEventListener("change", () => setContinuous(els.continuousPhotos.checked));
+// A dialog over the camera view closed: a photo waiting for it can be taken.
+document.addEventListener("close", () => continuousTick(), true);
 els.closeCamera.addEventListener("click", closeCamera);
 els.cameraDialog.addEventListener("close", closeCamera);
 document.addEventListener("visibilitychange", cameraVisibility);

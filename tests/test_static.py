@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from voicedm import app as app_module
 from voicedm.config import REASONINGS, VAD_LEVELS, Config
-from voicedm.photos import PHOTO_END, PHOTO_INTRO, PHOTO_KEEP_ALIVES
+from voicedm.photos import CAMERA_INTRO, PHOTO_END, PHOTO_INTRO, PHOTO_KEEP_ALIVES
 
 CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_url="http://tts.test")
 
@@ -134,7 +134,10 @@ def test_the_page_finds_photos_by_the_server_s_wording():
     by the wording the chat model gets (``photos.PHOTO_INTRO``)."""
     script = (Path(__file__).parent.parent / "src/voicedm/static/app.js").read_text()
     assert f"const PHOTO_INTRO =\n  {json.dumps(PHOTO_INTRO)};" in script
+    assert f"const CAMERA_INTRO =\n  {json.dumps(CAMERA_INTRO)};" in script
     assert f"const PHOTO_END = {json.dumps(PHOTO_END)};" in script
+    assert "const PHOTO_INTROS = [PHOTO_INTRO, CAMERA_INTRO];" in script
+    assert "nextPhoto(rest)" in function_body(script, "photoParts")
 
 
 def test_the_take_over_dialog_answers_while_the_press_is_handled():
@@ -394,11 +397,13 @@ def test_the_camera_is_on_only_while_the_view_is_open_and_in_sight():
     stop = function_body(script, "stopCamera")
     assert "track.stop()" in stop and "srcObject = null" in stop
     assert "stopCamera(camera)" in function_body(script, "closeCamera")
-    # Taking the photo lets the camera go before the picture is sent.
-    take = function_body(script, "takePhoto")
+    # Taking the photo lets the camera go before the picture is sent (but not in
+    # continuous mode, where the view stays open).
+    take = function_body(script, "shoot")
     assert (
         take.index("cameraFrame(video, ") < take.index("closeCamera()") < take.index("sendPhoto(")
     )
+    assert "if (state.camera) shoot(state.camera);" in function_body(script, "takePhoto")
     assert "closeCamera();" in function_body(script, "endCall")
     visibility = function_body(script, "cameraVisibility")
     assert "document.hidden" in visibility and "stopCamera(camera)" in visibility
@@ -450,7 +455,7 @@ def test_the_camera_zooms_itself_where_it_can_else_the_photo_is_cut_to_the_view(
     assert "transform: scale(var(--zoom, 1))" in style
     frame = function_body(script, "cameraFrame")
     assert frame.index("shownPart(video, zoom)") < frame.index("PHOTO_SIDE")
-    assert "cameraFrame(video, digitalZoom(state.camera))" in function_body(script, "takePhoto")
+    assert "cameraFrame(video, digitalZoom(camera))" in function_body(script, "shoot")
     assert "if (zoom <= 1) return { x: 0, y: 0, width, height };" in function_body(
         script, "shownPart"
     )
@@ -460,6 +465,86 @@ def test_the_camera_zooms_itself_where_it_can_else_the_photo_is_cut_to_the_view(
     # It starts over with each camera: when the view opens and on a switch.
     assert "camera.zoom = null;" in function_body(script, "stopCamera")
     assert "camera.zoom = cameraZoom(track);" in function_body(script, "startCamera")
+
+
+# -- continuous photos: one taken by itself each time the bot has answered
+
+
+def test_continuous_mode_is_a_switch_in_the_camera_view_that_starts_off():
+    with client() as c:
+        page = c.get("/").text
+        script = c.get("/app.js").text
+    dialog = page.split('<dialog id="camera-dialog"', 1)[1].split("</dialog>", 1)[0]
+    switch = dialog.split('<input id="continuous-photos"', 1)[1].split(">", 1)[0]
+    assert 'type="checkbox"' in switch and 'role="switch"' in switch
+    assert "checked" not in switch.replace('role="switch"', "")
+    assert 'aria-describedby="continuous-state"' in switch
+    assert '<p id="continuous-state"' in dialog
+    opened = function_body(script, "openCamera")
+    assert "continuous: null," in opened and "els.continuousPhotos.checked = false;" in opened
+    assert "els.continuousPhotos.checked = false;" in function_body(script, "closeCamera")
+    # It says what it does now.
+    render = function_body(script, "renderCamera")
+    assert "els.continuousState.textContent = `Continuous · ${CONTINUOUS_STATES[now]}`" in render
+
+
+def test_continuous_mode_takes_the_next_photo_when_a_reply_has_ended():
+    with client() as c:
+        script = c.get("/app.js").text
+    # The page's signal that the bot went quiet after a reply, and a turn that ended
+    # without one (speech without words, with no reply to go on).
+    listening = function_body(script, "scheduleListening")
+    assert listening.index('setCallState("listening")') < listening.index("replyEnded()")
+    unheard = script.split('case "unheard":', 1)[1].split("break;\n    case", 1)[0]
+    assert "replyEnded();" in unheard.split("} else {", 1)[1]
+    assert "auto.due = true;" in function_body(script, "replyEnded")
+    # Never two photos at once, never over the bot's reply, and not while the call
+    # reconnects, the camera is off or another dialog covers the view.
+    wait = function_body(script, "continuousWait")
+    for part in (
+        "state.describing",
+        "!canType()",
+        '["thinking", "speaking"].includes(state.callState) || replyInProgress()',
+        "otherDialogOpen()",
+        "document.hidden || !camera.stream",
+    ):
+        assert part in wait, part
+    tick = function_body(script, "continuousTick")
+    assert "if (auto?.due && !continuousWait()) shoot(camera, { continuous: true });" in tick
+    # A reply that ended while a photo was described does not make another one due.
+    sent = function_body(script, "sendPhoto")
+    assert "state.camera.continuous.due = false" in sent
+    assert "`/api/sessions/${call.sessionId}/photos${query}`" in sent
+    # The first photo of a run goes as one the person took.
+    assert "const wording = continuous && Boolean(auto?.seen);" in function_body(script, "shoot")
+
+
+def test_continuous_mode_stops_rather_than_trying_again():
+    with client() as c:
+        script = c.get("/app.js").text
+    sent = function_body(script, "sendPhoto")
+    catch = sent.split("} catch (err) {", 1)[1]
+    assert "stopContinuous(`the photo was not described. ${err.message}`)" in catch
+    error = script.split('case "error":\n      setNotice(`call-${data.service}`', 1)[1]
+    error = error.split("break;", 1)[0]
+    assert 'if (data.service === "llm") stopContinuous("the bot could not answer.");' in error
+    assert "showCameraNote(`Continuous photos stopped: ${why}`)" in function_body(
+        script, "stopContinuous"
+    )
+
+
+def test_the_pictures_kept_for_the_dialog_are_bounded():
+    with client() as c:
+        page = c.get("/").text
+        script = c.get("/app.js").text
+    kept = int(re.search(r"const KEPT_PICTURES = (\d+);", script).group(1))
+    note = page.split('<p id="photo-dialog-note"', 1)[1].split("</p>", 1)[0]
+    assert f"last {kept} pictures" in " ".join(note.split())
+    assert "keepPicture(preview);" in function_body(script, "sendPhoto")
+    keep = function_body(script, "keepPicture")
+    assert "while (state.photoPictures.length > KEPT_PICTURES)" in keep
+    drop = function_body(script, "dropPicture")
+    assert "URL.revokeObjectURL(url)" in drop and "image.replaceWith(photoSign())" in drop
 
 
 def test_the_photo_model_keep_alive_is_offered_as_the_server_takes_it():
