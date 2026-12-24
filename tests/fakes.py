@@ -16,6 +16,7 @@ class FakeBot:
         self.settings_changes: list[dict[str, str]] = []
         self.typed: list[str] = []  # messages typed during its calls
         self.kinds: list[str | None] = []  # the kind of each (a photo's description)
+        self.shown: list[str | None] = []  # the text shown and stored for each, if given
         self.ended: list[tuple[str, str | None, bool]] = []
         self.fail = fail  # raised when a call starts, as a broken pipeline would
         self.crash = asyncio.Event()  # set to make the running call fail
@@ -62,9 +63,10 @@ class FakeBot:
             if self.ending is not None:
                 asyncio.get_running_loop().call_later(self.ending, done.set)
 
-        async def typed(text: str, kind: str | None = None) -> None:
+        async def typed(text: str, kind: str | None = None, shown: str | None = None) -> None:
             self.typed.append(text)
             self.kinds.append(kind)
+            self.shown.append(shown)
 
         async def compact() -> str | None:
             self.compacted += 1

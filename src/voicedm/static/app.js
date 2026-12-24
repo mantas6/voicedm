@@ -129,6 +129,14 @@ const els = {
   photoPrompt: $("photo-prompt"),
   resetPhotoPrompt: $("reset-photo-prompt"),
   photoPromptState: $("photo-prompt-state"),
+  photoWordingField: $("photo-wording-field"),
+  photoWording: $("photo-wording"),
+  resetPhotoWording: $("reset-photo-wording"),
+  photoWordingState: $("photo-wording-state"),
+  cameraWordingField: $("camera-wording-field"),
+  cameraWording: $("camera-wording"),
+  resetCameraWording: $("reset-camera-wording"),
+  cameraWordingState: $("camera-wording-state"),
   takeOverDialog: $("take-over-dialog"),
   takeOverText: $("take-over-text"),
   cancelTakeOver: $("cancel-take-over"),
@@ -253,8 +261,6 @@ const state = {
   // The photo settings of the app: { model, server, prompt, prompt_effective,
   // prompt_default, max_bytes }; null until loaded.
   photo: null,
-  photoDraft: null, // the photo prompt typed and not stored yet
-  photoSaving: null, // the photo prompt being sent
   describing: false, // a photo is on its way to be described
   // The camera view while it is open: { stream (null while the camera is off),
   // facing ("user", "environment" or null), deviceId, devices (the cameras' ids),
@@ -1779,7 +1785,7 @@ function leaveSection(name) {
   if (name === "prompt") savePrompt();
   if (name === "voice") soundTagText.save();
   if (name === "silence") silenceText.save();
-  if (name === "photos") savePhotoPrompt();
+  if (name === "photos") savePhotoTexts();
   if (name === "compaction") compactionText.save();
 }
 
@@ -2087,17 +2093,34 @@ function scrollTranscript() {
 // server reports each sentence spoken. An interrupted reply keeps the spoken part.
 
 function newLive() {
-  // `cut`: the last reply, if it was interrupted, which can still go on.
-  return { user: null, bot: null, cut: null };
+  // `cut`: the last reply, if it was interrupted, which can still go on. `shownAs`:
+  // text on its way as the user's turn, to show as something else where it comes
+  // (a photo in the owner's wording, shown as in the built-in one): [{ text, shown }].
+  return { user: null, bot: null, cut: null, shownAs: [] };
 }
 
 function removeEmptyHint() {
   els.transcript.querySelector(".empty")?.remove();
 }
 
+// `text` with the text the server said is on its way shown as it said, each once and
+// in order: the server stores it so (see TurnRecorder.expect).
+function shownText(text) {
+  const live = state.live;
+  let shown = text.replace(/\s+/g, " ");
+  for (const entry of [...live.shownAs]) {
+    const at = entry.text ? shown.indexOf(entry.text) : -1;
+    if (at < 0) continue;
+    shown = shown.slice(0, at) + entry.shown + shown.slice(at + entry.text.length);
+    live.shownAs.splice(live.shownAs.indexOf(entry), 1);
+  }
+  return shown;
+}
+
 function addUserText(text) {
   const live = state.live;
   if (!live || !text.trim()) return;
+  text = shownText(text);
   if (nextPhoto(text).at >= 0) {
     for (const part of photoParts(text)) {
       if (part.photo) addPhotoText(part.text);
@@ -2480,6 +2503,13 @@ function onAppMessage(call, data) {
       break;
     case "saved":
       showSaved(call);
+      break;
+    case "shown-as":
+      // A photo in the owner's wording is on its way: shown as in the built-in one.
+      state.live?.shownAs.push({
+        text: String(data.text ?? "").replace(/\s+/g, " ").trim(),
+        shown: String(data.shown ?? "").replace(/\s+/g, " ").trim(),
+      });
       break;
     case "unheard":
       // The user's speech gave no words, so the model is asked nothing. A reply it
@@ -3233,9 +3263,10 @@ function followKeyboard() {
 // models that see take in at once, and a few hundred kilobytes.
 const PHOTO_SIDE = 1568;
 const PHOTO_QUALITY = 0.85;
-// How the server wraps a description for the chat model (photos.PHOTO_INTRO, and
-// CAMERA_INTRO for a photo taken by itself in continuous mode): the page finds it
-// again in the transcript and in stored messages.
+// How the server marks a description in a stored message (photos.PHOTO_INTRO, and
+// CAMERA_INTRO for a photo taken by itself in continuous mode), whatever wording the
+// chat model got it in: the page finds it again by them in stored messages, and in
+// the transcript once a photo in the owner's wording is shown so (`shownText`).
 const PHOTO_INTRO =
   "[The user sent a photo. Another model looked at it and described it; this description is not the user's words: ";
 const CAMERA_INTRO =
@@ -4097,10 +4128,7 @@ function renderPhotoSettings() {
   els.photoKeepAliveField.classList.toggle("inactive", !photo.model);
   els.photoReasoning.value = photo.reasoning;
   els.photoReasoningField.classList.toggle("inactive", !photo.model);
-  if (document.activeElement !== els.photoPrompt) {
-    els.photoPrompt.value = state.photoDraft ?? photo.prompt_effective;
-  }
-  renderPhotoPromptState();
+  for (const text of PHOTO_TEXTS) text.show(photo);
   renderSectionStates();
 }
 
@@ -4130,14 +4158,6 @@ function photoKeepAliveHint(photo) {
     return `${trade} Not with this session: its photo model is its own model, which stays loaded as “Keep the model loaded” in Model says.`;
   }
   return trade;
-}
-
-function renderPhotoPromptState() {
-  const photo = state.photo;
-  const own = els.photoPrompt.value.trim() !== photo.prompt_default;
-  els.resetPhotoPrompt.disabled = !own;
-  els.photoPromptState.textContent = own ? "Your own text." : "The default text.";
-  els.photoPromptField.classList.toggle("inactive", !photo.model);
 }
 
 async function patchPhotoSettings(changes) {
@@ -4170,21 +4190,96 @@ async function choosePhotoModel() {
   return patchPhotoSettings({ model, server });
 }
 
-// Stored as the system prompt is: when the field is left, its section is left or
-// Settings closes, if it changed.
-async function savePhotoPrompt() {
-  const photo = state.photo;
-  const typed = els.photoPrompt.value;
-  if (!photo || state.photoDraft === null) return;
-  if (typed.trim() === photo.prompt_effective) {
-    state.photoDraft = null;
-    return;
-  }
-  if (typed === state.photoSaving) return;
-  state.photoSaving = typed;
-  const saved = await patchPhotoSettings({ prompt: typed });
-  state.photoSaving = null;
-  if (saved && state.photoDraft === typed) state.photoDraft = null;
+// A photo setting's text with a built-in default, in a field of its own, as a
+// session's (`defaultText`) but for every session: the photo settings have `key` (the
+// owner's text, null for the built-in one), `key_effective` (the text in use) and
+// `key_default`. The field shows what was typed and not stored yet, else the text in
+// use; it looks inactive while no photo model is chosen. It is stored when the field
+// is left, its section is left or Settings closes, if it changed; Reset goes back to
+// the built-in text. Text the server refuses stays in the field, to be put right.
+function photoText({ key, field, box, reset, status }) {
+  const text = {
+    draft: null, // typed and not stored yet
+    saving: null, // the text being sent
+
+    show(photo) {
+      if (document.activeElement !== field) field.value = text.draft ?? photo[`${key}_effective`];
+      text.render();
+    },
+
+    render() {
+      const photo = state.photo;
+      const own = field.value.trim() !== photo[`${key}_default`];
+      reset.disabled = !own;
+      status.textContent = own ? "Your own text." : "The default text.";
+      box.classList.toggle("inactive", !photo.model);
+    },
+
+    async save() {
+      const photo = state.photo;
+      const typed = field.value;
+      if (!photo || text.draft === null) return;
+      if (typed.trim() === photo[`${key}_effective`]) {
+        text.draft = null;
+        return;
+      }
+      if (typed === text.saving) return;
+      text.saving = typed;
+      const saved = await patchPhotoSettings({ [key]: typed });
+      text.saving = null;
+      if (saved && text.draft === typed) {
+        text.draft = null;
+      } else if (!saved && text.draft === typed) {
+        setSettingsNote(
+          `${els.settingsNote.textContent.replace(/[.\s]*$/, ".")} Your text is kept and saved when you leave the field or close Settings.`,
+          true,
+        );
+      }
+    },
+
+    reset() {
+      text.draft = null;
+      field.value = state.photo[`${key}_default`];
+      patchPhotoSettings({ [key]: null });
+    },
+  };
+  field.addEventListener("input", () => {
+    text.draft = field.value;
+    if (state.photo) text.render();
+  });
+  field.addEventListener("blur", text.save);
+  reset.addEventListener("click", text.reset);
+  return text;
+}
+
+// What the photo model is asked with each photo, and the words the bot gets each
+// description in: for a photo sent, and for one taken by itself in continuous mode.
+const PHOTO_TEXTS = [
+  photoText({
+    key: "prompt",
+    field: els.photoPrompt,
+    box: els.photoPromptField,
+    reset: els.resetPhotoPrompt,
+    status: els.photoPromptState,
+  }),
+  photoText({
+    key: "wording",
+    field: els.photoWording,
+    box: els.photoWordingField,
+    reset: els.resetPhotoWording,
+    status: els.photoWordingState,
+  }),
+  photoText({
+    key: "camera_wording",
+    field: els.cameraWording,
+    box: els.cameraWordingField,
+    reset: els.resetCameraWording,
+    status: els.cameraWordingState,
+  }),
+];
+
+function savePhotoTexts() {
+  for (const text of PHOTO_TEXTS) text.save();
 }
 
 // -- upstream health --
@@ -4443,7 +4538,7 @@ els.closeSettings.addEventListener("click", () => els.settings.close());
 els.settings.addEventListener("close", savePrompt);
 els.settings.addEventListener("close", soundTagText.save);
 els.settings.addEventListener("close", silenceText.save);
-els.settings.addEventListener("close", savePhotoPrompt);
+els.settings.addEventListener("close", savePhotoTexts);
 els.settings.addEventListener("close", compactionText.save);
 els.settings.addEventListener("close", watchMemory);
 phoneLayout.addEventListener("change", changeSettingsLayout);
@@ -4542,16 +4637,6 @@ window.addEventListener("pagehide", closeCamera);
 els.photoModel.addEventListener("change", choosePhotoModel);
 els.photoKeepAlive.addEventListener("change", choosePhotoKeepAlive);
 els.photoReasoning.addEventListener("change", choosePhotoReasoning);
-els.photoPrompt.addEventListener("input", () => {
-  state.photoDraft = els.photoPrompt.value;
-  if (state.photo) renderPhotoPromptState();
-});
-els.photoPrompt.addEventListener("blur", savePhotoPrompt);
-els.resetPhotoPrompt.addEventListener("click", () => {
-  state.photoDraft = null;
-  els.photoPrompt.value = state.photo.prompt_default;
-  patchPhotoSettings({ prompt: null });
-});
 els.cancelTakeOver.addEventListener("click", () => els.takeOverDialog.close());
 // A press on the backdrop closes it, as for the settings.
 let takeOverPressedOutside = false;

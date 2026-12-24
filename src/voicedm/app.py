@@ -78,17 +78,22 @@ from voicedm.memory import (
 from voicedm.naming import ChatEnd, SessionNamer
 from voicedm.ollama_llm import Dropped, ThinkOption
 from voicedm.photos import (
+    DEFAULT_CAMERA_WORDING,
     DEFAULT_PHOTO_PROMPT,
+    DEFAULT_PHOTO_WORDING,
     MAX_PHOTO_BYTES,
     PHOTO_CONTEXT,
     PHOTO_KEEP_ALIVES,
     PHOTO_PROMPT_LENGTH,
+    PHOTO_WORDING_LENGTH,
     describe,
     effective_photo_prompt,
     explain_photo,
     no_description,
+    own_text,
     picture_type,
     stored_photo_prompt,
+    wording_problem,
     wrap,
 )
 from voicedm.silence import (
@@ -140,8 +145,8 @@ SettingsHandler = Callable[[dict[str, Any]], Awaitable[None]]
 # (reason, message for the page, whether the page should call again)
 EndHandler = Callable[[str, str | None, bool], Awaitable[None]]
 # Text that goes to the model as the user's turn: typed, or (with the message kind
-# ``storage.PHOTO``) the description of a photo
-TextHandler = Callable[[str, str | None], Awaitable[None]]
+# ``storage.PHOTO``) the description of a photo, with the text shown and stored for it
+TextHandler = Callable[[str, str | None, str | None], Awaitable[None]]
 # A photo of the call is being described (True), or no longer (False)
 PhotoHandler = Callable[[bool], None]
 # Compact the call's session now: None once started, else why not
@@ -245,12 +250,13 @@ class ActiveCall:
         up, and not over)."""
         return self._text is not None
 
-    async def send_text(self, text: str, kind: str | None = None) -> bool:
+    async def send_text(self, text: str, kind: str | None = None, shown: str | None = None) -> bool:
         """Give text to the call as the user's turn, typed or (``kind``) of another
-        kind; False if it cannot take it (still being set up, or over)."""
+        kind, shown and stored as ``shown`` if given (see ``bot.TurnRecorder.expect``);
+        False if it cannot take it (still being set up, or over)."""
         if self._text is None:
             return False
-        await self._text(text, kind)
+        await self._text(text, kind, shown)
         return True
 
     def describing(self, on: bool) -> None:
@@ -535,7 +541,9 @@ class AppSettings(BaseModel):
 class PhotoSettings(BaseModel):
     """The photo settings to change, of the app (not of a session). ``model`` null
     chooses none (photos cannot be sent); one sent needs its Ollama ``server``.
-    ``prompt`` null, empty or the built-in text is stored as null, the built-in one."""
+    ``prompt``, ``wording`` and ``camera_wording`` null, empty or the built-in text
+    are stored as null, the built-in one; a wording needs ``photos.DESCRIPTION`` in it
+    once."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -547,6 +555,14 @@ class PhotoSettings(BaseModel):
     keep_alive: PhotoKeepAlive = Field(default=None)
     # Whether the photo model reasons first: "default", "on" or "off" (``REASONINGS``).
     reasoning: Reasoning = Field(default=None)
+    # What the chat model gets with a description, for a photo sent and for one taken
+    # by itself in continuous mode (see ``photos.wrap``).
+    wording: str | None = Field(default=None, max_length=PHOTO_WORDING_LENGTH)
+    camera_wording: str | None = Field(default=None, max_length=PHOTO_WORDING_LENGTH)
+
+
+# The owner's wordings of a photo for the chat model, by setting, with the built-in ones.
+PHOTO_WORDINGS = {"wording": DEFAULT_PHOTO_WORDING, "camera_wording": DEFAULT_CAMERA_WORDING}
 
 
 class NewSession(BaseModel):
@@ -1040,8 +1056,16 @@ def create_app(
         server (null for none), the owner's prompt (null for the built-in one), the
         prompt in use and the built-in one, how long the model stays loaded after a
         description (seconds) and the times that can be chosen, whether it reasons
-        first ("default", "on" or "off"), and the largest photo taken (bytes)."""
+        first ("default", "on" or "off"), the wordings the chat model gets a
+        description in (each as the prompt), and the largest photo taken (bytes)."""
         stored = await store_of(request).photo_settings()
+        wordings = {}
+        for key, default in PHOTO_WORDINGS.items():
+            wordings |= {
+                key: stored[key],
+                f"{key}_effective": stored[key] or default,
+                f"{key}_default": default,
+            }
         return {
             "model": stored["model"],
             "server": stored["server"],
@@ -1051,6 +1075,7 @@ def create_app(
             "keep_alive": stored["keep_alive"],
             "keep_alives": list(PHOTO_KEEP_ALIVES),
             "reasoning": stored["reasoning"],
+            **wordings,
             "max_bytes": MAX_PHOTO_BYTES,
         }
 
@@ -1073,8 +1098,14 @@ def create_app(
     @app.patch("/api/photo-settings")
     async def patch_photo_settings(request: Request, body: PhotoSettings) -> dict:
         """Choose the photo model (only one that can see), or none, and change the
-        photo prompt. A model on a server that cannot be asked right now is taken."""
+        photo prompt, keep-alive, reasoning and wordings. A model on a server that
+        cannot be asked right now is taken. A wording without ``photos.DESCRIPTION``
+        in it once is refused (422), and so is all of the change with it."""
         changes = body.model_dump(exclude_unset=True)
+        for key in PHOTO_WORDINGS:
+            problem = wording_problem(changes.get(key))
+            if problem:
+                raise HTTPException(status_code=422, detail=problem)
         values: dict[str, str | None] = {}
         upstreams = upstreams_of(request)
         if "server" in changes and "model" not in changes:
@@ -1107,6 +1138,9 @@ def create_app(
         for key in ("keep_alive", "reasoning"):
             if key in changes:
                 values[key] = changes[key]
+        for key, default in PHOTO_WORDINGS.items():
+            if key in changes:
+                values[key] = own_text(changes[key], default)
         await store_of(request).set_photo_settings(**values)
         return await photo_settings(request)
 
@@ -1139,7 +1173,10 @@ def create_app(
         describes it, and the call takes the description as the user's turn, as for
         a typed message, marked as a photo (see ``photos``). The description is
         answered with. ``continuous``: the page took it by itself after the bot's
-        reply, and the chat model is told so (``photos.CAMERA_INTRO``).
+        reply, and the chat model is told so (the continuous wording). The chat model
+        gets the description in the owner's wording as it is now; the message is
+        stored in the built-in one, with the text the model got as its context text
+        (see ``photos._WRAPPED``).
 
         A photo model that is the call's own model on its server keeps the call's
         context size and keep-alive time, so the model is not reloaded; another one
@@ -1185,8 +1222,10 @@ def create_app(
             )
         # A call that reconnected meanwhile is another one, on the same session.
         call = active_call(session_id)
-        text = wrap(description, continuous=continuous)
-        if call is None or not await call.send_text(text, PHOTO):
+        wording = settings["camera_wording_effective" if continuous else "wording_effective"]
+        text = wrap(description, continuous=continuous, wording=wording)
+        shown = wrap(description, continuous=continuous)
+        if call is None or not await call.send_text(text, PHOTO, shown):
             raise HTTPException(
                 status_code=409, detail="The call ended before the photo was described."
             )

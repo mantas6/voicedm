@@ -3,6 +3,8 @@ import sqlite3
 import pytest
 
 from voicedm import storage
+from voicedm.memory import build_context
+from voicedm.photos import wrap
 from voicedm.storage import MIGRATIONS, Storage, auto_title, migrate
 
 
@@ -36,9 +38,12 @@ def test_fresh_database_gets_the_schema(tmp_path):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
     assert columns == {"id", "name", "text", "created_at", "updated_at"}
     columns = {row[1] for row in conn.execute("PRAGMA table_info(photo_settings)")}
-    assert columns == {"id", "server", "model", "prompt", "keep_alive", "reasoning"}
+    assert columns == {
+        "id", "server", "model", "prompt", "keep_alive", "reasoning", "wording",
+        "camera_wording",
+    }  # fmt: skip
     assert conn.execute("SELECT * FROM photo_settings").fetchall() == [
-        (1, None, None, None, 300, "off")
+        (1, None, None, None, 300, "off", None, None)
     ]
     assert conn.execute("SELECT * FROM app_settings").fetchall() == [(1, 1)]
     conn.close()
@@ -630,6 +635,42 @@ async def test_a_session_from_before_compacts_as_before(tmp_path, monkeypatch):
     session = await s.get_session(1)
     assert (session["compaction"], session["compaction_keep"]) == ("separate", -1)
     assert session["compaction_prompt"] is None and session["updated_at"] == "u"
+    s.close()
+
+
+async def test_photos_sent_before_the_wording_was_a_setting_stay_as_they_were(
+    tmp_path, monkeypatch
+):
+    """The photo settings get the built-in wordings; a photo stored before keeps its
+    text, is still a photo in its title, and goes to the model as it went."""
+    path = tmp_path / "test.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    added = next(i for i, m in enumerate(MIGRATIONS) if "camera_wording" in m)
+    monkeypatch.setattr(storage, "MIGRATIONS", MIGRATIONS[:added])
+    assert migrate(conn) == added
+    conn.execute("UPDATE photo_settings SET model = 'eyes:4b', server = 'a:1', prompt = 'Look.'")
+    conn.execute(
+        "INSERT INTO sessions (created_at, updated_at, model, voice, system_prompt)"
+        " VALUES ('c', 'u', 'm', 'v', 'p')"
+    )
+    sent = wrap("A sign reads STOP.")
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, kind, created_at)"
+        " VALUES (1, 'user', ?, 'photo', 'c')",
+        (sent,),
+    )
+    conn.close()
+    monkeypatch.undo()
+
+    s = Storage(path)
+    assert s.version == len(MIGRATIONS)
+    settings = await s.photo_settings()
+    assert (settings["model"], settings["prompt"]) == ("eyes:4b", "Look.")
+    assert (settings["wording"], settings["camera_wording"]) == (None, None)
+    (message,) = await s.messages(1)
+    assert (message["content"], message["context_text"]) == (sent, None)
+    assert build_context(await s.get_session(1), [message]) == [{"role": "user", "content": sent}]
+    assert (await s.get_session(1))["title"] == "Photo: A sign reads STOP."
     s.close()
 
 

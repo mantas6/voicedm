@@ -20,21 +20,26 @@ from voicedm.app import create_app
 from voicedm.config import Config
 from voicedm.photos import (
     CAMERA_INTRO,
+    DEFAULT_CAMERA_WORDING,
     DEFAULT_PHOTO_PROMPT,
+    DEFAULT_PHOTO_WORDING,
     MAX_PHOTO_BYTES,
     PHOTO_CONTEXT,
     PHOTO_END,
+    PHOTO_INTRO,
     PHOTO_KEEP_ALIVE,
     PHOTO_KEEP_ALIVES,
     PHOTO_REASONING_TIMEOUT,
     PHOTO_REASONING_TOKENS,
     PHOTO_REPLY_TOKENS,
     PHOTO_TIMEOUT,
+    PHOTO_WORDING_LENGTH,
     describe,
     picture_type,
     shown,
     stored_photo_prompt,
     tidy,
+    wording_problem,
     wrap,
 )
 from voicedm.storage import PHOTO, Storage, auto_title
@@ -192,6 +197,43 @@ def test_a_photo_taken_by_itself_is_the_camera_s_view_now():
     assert auto_title(wrapped) == "Photo: A sign reads STOP."
 
 
+def test_the_built_in_wordings_are_the_texts_of_before():
+    """Someone who leaves the wordings alone sends what was sent before they were
+    settings, byte for byte."""
+    marker = "{description}"
+    assert DEFAULT_PHOTO_WORDING.partition(marker) == (PHOTO_INTRO, marker, PHOTO_END)
+    assert DEFAULT_CAMERA_WORDING.partition(marker) == (CAMERA_INTRO, marker, PHOTO_END)
+    for continuous, default in ((False, DEFAULT_PHOTO_WORDING), (True, DEFAULT_CAMERA_WORDING)):
+        assert wrap(DESCRIPTION, continuous=continuous, wording=default) == wrap(
+            DESCRIPTION, continuous=continuous
+        )
+    assert wrap("A sign.") == (
+        "[The user sent a photo. Another model looked at it and described it; this "
+        "description is not the user's words: A sign.]"
+    )
+
+
+def test_the_owner_s_wording_puts_the_description_where_it_says():
+    wording = "Photo {1} [{x}]:\n{description}\n(not my words) {"
+    assert wrap("A sign reads STOP.", wording=wording) == (
+        "Photo {1} [{x}]:\nA sign reads STOP.\n(not my words) {"
+    )
+    # A description with the placeholder's text in it is put in as it is.
+    assert wrap("It says {description}.", wording="Seen: {description}") == (
+        "Seen: It says {description}."
+    )
+    # The continuous one is chosen by the caller; given a wording, that is used.
+    assert wrap("A.", continuous=True, wording="Now: {description}") == "Now: A."
+    assert wording_problem(wording) is None
+    assert wording_problem(None) is None and wording_problem("  ") is None
+    assert wording_problem("A photo.") == (
+        "Put {description} in the text where the photo's description goes."
+    )
+    assert wording_problem("{description} and {description}") == (
+        "Put {description} in the text only once: the description goes there once."
+    )
+
+
 def test_the_owner_s_prompt_is_stored_only_when_it_is_their_own():
     assert stored_photo_prompt(None) is None
     assert stored_photo_prompt("  ") is None
@@ -214,6 +256,12 @@ def test_the_photo_model_is_a_setting_of_the_app(tmp_path):
             "keep_alive": PHOTO_KEEP_ALIVE,
             "keep_alives": [0, 300, 1800, 7200, 28800, -1],
             "reasoning": "off",
+            "wording": None,
+            "wording_effective": DEFAULT_PHOTO_WORDING,
+            "wording_default": DEFAULT_PHOTO_WORDING,
+            "camera_wording": None,
+            "camera_wording_effective": DEFAULT_CAMERA_WORDING,
+            "camera_wording_default": DEFAULT_CAMERA_WORDING,
             "max_bytes": MAX_PHOTO_BYTES,
         }
         chosen = choose(client, "eyes:4b")
@@ -230,6 +278,47 @@ def test_the_photo_model_is_a_setting_of_the_app(tmp_path):
         assert back.json()["prompt"] is None
         none = choose(client, None)
         assert (none.json()["model"], none.json()["server"]) == (None, None)
+
+
+def test_the_wordings_are_settings_with_the_description_in_them_once(tmp_path):
+    own = ' (Photo) [{"x": 1}]\n{description}\n— described by another model. '
+    with client_for(tmp_path, FakeOllama()) as client:
+        changed = client.patch(
+            "/api/photo-settings",
+            json={"wording": own, "camera_wording": "Camera now: {description}"},
+        )
+        assert changed.status_code == 200
+        settings = changed.json()
+        assert settings["wording"] == settings["wording_effective"] == own.strip()
+        assert settings["camera_wording"] == "Camera now: {description}"
+        assert settings["wording_default"] == DEFAULT_PHOTO_WORDING
+        # Refused with the reason in plain words, and nothing of the change is kept.
+        for wording, reason in [
+            ("A photo.", "Put {description} in the text where the photo's description goes."),
+            (
+                "{description} {description}",
+                "Put {description} in the text only once: the description goes there once.",
+            ),
+        ]:
+            for key in ("wording", "camera_wording"):
+                refused = client.patch(
+                    "/api/photo-settings", json={key: wording, "reasoning": "on"}
+                )
+                assert (refused.status_code, refused.json()["detail"]) == (422, reason)
+        too_long = "{description}" + "x" * PHOTO_WORDING_LENGTH
+        assert client.patch("/api/photo-settings", json={"wording": too_long}).status_code == 422
+        kept = client.get("/api/photo-settings").json()
+        assert (kept["wording"], kept["reasoning"]) == (own.strip(), "off")
+    # Kept across a restart; empty text or the built-in text is the built-in one again.
+    with client_for(tmp_path, FakeOllama()) as client:
+        assert client.get("/api/photo-settings").json()["wording"] == own.strip()
+        back = client.patch(
+            "/api/photo-settings",
+            json={"wording": f" {DEFAULT_PHOTO_WORDING}\n", "camera_wording": "  "},
+        ).json()
+        assert (back["wording"], back["camera_wording"]) == (None, None)
+        assert back["camera_wording_effective"] == DEFAULT_CAMERA_WORDING
+        assert client.patch("/api/photo-settings", json={"wording": None}).status_code == 200
 
 
 def test_only_a_model_that_can_see_can_be_chosen(tmp_path):
@@ -279,6 +368,7 @@ def test_a_photo_is_described_and_goes_to_the_call_as_a_photo(tmp_path, offer):
         assert sent.status_code == 200
         assert sent.json() == {"description": DESCRIPTION}
     assert bot.typed == [wrap(DESCRIPTION)] and bot.kinds == [PHOTO]
+    assert bot.shown == [wrap(DESCRIPTION)]
     (request,) = ollama.chats
     # The prompt and the picture, and nothing of the conversation.
     assert request["messages"] == [
@@ -312,6 +402,46 @@ def test_a_photo_taken_by_itself_goes_to_the_call_as_the_camera_s_view(tmp_path,
     # The photo model is asked the same either way.
     first, second = ollama.chats
     assert first["messages"] == second["messages"]
+
+
+def test_a_photo_goes_to_the_call_in_the_owner_s_wording_shown_in_the_built_in_one(tmp_path, offer):
+    """The chat model gets the owner's wording as it is when the photo is described;
+    the call shows and stores it in the built-in one, which is how the page and the
+    titles find a photo whatever the wording."""
+    bot, ollama = FakeBot(), FakeOllama([DESCRIPTION] * 4)
+    with client_for(tmp_path, ollama, bot) as client:
+        sid = in_call(client, offer)
+        choose(client, "eyes:4b")
+
+        def photo(continuous: bool = False) -> None:
+            url = f"/api/sessions/{sid}/photos" + ("?continuous=true" if continuous else "")
+            sent = client.post(url, content=PICTURE, headers={"content-type": "image/png"})
+            assert sent.status_code == 200
+
+        client.patch(
+            "/api/photo-settings",
+            json={"wording": "Photo:\n[{description}]", "camera_wording": "Now {description}."},
+        )
+        photo()
+        photo(continuous=True)
+        # Changed between two photos: the next one goes in the new wording.
+        client.patch("/api/photo-settings", json={"wording": "Seen {description} {x}"})
+        photo()
+        client.patch("/api/photo-settings", json={"wording": None, "camera_wording": None})
+        photo(continuous=True)
+    assert bot.typed == [
+        f"Photo:\n[{DESCRIPTION}]",
+        f"Now {DESCRIPTION}.",
+        f"Seen {DESCRIPTION} {{x}}",
+        wrap(DESCRIPTION, continuous=True),
+    ]
+    assert bot.shown == [
+        wrap(DESCRIPTION),
+        wrap(DESCRIPTION, continuous=True),
+        wrap(DESCRIPTION),
+        wrap(DESCRIPTION, continuous=True),
+    ]
+    assert bot.kinds == [PHOTO] * 4
 
 
 def test_the_call_s_own_model_keeps_the_call_s_settings(tmp_path, offer):
@@ -612,16 +742,20 @@ async def test_photo_settings_and_messages_are_stored(tmp_path):
             "prompt": None,
             "keep_alive": 300,
             "reasoning": "off",
+            "wording": None,
+            "camera_wording": None,
         }
         await store.set_photo_settings(model="eyes:4b", server="a:1", prompt="Look.")
         await store.set_photo_settings(model="eyes:7b", prompt=None, keep_alive=0)
-        await store.set_photo_settings(reasoning="on")
+        await store.set_photo_settings(reasoning="on", camera_wording="Now: {description}")
         assert await store.photo_settings() == {
             "server": "a:1",
             "model": "eyes:7b",
             "prompt": None,
             "keep_alive": 0,
             "reasoning": "on",
+            "wording": None,
+            "camera_wording": "Now: {description}",
         }
         with pytest.raises(ValueError):
             await store.set_photo_settings(colour="red")

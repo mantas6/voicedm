@@ -50,12 +50,14 @@ from voicedm.memory import (
     MemoryLLMService,
     build_context,
     chat_summariser,
+    live_prefix,
+    transcript,
 )
 from voicedm.ollama_llm import ThinkOption
 from voicedm.photos import wrap
 from voicedm.replies import context_aggregators
 from voicedm.sound_tags import DEFAULT_SOUND_TAG_PROMPT, spoken_system_prompt
-from voicedm.storage import PHOTO, Storage
+from voicedm.storage import PHOTO, Storage, auto_title
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.unheard import SegmentTranscribedFrame, SpeechStopStrategy
 from voicedm.upstream import Upstreams
@@ -867,6 +869,45 @@ async def test_a_photo_sent_while_the_user_speaks_joins_their_turn(store):
         (f"{photo} Which day was best?", PHOTO),
         ("Tuesday sold most.", None),
     ]
+
+
+async def test_a_photo_in_the_owner_s_wording_is_kept_as_sent_and_shown_as_a_photo(store):
+    """The model gets each photo in the wording it was sent in, as written (brackets,
+    braces, lines); the message shows it in the built-in wording, so the page and the
+    titles find the description, and keeps the text the model got, so the next call
+    starts from it byte for byte. A wording changed between two photos changes only
+    the later one."""
+    session = await store.create_session("model-a", "Alpha.wav", "")
+    first, second = "A yellow sign reads BRIDGE CLOSED.", "A bar chart of apples sold."
+    sent = [
+        wrap(first, wording="Photo, not my words:\n[{x}] {description}\n(end)"),
+        wrap(second, continuous=True, wording="{description} ] seen {just now}"),
+    ]
+    shown = [wrap(first), wrap(second, continuous=True)]
+    async with Call(store, session, [], [["Take the detour."], ["Tuesday."]]) as call:
+        call.recorder.expect(sent[0], PHOTO, shown[0])
+        await call.type(sent[0])
+        await call.wait_for_messages(2)
+        call.recorder.expect(sent[1], PHOTO, shown[1])
+        await call.type(sent[1])
+        messages = await call.wait_for_messages(4)
+        live = call.context.get_messages()
+    photos = [messages[0], messages[2]]
+    assert [(m["content"], m["context_text"], m["kind"]) for m in photos] == [
+        (shown[0], sent[0], PHOTO),
+        (shown[1], sent[1], PHOTO),
+    ]
+    assert [auto_title(m["content"]) for m in photos] == [f"Photo: {first}", f"Photo: {second}"]
+    # As written, in each request; the next call starts with the same messages.
+    asked = [r["messages"][-1] for r in call.ollama.requests]
+    assert asked == [{"role": "user", "content": text} for text in sent]
+    later = build_context(session, messages)
+    assert [m["content"] for m in later if m["role"] == "user"] == sent
+    assert call.ollama.requests[1]["messages"][-3:] == later[:3]
+    # A compaction in the chat finds the stored messages in the live context, and one
+    # in a request of its own reads the photos with their descriptions.
+    assert live_prefix(live, messages) == len(live)
+    assert f"User: {shown[0]}" in transcript(messages)
 
 
 async def test_settings_changes_apply_from_the_next_turn(store):

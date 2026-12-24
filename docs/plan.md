@@ -264,11 +264,11 @@ says (below; by default `false`), at most 600 tokens of reply (`num_predict`) an
 to answer. The description, without any reasoning written into it, on one line and
 with round brackets for square ones, then goes into the call the way a typed message
 does (`UserTextInput`, see Typed messages, with the same rules for a bot that is
-speaking, a user who is speaking, and no call: 409), wrapped in one fixed wording so
-the chat model knows it is not the user's words:
+speaking, a user who is speaking, and no call: 409), wrapped in a wording so the chat
+model knows it is not the user's words. The built-in one:
 
 ```
-[The user sent a photo. Another model looked at it and described it; this description is not the user's words: <description>]
+[The user sent a photo. Another model looked at it and described it; this description is not the user's words: {description}]
 ```
 
 The user message that holds it is stored with `kind` `'photo'` (`TurnRecorder.expect`
@@ -276,6 +276,25 @@ names the text on its way; a photo sent while the user speaks joins their turn, 
 that message is a photo). It is in the context, the summary and the folds as any user
 message; a title made from it reads "Photo: <description>". While a photo is being
 described, the silence timer waits (the user is waiting for it, not silent).
+
+- **The wording is the owner's**, with Reset, as the photo prompt: one text for a
+  photo sent and one for a photo taken by itself in continuous mode (see Continuous
+  photos), each with `{description}` where the description goes, exactly once (422
+  with the reason otherwise; other braces, brackets and lines are the owner's text, and
+  go to the model as written). A change applies from the next photo. One text with a
+  placeholder rather than a text before and one after: it reads as what the bot gets,
+  and the description can go anywhere in it.
+- **A message is stored in the built-in wording, whatever wording the model got.**
+  `content` holds each photo as the built-in wording would have it, and `context_text`
+  the text the model got (in the owner's wording). So the page, the titles and a
+  summary written in a request of its own find the description by the built-in intros
+  (`photos._WRAPPED`, `PHOTO_INTRO` in the page) for every photo, those sent before the
+  wording was a setting included; the description itself is on one line with no square
+  brackets, so the owner's brackets or lines cannot be mistaken for its end. And a
+  later call starts from `context_text`, byte for byte what the model got, whatever the
+  wording is by then (see Memory). During a call the server tells the page,
+  before the text comes through the pipeline, how it is shown (`shown-as`), so the
+  live transcript shows the same photo item as a stored message.
 
 - **The photo prompt** is the owner's, with a built-in default (it asks for the main
   subject, the setting, people, colours, any writing word for word, plain sentences
@@ -469,8 +488,9 @@ a mode that sends pictures by itself is one to choose each time, not to find on.
   with `?continuous=true`); the model then said "Still the same sign.", and "Now
   there is a bar chart showing apples sold." when the view changed. The first photo of
   a run, and one taken with the shutter, go as photos the user sent: before them there
-  is nothing to compare. The wording is fixed, not a setting, so the context holds the
-  same bytes for the same description (`messages.context_text` stays null for them).
+  is nothing to compare. Both wordings are the owner's to change (see Photos above);
+  the same description in the same wording is the same bytes, and a stored message
+  keeps the text the model got.
 - **Silence.** A remark after a silence is a reply too, and is followed by a photo:
   the person asked for a photo after each reply, and is often quiet because the camera
   is doing the showing. It rarely comes up: the silence timer waits while a photo is
@@ -1161,7 +1181,11 @@ photo_settings (                 -- the photo model, for every session; one row
   prompt TEXT,                   -- the owner's photo prompt; NULL: built-in
   keep_alive INTEGER NOT NULL DEFAULT 300 -- seconds it stays loaded after a description,
                                  -- when it is not the call's own model; 0: unloaded at once
-  reasoning TEXT NOT NULL DEFAULT 'off' -- whether it reasons first: 'default', 'on', 'off'
+  reasoning TEXT NOT NULL DEFAULT 'off', -- whether it reasons first: 'default', 'on', 'off'
+  wording TEXT,                  -- what the chat model gets with a photo's description,
+                                 -- with {description} once; NULL: built-in
+  camera_wording TEXT            -- the same for a photo taken by itself in continuous
+                                 -- mode; NULL: built-in
 )
 
 app_settings (                   -- settings of the app as a whole, set in the page; one row
@@ -1206,7 +1230,8 @@ prompts (                        -- saved system prompts, never pruned
   model's own text as far as it was heard (`WrittenReplyAggregator.kept_text`), for
   speech the user aggregator's text (the speech recogniser's pieces joined with
   spaces, each with its own leading space), for a typed message or a photo's
-  description the text as sent. A
+  description the text as sent. A photo in the owner's wording is shown in `content` in
+  the built-in one (see Photos). A
   reply that goes on after it was cut off, or is started over, is stored in its final
   form in both. `context_text` is null when it is the same as `content`, and for
   messages stored before it was kept, which fall back to `content`. The API returns it
@@ -1555,8 +1580,8 @@ are settings of each session; the budget follows each session's context size.
 | `POST` | `/api/sessions/{id}/photos` | A photo sent during a call (the body: a JPEG or PNG, at most 10 MB): the photo model describes it and the call takes the description as the user's turn (see Photos); `{"description": ...}`, 409 if no call runs on it or no photo model is chosen, 413, 415, 502 when it could not be described. `?continuous=true`: taken by itself in continuous mode, and wrapped as the camera's view now (see Continuous photos) |
 | `GET` | `/api/app-settings` | Settings of the app as a whole: `{"name_sessions": true or false}` |
 | `PATCH` | `/api/app-settings` | Change them: `name_sessions` (a boolean, else 422); turning it off stops a title being written |
-| `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "reasoning", "max_bytes"}` (model and server null for none, prompt null for the built-in one; `keep_alives` the times that can be chosen) |
-| `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none), the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null), `keep_alive` (one of 0, 300, 1800, 7200, 28800 and -1, else 422) and `reasoning` (`default`, `on` or `off`, else 422) |
+| `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "reasoning", "wording", "wording_effective", "wording_default", "camera_wording", "camera_wording_effective", "camera_wording_default", "max_bytes"}` (model and server null for none, prompt and wordings null for the built-in one; `keep_alives` the times that can be chosen) |
+| `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none), the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null), `keep_alive` (one of 0, 300, 1800, 7200, 28800 and -1, else 422), `reasoning` (`default`, `on` or `off`, else 422), and `wording` and `camera_wording` (each with `{description}` exactly once, else 422 with the reason; at most 2000 characters; null, empty or the built-in text is stored as null). A refused field leaves all of the change unsaved |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
 | `GET` | `/api/health` | Liveness, plus reachability of Ollama and of each Ollama server, the running call (`call`), the session being named after a call (`naming`: `{"session_id": ...}` or null), the speech recognisers offered (`stt_engines`) and whether noise suppression is (`noise_filter`); `chatterbox_servers` names each Chatterbox server, and with `?chatterbox=true` says whether each answers (and `upstreams.chatterbox` whether any does; else null) |
 
@@ -1631,7 +1656,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   |---|---|
   | Prompt | the system prompt and the saved prompts |
   | Model | the model and its server ("Change"), context size, keep-alive, reasoning |
-  | Photos | for every session: the photo model, how long it stays loaded, the photo prompt |
+  | Photos | for every session: the photo model, how long it stays loaded, the photo prompt, the words the bot gets a description in |
   | Voice | the voice, "voice actions as sounds", "ask the model for sound tags" with its instruction in a text field under it |
   | Listening | speech recognition, noise suppression (shown off and not to be ticked where the server has no RNNoise), the pause that ends what you said, the voices it listens to (the speech detection level, with a hint for the level picked), "Automatic microphone level" (of the browser: see Automatic microphone level), "Headset button mutes the microphone" (a setting of the browser, not the session: see Headset button) |
   | Silence | "When you say nothing", and under it "Said to the model for you", the message a silence sends |
@@ -1865,7 +1890,10 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   Photos section, for every session: the photo model (the models that can see, by
   server, or none), what that choice costs on the model server for the session shown,
   whether the photo model reasons first (Model default, On or Off, as for the chat
-  model), how long it stays loaded, and the photo prompt with Reset.
+  model), how long it stays loaded, the photo prompt, and what the bot is told with
+  each photo and with each photo taken by itself, each with Reset and a hint that says
+  it goes to the bot (not the photo model), where the description goes, and that a
+  change applies from the next photo.
 - Works on a phone-width screen. Pinch and double-tap zoom are off, as an accidental
   zoom during a call breaks the single-screen layout: the viewport limits zooming,
   `touch-action: pan-x pan-y` on the page covers iOS Safari (which ignores those

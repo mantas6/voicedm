@@ -236,6 +236,13 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE sessions ADD COLUMN chatterbox_server TEXT;
     """,
+    # The owner's wording of what the chat model gets with a photo's description, for
+    # a photo sent and for one taken by itself in continuous mode (see
+    # ``photos.wrap``); null for the built-in one, as before.
+    """
+    ALTER TABLE photo_settings ADD COLUMN wording TEXT;
+    ALTER TABLE photo_settings ADD COLUMN camera_wording TEXT;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -271,7 +278,15 @@ PHOTO = "photo"
 MESSAGE_KINDS = (SILENCE, PHOTO)
 
 # The columns of ``photo_settings``.
-PHOTO_SETTINGS = ("server", "model", "prompt", "keep_alive", "reasoning")
+PHOTO_SETTINGS = (
+    "server",
+    "model",
+    "prompt",
+    "keep_alive",
+    "reasoning",
+    "wording",
+    "camera_wording",
+)
 
 # The columns of ``app_settings``, all of them on/off.
 APP_SETTINGS = ("name_sessions",)
@@ -706,8 +721,9 @@ class Storage:
     # -- the photo model, for every session --
 
     async def photo_settings(self) -> dict[str, Any]:
-        """The photo model's ``server`` and ``model`` and the owner's ``prompt``, each
-        None when not set, and its ``keep_alive`` (seconds)."""
+        """The photo model's ``server`` and ``model``, the owner's ``prompt`` and
+        ``wording`` and ``camera_wording``, each None when not set, its ``keep_alive``
+        (seconds) and its ``reasoning``."""
 
         def read() -> dict[str, Any]:
             row = self._conn.execute("SELECT * FROM photo_settings WHERE id = 1").fetchone()

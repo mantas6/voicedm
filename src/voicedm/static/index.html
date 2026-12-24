@@ -333,6 +333,31 @@
                 <small id="photo-prompt-state" class="default-text-state"></small>
               </div>
             </div>
+            <div id="photo-wording-field" class="wide default-text">
+              <label for="photo-wording">Told to the bot with each photo</label>
+              <small id="photo-wording-hint" class="default-text-hint">This goes to the bot,
+                the model you talk with, not to the photo model. The photo's description is
+                put where {description} is, which must be in it once. A change applies from
+                the next photo; photos already sent keep the words they went with.</small>
+              <textarea id="photo-wording" rows="4" maxlength="2000"
+                        aria-describedby="photo-wording-hint photo-wording-state"></textarea>
+              <div class="default-text-row">
+                <button id="reset-photo-wording" type="button" class="button">Reset to default</button>
+                <small id="photo-wording-state" class="default-text-state"></small>
+              </div>
+            </div>
+            <div id="camera-wording-field" class="wide default-text">
+              <label for="camera-wording">Told to the bot with each photo taken by itself</label>
+              <small id="camera-wording-hint" class="default-text-hint">In continuous mode,
+                for each photo after the first: the first one of a run goes with the text
+                above. Also to the bot, with {description} once.</small>
+              <textarea id="camera-wording" rows="5" maxlength="2000"
+                        aria-describedby="camera-wording-hint camera-wording-state"></textarea>
+              <div class="default-text-row">
+                <button id="reset-camera-wording" type="button" class="button">Reset to default</button>
+                <small id="camera-wording-state" class="default-text-state"></small>
+              </div>
+            </div>
           </div>
           <div id="panel-voice" class="settings-body" role="tabpanel"
                aria-labelledby="tab-voice" hidden>

@@ -6,8 +6,9 @@ that can (the photo model, on one of the Ollama servers: a setting of the app, n
 a session), with the photo prompt and nothing of the conversation, in one request
 that is not streamed. Its
 description, wrapped so the chat model knows it is a description of a photo and not
-words the user said (``wrap``), goes into the call the way a typed message does, and
-is stored as a user message of its own kind (``storage.PHOTO``). The picture itself
+words the user said (``wrap``, in a wording the owner can change), goes into the call
+the way a typed message does, and is stored as a user message of its own kind
+(``storage.PHOTO``). The picture itself
 is held in memory for that one request only: it is never stored, logged or put into
 the conversation.
 """
@@ -80,10 +81,10 @@ PHOTO_CONTEXT = 8192
 PHOTO_KEEP_ALIVES = (0, *KEEP_ALIVES)
 PHOTO_KEEP_ALIVE = 300
 
-# What the chat model gets for a photo: a note in brackets, as for a silence, saying
-# that what follows was written by another model about a photo, and is not the user's
-# words. The description is on one line, with no brackets of its own, so the page can
-# find it again in a stored message.
+# What the chat model gets for a photo, unless the owner wrote their own wording (a
+# setting with the photo model): a note in brackets, as for a silence, saying that
+# what follows was written by another model about a photo, and is not the user's
+# words.
 PHOTO_INTRO = (
     "[The user sent a photo. Another model looked at it and described it; this "
     "description is not the user's words: "
@@ -94,7 +95,7 @@ PHOTO_INTRO = (
 # small model described the same sign again every turn in a call ("The picture is of a
 # yellow sign on a gray post that says the bridge is closed…"); told this, it said
 # "Still the same sign." and, when the view changed, "Now there is a bar chart showing
-# apples sold." Fixed, as the context holds it word for word (``wrap``).
+# apples sold."
 CAMERA_INTRO = (
     "[What the user's camera shows now, taken by itself after your last reply; it may "
     "show the same as before. Another model looked at it and described it; this "
@@ -102,6 +103,17 @@ CAMERA_INTRO = (
     "nothing is, say so in a few words or go on with the conversation: "
 )
 PHOTO_END = "]"
+# Where the description goes in a wording: once, as the owner writes it.
+DESCRIPTION = "{description}"
+DEFAULT_PHOTO_WORDING = f"{PHOTO_INTRO}{DESCRIPTION}{PHOTO_END}"
+DEFAULT_CAMERA_WORDING = f"{CAMERA_INTRO}{DESCRIPTION}{PHOTO_END}"
+# Characters the owner's own wording may have, as for the photo prompt.
+PHOTO_WORDING_LENGTH = PHOTO_PROMPT_LENGTH
+# A stored message holds each photo in the built-in wording, whatever wording the
+# chat model got: the description is on one line with no brackets of its own
+# (``tidy``), so the page, titles and the summary find it again by these intros. The
+# text the model got is the message's context text (see ``bot.TurnRecorder``), so a
+# later call starts from it byte for byte, and a wording changed later leaves it be.
 _WRAPPED = re.compile(
     "(?:" + re.escape(PHOTO_INTRO) + "|" + re.escape(CAMERA_INTRO) + r")([^\]]*)"
     + re.escape(PHOTO_END)
@@ -120,17 +132,35 @@ def picture_type(data: bytes) -> str | None:
     return None
 
 
-def stored_photo_prompt(text: str | None) -> str | None:
-    """The owner's prompt as it is stored: None (the built-in one) for none, empty
-    text or the built-in text, so a better built-in text later reaches an owner who
-    never changed it."""
-    if text is None or not text.strip() or text.strip() == DEFAULT_PHOTO_PROMPT:
+def own_text(text: str | None, default: str) -> str | None:
+    """The owner's text for a setting with a built-in one, as it is stored: None (the
+    built-in one) for none, empty text or the built-in text, so a better built-in text
+    later reaches an owner who never changed it."""
+    if text is None or not text.strip() or text.strip() == default:
         return None
     return text.strip()
 
 
+def stored_photo_prompt(text: str | None) -> str | None:
+    return own_text(text, DEFAULT_PHOTO_PROMPT)
+
+
 def effective_photo_prompt(stored: str | None) -> str:
     return stored or DEFAULT_PHOTO_PROMPT
+
+
+def wording_problem(text: str | None) -> str | None:
+    """Why the owner's wording for a photo cannot be used, in plain words; None if it
+    can (or is none: the built-in one). The description goes where ``DESCRIPTION``
+    is, so it must be there exactly once; other braces are the owner's own text."""
+    if not own_text(text, ""):
+        return None
+    found = text.count(DESCRIPTION)
+    if found == 0:
+        return f"Put {DESCRIPTION} in the text where the photo's description goes."
+    if found > 1:
+        return f"Put {DESCRIPTION} in the text only once: the description goes there once."
+    return None
 
 
 def tidy(description: str) -> str:
@@ -144,13 +174,17 @@ def tidy(description: str) -> str:
     return text.replace("[", "(").replace("]", ")")
 
 
-def wrap(description: str, *, continuous: bool = False) -> str:
+def wrap(description: str, *, continuous: bool = False, wording: str | None = None) -> str:
     """The user's turn for a photo with ``description`` (tidied, see ``tidy``): one
-    the user took, or with ``continuous`` one the page took by itself after a reply.
-    The same description gives the same text, byte for byte, as the context and the
-    model's cache of it rely on."""
-    intro = CAMERA_INTRO if continuous else PHOTO_INTRO
-    return f"{intro}{description}{PHOTO_END}"
+    the user took, or with ``continuous`` one the page took by itself after a reply,
+    in ``wording`` (the owner's, with ``DESCRIPTION`` once) or else the built-in one
+    for it. The same description and wording give the same text, byte for byte, as the
+    context and the model's cache of it rely on. Without ``wording`` it is also the
+    form a message is stored in (see ``_WRAPPED``)."""
+    if wording is None:
+        wording = DEFAULT_CAMERA_WORDING if continuous else DEFAULT_PHOTO_WORDING
+    before, _, after = wording.partition(DESCRIPTION)
+    return f"{before}{description}{after}"
 
 
 def shown(text: str) -> str:

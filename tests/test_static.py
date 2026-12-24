@@ -11,7 +11,14 @@ from fastapi.testclient import TestClient
 
 from voicedm import app as app_module
 from voicedm.config import REASONINGS, VAD_LEVELS, Config
-from voicedm.photos import CAMERA_INTRO, PHOTO_END, PHOTO_INTRO, PHOTO_KEEP_ALIVES
+from voicedm.photos import (
+    CAMERA_INTRO,
+    PHOTO_END,
+    PHOTO_INTRO,
+    PHOTO_KEEP_ALIVES,
+    PHOTO_PROMPT_LENGTH,
+    PHOTO_WORDING_LENGTH,
+)
 
 CONFIG = Config(ollama_urls=("http://ollama.test",), chatterbox_urls=("http://tts.test",))
 
@@ -131,7 +138,8 @@ def test_the_system_media_player_shows_nothing_of_the_conversation():
 
 def test_the_page_finds_photos_by_the_server_s_wording():
     """The page tells a photo's description in the transcript and in stored messages
-    by the wording the chat model gets (``photos.PHOTO_INTRO``)."""
+    by the built-in wording (``photos.PHOTO_INTRO``), which a stored message keeps
+    whatever wording the chat model got."""
     script = (Path(__file__).parent.parent / "src/voicedm/static/app.js").read_text()
     assert f"const PHOTO_INTRO =\n  {json.dumps(PHOTO_INTRO)};" in script
     assert f"const CAMERA_INTRO =\n  {json.dumps(CAMERA_INTRO)};" in script
@@ -221,6 +229,10 @@ SECTIONS = {
         "photo-keep-alive",
         "photo-prompt",
         "reset-photo-prompt",
+        "photo-wording",
+        "reset-photo-wording",
+        "camera-wording",
+        "reset-camera-wording",
     ],
     "voice": [
         "voice-server",
@@ -346,7 +358,7 @@ def test_a_section_is_left_as_a_field_is_and_kept_for_the_next_time():
         ("prompt", "savePrompt()"),
         ("voice", "soundTagText.save()"),
         ("silence", "silenceText.save()"),
-        ("photos", "savePhotoPrompt()"),
+        ("photos", "savePhotoTexts()"),
         ("compaction", "compactionText.save()"),
     ]:
         assert f'if (name === "{name}") {save};' in leave
@@ -552,6 +564,63 @@ def test_the_pictures_kept_for_the_dialog_are_bounded():
     assert "while (state.photoPictures.length > KEPT_PICTURES)" in keep
     drop = function_body(script, "dropPicture")
     assert "URL.revokeObjectURL(url)" in drop and "image.replaceWith(photoSign())" in drop
+
+
+def test_a_photo_in_the_owner_s_wording_is_shown_as_a_photo_in_the_transcript():
+    """The call says how a photo on its way is shown before its text comes through
+    the pipeline; the page shows it so, and then finds the photo as in a stored
+    message."""
+    root = Path(__file__).parent.parent / "src/voicedm"
+    script = (root / "static/app.js").read_text()
+    bot = (root / "bot.py").read_text()
+    typed = bot.split("async def type_text(", 1)[1].split("\n\n", 1)[0]
+    told = typed.index('send({"type": "shown-as", "text": text, "shown": shown})')
+    assert told < typed.index("await typed.send(text)")
+    assert "recorder.expect(text, kind, shown)" in typed
+    on_message = function_body(script, "onAppMessage")
+    assert 'case "shown-as":' in on_message and "state.live?.shownAs.push(" in on_message
+    add = function_body(script, "addUserText")
+    assert add.index("text = shownText(text);") < add.index("nextPhoto(text)")
+    assert "shownAs: []" in function_body(script, "newLive")
+    # Each once, so a second photo with the same words is shown too.
+    assert "live.shownAs.splice(" in function_body(script, "shownText")
+
+
+def test_the_wordings_the_bot_gets_are_photo_texts_beside_the_prompt():
+    with client() as c:
+        page = c.get("/").text
+        script = c.get("/app.js").text
+
+    def hint(field_id: str) -> str:
+        found = re.search(rf'<small id="{field_id}-hint"[^>]*>(.*?)</small>', page, re.S)
+        return " ".join(found.group(1).split())
+
+    for key, field_id, length in [
+        ("prompt", "photo-prompt", PHOTO_PROMPT_LENGTH),
+        ("wording", "photo-wording", PHOTO_WORDING_LENGTH),
+        ("camera_wording", "camera-wording", PHOTO_WORDING_LENGTH),
+    ]:
+        assert re.search(rf'<textarea id="{field_id}" [^>]*maxlength="{length}"', page)
+        assert f'key: "{key}",' in script
+        assert f'id="reset-{field_id}"' in page
+    told = hint("photo-wording")
+    for words in (
+        "goes to the bot, the model you talk with, not to the photo model",
+        "put where {description} is, which must be in it once",
+        "applies from the next photo",
+    ):
+        assert words in told, words
+    assert "for each photo after the first: the first one of a run goes with the text above" in (
+        hint("camera-wording")
+    )
+    # Shown, stored and reset as the prompt always was, all three alike.
+    assert "for (const text of PHOTO_TEXTS) text.show(photo);" in function_body(
+        script, "renderPhotoSettings"
+    )
+    assert 'els.settings.addEventListener("close", savePhotoTexts);' in script
+    made = function_body(script, "photoText")
+    assert "patchPhotoSettings({ [key]: typed })" in made
+    assert "patchPhotoSettings({ [key]: null })" in made
 
 
 def test_the_photo_model_keep_alive_is_offered_as_the_server_takes_it():

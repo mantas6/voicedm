@@ -185,7 +185,8 @@ to the model instead, as if you had said it; the bot answers by voice. **Photo**
 camera in the page (zoom with two fingers or the − and + below the picture); the
 shutter sends the picture, a model that can see (chosen in Settings,
 under Photos, where you also choose whether it reasons first: Off, the fastest, by
-default) describes it, and the bot answers the description. The picture itself is
+default) describes it, and the bot answers the description. What the bot is told with
+the description can be changed there too, with `{description}` where it goes. The picture itself is
 never stored, and the camera is on only while that view is open. With **Continuous**
 switched on in that view, it takes a photo by itself each time the bot has answered. The first start downloads the Whisper model
 into `VOICEDM_DATA_DIR`. Outside the dev shell, the binary wheels in uv's `.venv` need

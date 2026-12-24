@@ -263,7 +263,9 @@ class TurnRecorder:
     ``add_user_turn`` puts a user message into the call that is not the user's words
     (a silence); those, spoken or typed, come as transcriptions. So does the
     description of a photo: ``expect`` names text that is on its way, and the user
-    message that holds it is stored as of its kind.
+    message that holds it is stored as of its kind, with that text shown as given (a
+    photo in the built-in wording, whatever wording the model got: see
+    ``photos._WRAPPED``).
 
     After ``resume`` (a reply cut off by speech without words goes on), the next reply
     is the rest of the last one: it joins that stored message, which counts as
@@ -298,8 +300,9 @@ class TurnRecorder:
         self._last: tuple[int, str, str] | None = None
         # The stored reply that the next one goes on with: (id, content).
         self._resuming: tuple[int, str] | None = None
-        # Text on its way into the call as a user turn of another kind: (text, kind).
-        self._expected: list[tuple[str, str]] = []
+        # Text on its way into the call as a user turn of another kind:
+        # (text, kind, text shown for it), each with its whitespace tidied.
+        self._expected: list[tuple[str, str, str]] = []
 
     def attach(self, aggregators: LLMContextAggregatorPair) -> None:
         user, assistant = aggregators.user(), aggregators.assistant()
@@ -307,7 +310,8 @@ class TurnRecorder:
 
         @user.event_handler("on_user_turn_message_added")
         async def on_user_turn(aggregator, message: UserTurnMessageAddedMessage) -> None:
-            await self._save("user", message.content, kind=self._kind_of(message.content))
+            content, kind = self._shown_of(message.content)
+            await self._save("user", content, kind=kind, context=message.content)
 
         @assistant.event_handler("on_assistant_turn_started")
         async def on_assistant_started(aggregator) -> None:
@@ -329,19 +333,24 @@ class TurnRecorder:
             if self._after_reply:
                 self._after_reply()
 
-    def expect(self, text: str, kind: str) -> None:
+    def expect(self, text: str, kind: str, shown: str | None = None) -> None:
         """``text`` is on its way as (part of) a user turn: the message it ends up in
-        is of ``kind``."""
-        self._expected.append((" ".join(text.split()), kind))
+        is of ``kind``, and shows ``shown`` (by default ``text``) where it is. The
+        context keeps ``text``."""
+        text = " ".join(text.split())
+        self._expected.append((text, kind, text if shown is None else " ".join(shown.split())))
 
-    def _kind_of(self, content: str) -> str | None:
-        """The kind of a user message: that of the text expected in it, if any (taken
-        off the list), else none."""
+    def _shown_of(self, content: str) -> tuple[str, str | None]:
+        """A user message as it is shown and stored, with the text expected in it
+        shown as given (taken off the list), and its kind: that of the first expected
+        text in it, else none."""
         content = " ".join(content.split())
-        found = [(text, kind) for text, kind in self._expected if text in content]
+        found = [entry for entry in self._expected if entry[0] in content]
         for entry in found:
             self._expected.remove(entry)
-        return found[0][1] if found else None
+            text, _, shown = entry
+            content = content.replace(text, shown, 1)
+        return content, (found[0][1] if found else None)
 
     async def resume(self) -> None:
         """The next reply goes on with the last one, if that was a reply: it was cut
@@ -1061,11 +1070,15 @@ class Bot:
                 memory.request_fold()
             send({"type": "notice", "key": "context", "message": message})
 
-        async def type_text(text: str, kind: str | None = None) -> None:
+        async def type_text(text: str, kind: str | None = None, shown: str | None = None) -> None:
             what = "a photo's description" if kind == PHOTO else "a typed message"
             logger.info(f"Call {pc_id}: {what} of {len(text)} characters")
             if kind:
-                recorder.expect(text, kind)
+                recorder.expect(text, kind, shown)
+            if shown is not None:
+                # Before the text's transcription, which comes through the pipeline:
+                # the page shows ``shown`` where it finds ``text``.
+                send({"type": "shown-as", "text": text, "shown": shown})
             await typed.send(text)
 
         def describing(on: bool) -> None:
