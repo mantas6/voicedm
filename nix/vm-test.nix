@@ -5,7 +5,7 @@
 # and a client machine that checks the API and makes one real
 # WebRTC call (Silero VAD and Whisper run on the server, so the hardened unit is
 # shown to run inference, not just to start), with a typed message after the spoken
-# question.
+# question; then a tool is set up, tried, and called by the model in a second call.
 {
   pkgs,
   module,
@@ -66,6 +66,7 @@ pkgs.testers.runNixOSTest {
     systemd.services.fake-ollama-2 = stub "ollama" 11435 "second-model:latest 8192";
     systemd.services.fake-chatterbox = stub "chatterbox" 8004 "";
     systemd.services.fake-chatterbox-2 = stub "chatterbox" 8005 "second-voice.wav";
+    systemd.services.fake-tool = stub "tool" 8090 "";
     networking.firewall.enable = true;
     virtualisation.memorySize = 2048;
     virtualisation.cores = 2;
@@ -132,7 +133,7 @@ pkgs.testers.runNixOSTest {
             "parameter_size": "1B",
             "quantization_level": "Q4_K_M",
             "family": "stub",
-            "capabilities": ["completion"],
+            "capabilities": ["completion", "tools"],
             "loaded": False,
             "reasoned": False,
         }, models
@@ -353,7 +354,7 @@ pkgs.testers.runNixOSTest {
             timeout=60,
         )
         requests = server.succeed("journalctl -u fake-ollama-2 | grep 'ollama /api/chat'")
-        assert "last=\"[Not from the user] Pause the conversation here." in requests, requests
+        assert "last=user:\"[Not from the user] Pause the conversation here." in requests, requests
 
     with subtest("every request to Ollama carries the session's context size and time"):
         requests = server.succeed("journalctl -u fake-ollama-2 | grep 'ollama /api/'")
@@ -372,7 +373,7 @@ pkgs.testers.runNixOSTest {
         assert [line.split("think=")[1].split()[0] for line in chats[:2]] == ["True", "None"], chats
         assert sum("think=True" in line for line in requests.splitlines()) == 1, requests
         # The silence went to the model with the session's own text.
-        assert 'last="Go on with the story."' in requests, requests
+        assert 'last=user:"Go on with the story."' in requests, requests
         server.succeed("journalctl -u voicedm | grep -q 'Ollama refused think=True'")
         # That Ollama gives the model only 8192, and the server notices.
         server.succeed(
@@ -456,5 +457,61 @@ pkgs.testers.runNixOSTest {
         assert stored["system_prompt"] == "VM test", stored
         assert stored["name"] == "Paris is the capital of France", stored
         assert stored["title"] == stored["name"], stored
+
+    with subtest("a tool is set up, its header kept secret, and tried"):
+        weather = {
+            "name": "weather",
+            "description": "The weather now in a city.",
+            "url": "http://127.0.0.1:8090/weather/{city}",
+            "parameters": [{"name": "city", "type": "text", "required": True}],
+            "headers": [{"name": "X-Api-Key", "value": "vm-secret"}],
+        }
+        tool = send("POST", "/api/tools", weather)
+        assert tool["headers"] == [{"name": "X-Api-Key", "set": True}], tool
+        listed = client.succeed("curl -sf http://server:8780/api/tools")
+        assert "vm-secret" not in listed, listed
+        draft = {**weather, "headers": [{"name": "X-Api-Key", "value": ""}]}
+        tried = send(
+            "POST", "/api/tools/try",
+            {"tool": draft, "id": tool["id"], "arguments": {"city": "Oslo"}},
+        )
+        print(tried)
+        assert (tried["outcome"], tried["status"]) == ("ok", 200), tried
+        assert tried["result"] == '{"city":"Oslo","sky":"sunny"}', tried
+        server.succeed(
+            "journalctl -u fake-tool | grep -q 'GET /weather/Oslo key=vm-secret "
+            "agent=voicedm/'"
+        )
+
+    with subtest("in a call the model calls the tool and answers with its result"):
+        server.succeed("systemctl start fake-chatterbox-2")
+        server.wait_for_open_port(8005)
+        # No silence timer: the call's last messages are the tool's exchange.
+        send("PATCH", f"/api/sessions/{created['id']}", {"silence_timeout": 0})
+        heard = client.succeed(
+            "${callClientPython} ${../scripts/call_client.py} --url http://server:8780 "
+            f"--session {created['id']} --type 'What is the weather in Paris?' "
+            "--duration 25 2>&1"
+        )
+        print(heard)
+        messages = get(f"/api/sessions/{created['id']}")["messages"]
+        print(messages[-4:])
+        asked, called, result, answer = messages[-4:]
+        assert asked["content"] == "What is the weather in Paris?", messages
+        assert called["content"] == "Let me look that up.", called
+        assert called["tool_calls"][0]["function"]["arguments"] == {"city": "Paris"}, called
+        assert result["role"] == "tool", result
+        assert result["content"] == '{"city":"Paris","sky":"sunny"}', result
+        assert (result["tool"]["name"], result["tool"]["outcome"]) == ("weather", "ok"), result
+        assert answer["content"] == "It is sunny in Paris.", answer
+        assert "'type': 'tool', 'state': 'running'" in heard, heard
+        assert "'type': 'tool', 'state': 'done'" in heard, heard
+        server.succeed("journalctl -u fake-tool | grep -q 'GET /weather/Paris key=vm-secret'")
+        server.succeed("journalctl -u voicedm | grep -q 'Tool weather: GET → HTTP 200'")
+        requests = server.succeed("journalctl -u fake-ollama-2 | grep 'ollama /api/chat'")
+        assert "tools=1 last=tool:" in requests, requests
+        # The header's value, the arguments and the answer are never logged.
+        server.fail("journalctl -u voicedm | grep -q 'vm-secret'")
+        server.fail("journalctl -u voicedm | grep -q 'sunny'")
   '';
 }

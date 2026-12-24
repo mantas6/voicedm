@@ -97,6 +97,14 @@ def think_refused(error: UpstreamError) -> bool:
     return error.status != 404 and "think" in QUOTED.sub("", error.detail).lower()
 
 
+def tools_refused(error: UpstreamError) -> bool:
+    """Whether Ollama refused a request because it sent tools: HTTP 400 with "<model>
+    does not support tools" for a model whose template takes none."""
+    if error.kind != "status" or error.status != 400:
+        return False
+    return "tools" in QUOTED.sub("", error.detail).lower()
+
+
 OLLAMA = "the language model server (Ollama)"
 CHATTERBOX = "the voice server (Chatterbox)"
 # Words in Ollama's reason for a failure that say memory ran out: on loading a model
@@ -196,6 +204,7 @@ class Upstreams:
         chatterbox: dict[str, str],
         client: httpx.AsyncClient,
         tts_timeout: float = 120.0,
+        tool_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not ollama:
             raise ValueError("at least one Ollama server is needed")
@@ -205,6 +214,9 @@ class Upstreams:
         self.chatterbox = {name: url.rstrip("/") for name, url in chatterbox.items()}
         self.client = client
         self.tts_timeout = tts_timeout
+        # What the tools' requests go through: the network (None), or a fake one in
+        # tests. Each request has a client of its own (see ``tools.call_tool``).
+        self.tool_transport = tool_transport
         # What ``/api/show`` said a model can do, by server, name and digest (``shown``).
         self._shown: dict[tuple[str, str, str | None], list[str]] = {}
 
@@ -402,6 +414,19 @@ class Upstreams:
         found = next((m for m in models if m["name"] == model), None)
         return None if found is None else "vision" in found["capabilities"]
 
+    async def uses_tools(self, model: str, server: str | None) -> bool | None:
+        """Whether ``model`` on ``server`` can be given tools (its capabilities have
+        ``tools``); None when that cannot be told: it is not installed there, the
+        server cannot be asked, or it lists no capabilities at all (an older Ollama)."""
+        try:
+            models = await self.installed_models(server, capabilities=True)
+        except UpstreamError:
+            return None
+        found = next((m for m in models if m["name"] == model), None)
+        if found is None or not found["capabilities"]:
+            return None
+        return "tools" in found["capabilities"]
+
     async def list_models(self, server: str | None = None) -> list[str]:
         """The names of the models installed on one Ollama server, in the order it
         lists them."""
@@ -536,6 +561,7 @@ class Upstreams:
         keep_alive: int,
         think: bool | None,
         reply_tokens: int | None = None,
+        tools: list[dict] | None = None,
     ) -> str:
         """A one-off chat completion on Ollama's native API, not streamed; the reply text.
 
@@ -543,11 +569,17 @@ class Upstreams:
         ``limit`` bounds the whole request, in seconds. Any reasoning comes apart from
         the text (``message.thinking``) and is dropped. ``reply_tokens`` caps the reply
         (Ollama's ``num_predict``).
+
+        ``tools`` are sent as a reply request of the call sends them, so that the
+        prompt starts as the call's did; a tool the model calls in its answer is never
+        run, and the answer is only its text.
         """
         url = f"{self.ollama_url(server)}/api/chat"
         body = ollama_body(
             model, context_size, keep_alive, think=think, messages=messages, stream=False
         )
+        if tools:
+            body["tools"] = tools
         if reply_tokens:
             body["options"]["num_predict"] = reply_tokens
         reply = await self._request("POST", url, limit, json=body)
@@ -569,11 +601,13 @@ class Upstreams:
         context_size: int,
         keep_alive: int,
         think: bool | None,
+        tools: list[dict] | None = None,
     ) -> AsyncIterator[dict]:
         """A streamed chat completion on Ollama's native API: each piece of the answer
-        as Ollama sends it (``message.content``, ``message.thinking``; the last one has
-        ``done`` and the token counts). Raises ``UpstreamError`` on failure, also for
-        an error Ollama reports in the middle of the answer.
+        as Ollama sends it (``message.content``, ``message.thinking``,
+        ``message.tool_calls`` when ``tools`` were sent; the last one has ``done`` and
+        the token counts). Raises ``UpstreamError`` on failure, also for an error
+        Ollama reports in the middle of the answer.
 
         Leaving the iteration early (an interruption) closes the connection, which
         makes Ollama stop generating.
@@ -582,6 +616,8 @@ class Upstreams:
         body = ollama_body(
             model, context_size, keep_alive, think=think, messages=messages, stream=True
         )
+        if tools:
+            body["tools"] = tools
         try:
             async with self.client.stream(
                 "POST", url, json=body, timeout=OLLAMA_CHAT_TIMEOUT
@@ -787,8 +823,11 @@ def usage(reply: dict) -> str:
     def seconds(key: str) -> float:
         return (reply.get(key) or 0) / 1e9  # Ollama reports nanoseconds
 
+    # How many of the prompt's tokens came from the cache, when Ollama says.
+    cached = reply.get("prompt_eval_cached_count")
+    from_cache = f" ({cached} of them cached)" if isinstance(cached, int) else ""
     return (
-        f"{reply.get('prompt_eval_count')} prompt tokens in "
+        f"{reply.get('prompt_eval_count')} prompt tokens{from_cache} in "
         f"{seconds('prompt_eval_duration'):.1f}s, {reply.get('eval_count')} reply tokens "
         f"in {seconds('eval_duration'):.1f}s, loaded in {seconds('load_duration'):.1f}s, "
         f"{seconds('total_duration'):.1f}s in total"

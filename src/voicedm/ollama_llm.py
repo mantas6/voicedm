@@ -27,13 +27,22 @@ count as it grows (``ReasoningCount``), never the reasoning itself.
 
 A setting must never make a call fail: a ``think`` value Ollama refuses for a model
 is sent once more without it and then left out for that model (``ThinkOption``).
+
+With tools (see ``tools``), a reply may take several requests: while the model calls
+tools, the words it said are spoken at once (``SpeakNowFrame``), the tools run, and
+the request goes again with the calls and their results, all within the one reply
+(``_process_context``). ``rounds`` holds the reply's rounds for the assistant
+aggregator, which puts them into the context exactly as the requests sent them (see
+``replies``). Every call kept has a result, also when the reply is cut off while a
+tool runs (``_settle``); the request itself is not stopped then.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any
@@ -55,7 +64,36 @@ from pipecat.utils.errors import ErrorCategory, classify_http_status_code
 from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 from voicedm.config import DEFAULT_CONTEXT_SIZE, DEFAULT_KEEP_ALIVE, DEFAULT_REASONING
-from voicedm.upstream import UpstreamError, Upstreams, think_option, think_refused, usage
+from voicedm.replies import continued
+from voicedm.tools import (
+    CUT_OFF,
+    INTERRUPTED,
+    MAX_CALLS_PER_ROUND,
+    MAX_TOOL_ROUNDS,
+    ROUNDS_USED,
+    TOO_MANY_CALLS,
+    ToolResult,
+    ToolRound,
+    ToolSet,
+    call_arguments,
+    call_name,
+    call_tool,
+    not_run,
+    result_meta,
+    round_messages,
+)
+from voicedm.tts_chatterbox import SpeakNowFrame
+from voicedm.upstream import (
+    UpstreamError,
+    Upstreams,
+    think_option,
+    think_refused,
+    tools_refused,
+    usage,
+)
+
+# async () -> the tools a reply may use (None: none), asked at the start of each reply
+ToolSource = Callable[[], Awaitable[ToolSet | None]]
 
 
 def reply_room(window: int) -> int:
@@ -339,8 +377,14 @@ class ReasoningCount:
         return self.words
 
 
-def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """Chat messages as Ollama's native API takes them: a role and text content."""
+# Fields of a chat message that Ollama takes besides its role and content: a reply's
+# tool calls, and the tool and call a tool's result answers.
+TOOL_FIELDS = ("tool_calls", "tool_name", "tool_call_id")
+
+
+def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Chat messages as Ollama's native API takes them: a role and text content, and
+    the fields of tool calls and their results (``TOOL_FIELDS``) as they are."""
     result = []
     for message in messages:
         content = message.get("content") or ""
@@ -348,8 +392,20 @@ def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
             content = "".join(
                 part.get("text", "") for part in content if part.get("type") == "text"
             )
-        result.append({"role": message["role"], "content": content})
+        converted: dict[str, Any] = {"role": message["role"], "content": content}
+        for name in TOOL_FIELDS:
+            if message.get(name):
+                converted[name] = message[name]
+        result.append(converted)
     return result
+
+
+# The page's notice for a model that cannot be given tools.
+def tools_left_out(model: str) -> str:
+    return (
+        f"The model “{model}” cannot use tools, so none are sent to it. Pick a model "
+        "that can (its details say “tools”) to use them."
+    )
 
 
 class OllamaChatLLMService(LLMService):
@@ -376,6 +432,8 @@ class OllamaChatLLMService(LLMService):
         server: str | None = None,
         settings: OllamaChatSettings | None = None,
         think: ThinkOption | None = None,
+        tools: ToolSource | None = None,
+        on_tools_left_out: Callable[[str], None] | None = None,
         **kwargs,
     ) -> None:
         store = OllamaChatSettings(
@@ -411,6 +469,23 @@ class OllamaChatLLMService(LLMService):
         # or reloads the model, and after another request of the call took the cache
         # (a summary). A title request at the end of the call needs it (see naming).
         self.chat_cached: tuple[int, int] | None = None
+        # The tools each reply may use, asked for at its start (None: no tools).
+        self.tool_source = tools
+        self.on_tools_left_out = on_tools_left_out or (lambda message: None)
+        # The tools the last request sent (None: none), as sent: a request asked at
+        # the end of the chat sends the same, so its prompt starts as the chat's.
+        self.tools_sent: list[dict] | None = None
+        # The rounds of tool calls of the current (or last) reply (see ``replies``).
+        self.rounds: list[ToolRound] = []
+        # Whether each model (server, name) can be given tools, once asked, and the
+        # models told of as unable, this call.
+        self._uses_tools: dict[tuple[str | None, str], bool | None] = {}
+        self._told_no_tools: set[tuple[str | None, str]] = set()
+        # Tool requests still running after the reply that made them was cut off:
+        # they are not stopped (they may have taken effect), only no longer waited for.
+        self._orphans: set[asyncio.Task] = set()
+        # The call being run: (its round, its place there, the request's task).
+        self._running: tuple[ToolRound, int, asyncio.Task] | None = None
         self._register_event_handler("on_context_changed")
 
     def can_generate_metrics(self) -> bool:
@@ -443,22 +518,164 @@ class OllamaChatLLMService(LLMService):
         return ollama_messages(params["messages"])
 
     async def _process_context(self, context: LLMContext) -> None:
+        """One reply: a request, and while the model calls tools (and may), the tools
+        run and the request goes again with their results, all in the one reply."""
         self._log_llm_response(context)
-        messages = await self._request_messages(context)
+        base = await self._request_messages(context)
         model, size, window = self._settings.model, self._settings.context_size, self.window
         server = self.server
-        think = self.think.value(self._settings.reasoning, model, server)
+        tools = await self._reply_tools(model, server)
         await self.start_ttfb_metrics()
+        rounds = self.rounds = []
         try:
-            done = await self._stream_reply(messages, model, server, size, think)
-        except UpstreamError as e:
-            # Refused before anything was written: once more without the option.
-            if not self.think.refused(e, think, model, server):
-                raise
-            done = await self._stream_reply(messages, model, server, size, None)
-        if done:
-            self.chat_cached = (done.get("prompt_eval_count") or 0, done.get("eval_count") or 0)
-            await self._report_usage(done, model, window)
+            while True:
+                messages = [dict(m) for m in base]
+                texts = [self.written[r.start : r.end] for r in rounds]
+                round_messages(messages, rounds, texts, continued)
+                # Once the rounds are used up the model gets no more answers but the
+                # one saying so; calls it still makes are not run, and the reply ends.
+                last = len(rounds) > MAX_TOOL_ROUNDS
+                start = len(self.written)
+                done, calls = await self._request(messages, model, server, size, tools)
+                if done:
+                    self.chat_cached = (
+                        done.get("prompt_eval_count") or 0,
+                        done.get("eval_count") or 0,
+                    )
+                    await self._report_usage(done, model, window)
+                if not calls or tools is None:
+                    return
+                round_ = ToolRound(start, len(self.written), calls, [None] * len(calls))
+                rounds.append(round_)
+                if round_.end > round_.start:
+                    await self.push_frame(SpeakNowFrame())
+                used_up = len(rounds) > MAX_TOOL_ROUNDS
+                if used_up:
+                    logger.info(f"{self}: tools called after {MAX_TOOL_ROUNDS} rounds; not run")
+                await self._run_round(round_, tools, used_up)
+                if last:
+                    return
+        finally:
+            self._settle(rounds)
+
+    async def _request(
+        self,
+        messages: list[dict],
+        model: str,
+        server: str | None,
+        size: int,
+        tools: ToolSet | None,
+    ) -> tuple[dict | None, list[dict]]:
+        """One request of the reply: its last piece and the tools it called. A
+        ``think`` value or tools the server refuses for the model are left out, and
+        the request goes again without them (nothing was written then)."""
+        think = self.think.value(self._settings.reasoning, model, server)
+        while True:
+            definitions = tools.definitions if tools is not None else None
+            self.tools_sent = definitions
+            try:
+                return await self._stream_reply(messages, model, server, size, think, definitions)
+            except UpstreamError as e:
+                if self.think.refused(e, think, model, server):
+                    think = None
+                elif definitions and tools_refused(e):
+                    logger.warning(f"Ollama refused tools for {model} on {server}: {e.detail}")
+                    self._no_tools(model, server)
+                    tools = None
+                else:
+                    raise
+
+    async def _reply_tools(self, model: str, server: str | None) -> ToolSet | None:
+        """The tools this reply may use: the source's, unless the model cannot take
+        them (the page is told so, once a call)."""
+        if self.tool_source is None:
+            return None
+        try:
+            tools = await self.tool_source()
+        except Exception:
+            logger.exception(f"{self}: could not read the tools; this reply has none")
+            return None
+        if tools is None:
+            return None
+        key = (server, model)
+        if key not in self._uses_tools:
+            self._uses_tools[key] = await self.upstreams.uses_tools(model, server)
+        if self._uses_tools[key] is False:
+            self._no_tools(model, server)
+            return None
+        return tools
+
+    def _no_tools(self, model: str, server: str | None) -> None:
+        key = (server, model)
+        self._uses_tools[key] = False
+        if key not in self._told_no_tools:
+            self._told_no_tools.add(key)
+            self.on_tools_left_out(tools_left_out(model))
+
+    async def _run_round(self, round_: ToolRound, tools: ToolSet, used_up: bool) -> None:
+        """Run a round's calls one after the other, each result in place as it comes.
+        The same call twice in a round runs once; more than ``MAX_CALLS_PER_ROUND``
+        calls, a tool that does not exist and calls after the rounds were used up are
+        answered without running anything."""
+        ran: dict[str, ToolResult] = {}
+        for i, call in enumerate(round_.calls):
+            name, arguments = call_name(call), call_arguments(call)
+            tool = tools.get(name)
+            key = json.dumps([name, arguments], sort_keys=True, ensure_ascii=False)
+            if used_up:
+                result = not_run(ROUNDS_USED)
+            elif tool is None:
+                result = not_run(f"There is no tool called “{name}”.")
+            elif key in ran:
+                result = ran[key]
+            elif len(ran) >= MAX_CALLS_PER_ROUND:
+                result = not_run(TOO_MANY_CALLS)
+            else:
+                await self._tell_tool({"state": "running", "name": name, "arguments": arguments})
+                task = asyncio.create_task(
+                    call_tool(tool, arguments, transport=self.upstreams.tool_transport)
+                )
+                self._orphans.add(task)
+                task.add_done_callback(self._orphans.discard)
+                self._running = (round_, i, task)
+                # Shielded: an interruption stops waiting, not the request.
+                result = await asyncio.shield(task)
+                self._running = None
+                ran[key] = result
+            round_.results[i] = result
+            await self._tell_tool(
+                {"state": "done", **result_meta(call, result), "result": result.text}
+            )
+
+    def _settle(self, rounds: list[ToolRound]) -> None:
+        """Give every call of the reply a result, also when it was cut off: the
+        result that came, else that it was interrupted (the request had gone out) or
+        not run."""
+        running, self._running = self._running, None
+        for round_ in rounds:
+            for i, result in enumerate(round_.results):
+                if result is not None:
+                    continue
+                if running and running[0] is round_ and running[1] == i:
+                    task = running[2]
+                    if task.done() and not task.cancelled() and task.exception() is None:
+                        round_.results[i] = task.result()
+                    else:
+                        round_.results[i] = ToolResult(INTERRUPTED, CUT_OFF)
+                        task.add_done_callback(self._orphan_done)
+                else:
+                    round_.results[i] = not_run("Not run: the reply was cut off first.")
+
+    @staticmethod
+    def _orphan_done(task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is None:
+            result = task.result()
+            logger.info(f"A tool call cut off with its reply ended: {result.outcome}")
+
+    async def _tell_tool(self, data: dict) -> None:
+        """Tell the page a tool is running or has answered, in order with the reply's
+        text (as the reasoning count)."""
+        await self.push_frame(RTVIServerMessageFrame(data={"type": "tool", **data}))
 
     async def _stream_reply(
         self,
@@ -467,10 +684,12 @@ class OllamaChatLLMService(LLMService):
         server: str | None,
         size: int,
         think: bool | None,
-    ) -> dict | None:
-        """Stream one reply, pushing its text and the count of its reasoned words;
-        the last piece, with the token counts."""
+        tools: list[dict] | None = None,
+    ) -> tuple[dict | None, list[dict]]:
+        """Stream one answer, pushing its text and the count of its reasoned words;
+        the last piece, with the token counts, and the tool calls, as they came."""
         done: dict | None = None
+        calls: list[dict] = []
         count = ReasoningCount()
 
         def reasoning(text: str) -> None:
@@ -488,6 +707,7 @@ class OllamaChatLLMService(LLMService):
             context_size=size,
             keep_alive=self._settings.keep_alive,
             think=think,
+            tools=tools,
         )
         try:
             async with aclosing(stream) as pieces:
@@ -501,6 +721,9 @@ class OllamaChatLLMService(LLMService):
                     await self._report_reasoning(count.due(now=bool(text)))
                     if text:
                         await self._push_llm_text(text)
+                    found = message.get("tool_calls")
+                    if isinstance(found, list):
+                        calls.extend(c for c in found if isinstance(c, dict))
                     if piece.get("done"):
                         done = piece
             text = inline.flush()
@@ -513,7 +736,7 @@ class OllamaChatLLMService(LLMService):
             await self._push_llm_text(text)
         if think is False and inline.unopened:
             self.think.ignored(model, server)
-        return done
+        return done, calls
 
     @staticmethod
     def _interrupted() -> bool:
@@ -565,7 +788,7 @@ class OllamaChatLLMService(LLMService):
             await self.push_frame(frame, direction)
             return
         try:
-            self.written = ""
+            self.written, self.rounds = "", []
             await self.push_frame(LLMFullResponseStartFrame())
             await self.start_processing_metrics()
             await self._process_context(frame.context)

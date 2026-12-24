@@ -48,6 +48,7 @@ next reply slow: see ``CallMemory``.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -77,6 +78,7 @@ from voicedm.ollama_llm import (
     reply_room,
 )
 from voicedm.sound_tags import spoken_system_prompt
+from voicedm.tools import call_arguments, call_name, definitions_text
 from voicedm.upstream import OLLAMA, UpstreamError, explain
 
 if TYPE_CHECKING:
@@ -126,16 +128,33 @@ def summary_instruction(summary: str) -> str:
     return f"{SUMMARY_HEADER}\n{summary}" if summary else ""
 
 
+def in_chat(message: dict) -> bool:
+    """Whether a stored message is part of the chat: words of the user or the model,
+    a reply that called tools (with words or without), or a tool's result."""
+    if message["role"] == "tool":
+        return True
+    return message["role"] in ("user", "assistant") and bool(
+        message["content"].strip() or message.get("tool_calls")
+    )
+
+
 def recent_messages(session: dict, messages: list[dict]) -> list[dict]:
     """The stored messages not folded into the session's summary yet."""
     upto = session.get("summary_upto")
-    return [
-        m
-        for m in messages
-        if (upto is None or m["id"] > upto)
-        and m["role"] in ("user", "assistant")
-        and m["content"].strip()
-    ]
+    return [m for m in messages if (upto is None or m["id"] > upto) and in_chat(m)]
+
+
+def message_size(message: dict) -> int:
+    """Characters a message takes in a prompt, roughly: its text and its tool calls
+    (stored or as a request sends them)."""
+    calls = message.get("tool_calls")
+    return len(message["content"]) + (len(json.dumps(calls, ensure_ascii=False)) if calls else 0)
+
+
+def cuttable(messages: list[dict], i: int) -> bool:
+    """Whether a fold may end before ``messages[i]``: anywhere but before a tool's
+    result, which must stay with the call it answers."""
+    return i >= len(messages) or messages[i]["role"] != "tool"
 
 
 def context_text(message: dict) -> str:
@@ -145,7 +164,22 @@ def context_text(message: dict) -> str:
     return message.get("context_text") or message["content"]
 
 
-def build_context(session: dict, messages: list[dict]) -> list[dict[str, str]]:
+def context_message(message: dict) -> dict[str, Any]:
+    """A stored message as the call's context held it: the text (``context_text``),
+    a reply's tool calls as they came, a result with the tool and call it answers."""
+    if message["role"] == "tool":
+        meta = message.get("tool") or {}
+        result = {"role": "tool", "content": message["content"], "tool_name": meta.get("name", "")}
+        if meta.get("id"):
+            result["tool_call_id"] = meta["id"]
+        return result
+    built: dict[str, Any] = {"role": message["role"], "content": context_text(message)}
+    if message.get("tool_calls"):
+        built["tool_calls"] = message["tool_calls"]
+    return built
+
+
+def build_context(session: dict, messages: list[dict]) -> list[dict[str, Any]]:
     """The chat messages a call on ``session`` starts from: those after the summary.
 
     The system prompt and the summary are not part of them: they make up the LLM
@@ -154,11 +188,10 @@ def build_context(session: dict, messages: list[dict]) -> list[dict[str, str]]:
     first request starts exactly as that call's last one did and Ollama reads only
     the new turn. An interrupted reply is replayed as far as it was spoken, which is
     all that is stored of it. A tail over the budget is folded by the call's
-    ``CallMemory`` once the call has connected.
+    ``CallMemory`` once the call has connected. A reply that called tools is its
+    messages as the call's requests sent them, calls and results byte for byte.
     """
-    return [
-        {"role": m["role"], "content": context_text(m)} for m in recent_messages(session, messages)
-    ]
+    return [context_message(m) for m in recent_messages(session, messages)]
 
 
 def fold_count(messages: list[dict], budget: int, overhead: int = 0) -> int:
@@ -167,16 +200,18 @@ def fold_count(messages: list[dict], budget: int, overhead: int = 0) -> int:
     characters, else about the older half of it.
 
     The cut is the one closest to half the text that leaves the recent window starting
-    with a user message; only if there is none may it start with a reply. At least the
-    newest message always stays.
+    with a user message; only if there is none may it start with a reply, and never
+    with a tool's result. At least the newest message always stays.
     """
-    sizes = [len(m["content"]) + overhead for m in messages]
+    sizes = [message_size(m) + overhead for m in messages]
     total = sum(sizes)
     if total <= budget or len(messages) < 2:
         return 0
     folded = list(accumulate(sizes))  # folded[i - 1]: text folded when cutting at i
-    cuts = range(1, len(messages))
-    preferred = [i for i in cuts if messages[i]["role"] == "user"] or list(cuts)
+    cuts = [i for i in range(1, len(messages)) if cuttable(messages, i)]
+    if not cuts:
+        return 0
+    preferred = [i for i in cuts if messages[i]["role"] == "user"] or cuts
     # Closest to half; on a tie, fold more.
     return min(preferred, key=lambda i: (abs(2 * folded[i - 1] - total), -i))
 
@@ -234,8 +269,11 @@ def keep_cut(messages: list[dict], keep: int) -> int:
     """How many of the oldest ``messages`` to fold so that the newest ``keep`` stay:
     all the others, but the kept ones start with a user message where they can, by
     keeping a few more. With ``keep`` 0 everything up to the last reply goes (a user
-    message after it, whose reply may be under way, stays)."""
+    message after it, whose reply may be under way, stays). The kept ones never start
+    with a tool's result: its call stays with it."""
     start = len(messages) - keep
+    while 0 < start < len(messages) and not cuttable(messages, start):
+        start -= 1
     if start < 1:
         return 0
 
@@ -267,7 +305,7 @@ def fold_plan(
     """
     if keep < 0:
         return fold_count(messages, 0 if now else budget, overhead)
-    sizes = [len(m["content"]) + overhead for m in messages]
+    sizes = [message_size(m) + overhead for m in messages]
     if not now and sum(sizes) <= budget:
         return 0
     cut = keep_cut(messages, keep)
@@ -281,21 +319,32 @@ def fold_within(messages: list[dict], count: int, limit: int, overhead: int = 0)
     ``limit`` characters (with ``overhead`` for each), the newer ones then starting
     with a user message where possible; at least one. For a summary in the chat,
     whose request holds the folded messages and needs room for the instruction."""
-    folded = list(accumulate(len(m["content"]) + overhead for m in messages[:count]))
+    folded = list(accumulate(message_size(m) + overhead for m in messages[:count]))
     if not folded or folded[-1] <= limit:
         return count
-    fits = [i for i in range(1, count + 1) if folded[i - 1] <= limit]
-    preferred = [i for i in fits if messages[i]["role"] == "user"]
-    return max(preferred or fits or [1])
+    cuts = [i for i in range(1, count + 1) if cuttable(messages, i)]
+    fits = [i for i in cuts if folded[i - 1] <= limit]
+    preferred = [i for i in fits if i < len(messages) and messages[i]["role"] == "user"]
+    return max(preferred or fits or cuts[:1] or [count])
 
 
 def transcript(messages: list[dict]) -> str:
+    """The messages as lines of text for a summary: who said what, which tools the
+    assistant used with what, and what they answered."""
     lines = []
     for m in messages:
+        if m["role"] == "tool":
+            name = (m.get("tool") or {}).get("name") or "a tool"
+            lines.append(f"Tool {name} answered: {m['content']}")
+            continue
         speaker = "User" if m["role"] == "user" else "Assistant"
         if m.get("interrupted"):
             speaker += " (interrupted)"
-        lines.append(f"{speaker}: {m['content']}")
+        if m["content"].strip():
+            lines.append(f"{speaker}: {m['content']}")
+        for call in m.get("tool_calls") or []:
+            arguments = json.dumps(call_arguments(call), ensure_ascii=False)
+            lines.append(f"Assistant used the tool {call_name(call)} with {arguments}")
     return "\n".join(lines)
 
 
@@ -375,10 +424,13 @@ async def ask_summary(
     *,
     context_size: int,
     keep_alive: int,
+    tools: list[dict] | None = None,
 ) -> str:
     """One summary request, not streamed: the text, still to be cleaned
     (``clean_summary``). A think ``value`` the server refuses is sent once more
-    without it and then left out for the model, as for the replies."""
+    without it and then left out for the model, as for the replies. ``tools`` are
+    sent for a summary in the chat as the chat's requests sent them; a call the
+    model makes instead of writing is not run, and leaves no summary."""
 
     async def ask(value: bool | None) -> str:
         return await upstreams.chat(
@@ -389,6 +441,7 @@ async def ask_summary(
             context_size=context_size,
             keep_alive=keep_alive,
             think=value,
+            tools=tools,
         )
 
     try:
@@ -412,7 +465,8 @@ def chat_summariser(llm: MemoryLLMService, timeout: float) -> ChatSummariser:
 
     The reasoning setting is the replies' own because on some models it changes how
     the prompt is laid out (see the plan, Memory); reasoning comes apart from the text
-    or is cleaned out of it (``clean_summary``).
+    or is cleaned out of it (``clean_summary``). So are the tools the last reply
+    request sent (``tools_sent``): they are near the start of the prompt.
     """
 
     async def summarise(live: list, instruction: str) -> str:
@@ -428,6 +482,7 @@ def chat_summariser(llm: MemoryLLMService, timeout: float) -> ChatSummariser:
             timeout,
             context_size=settings.context_size,
             keep_alive=settings.keep_alive,
+            tools=llm.tools_sent,
         )
 
     return summarise
@@ -448,22 +503,26 @@ def live_prefix(live: list, folded: list[dict]) -> int | None:
     """
 
     def stored_kind(message: Any) -> bool:
-        return (
-            isinstance(message, dict)
-            and message.get("role") in ("user", "assistant")
-            and bool(_normalised(message.get("content")))
+        if not isinstance(message, dict):
+            return False
+        if message.get("role") == "tool":
+            return True
+        return message.get("role") in ("user", "assistant") and bool(
+            _normalised(message.get("content")) or message.get("tool_calls")
         )
+
+    def same(message: dict, stored: dict) -> bool:
+        if message["role"] != stored["role"]:
+            return False
+        if _normalised(message["content"]) != _normalised(context_text(stored)):
+            return False
+        return (message.get("tool_calls") or None) == (stored.get("tool_calls") or None)
 
     i = 0
     for stored in folded:
         while i < len(live) and not stored_kind(live[i]):
             i += 1
-        if i == len(live):
-            return None
-        message = live[i]
-        if message["role"] != stored["role"] or _normalised(message["content"]) != _normalised(
-            context_text(stored)
-        ):
+        if i == len(live) or not same(live[i], stored):
             return None
         i += 1
     return i
@@ -668,7 +727,10 @@ class CallMemory:
         self.compaction = compaction or (lambda: settings)
         self.service = service
         self.budget = budget or (
-            lambda: memory_budget(llm.window, llm.settings.system_instruction or "")
+            lambda: memory_budget(
+                llm.window,
+                (llm.settings.system_instruction or "") + definitions_text(llm.tools_sent),
+            )
         )
         self.notify = notify or (lambda message: None)
         self._task: asyncio.Task | None = None
@@ -746,10 +808,10 @@ class CallMemory:
             plan(CONTEXT_DIFFERS)
             return False
 
-        chars = sum(len(m["content"]) for m in folded)
+        chars = sum(message_size(m) for m in folded)
         logger.info(
             f"Session {self.session_id}: folding {count} of {len(stored)} recent messages "
-            f"({chars} of {sum(len(m['content']) for m in stored)} characters, budget "
+            f"({chars} of {sum(message_size(m) for m in stored)} characters, budget "
             f"{budget}) into the summary, {'in the chat' if in_chat else 'separately'}"
             f"{', as asked' if now else ''}"
         )
@@ -822,18 +884,20 @@ def session_chat_summariser(
     timeout: float,
     *,
     context_size: int,
+    tools: list[dict] | None = None,
 ) -> ChatSummariser:
     """Summarise in the chat of a session without a call: the request a call on it
-    would start with (``session_instruction`` and the messages as ``build_context``
-    gives them) up to the last folded message, with the instruction, on the session's
-    model, server and options. A model still loaded since the last call may have it
-    cached up to the instruction, as the messages are what that call's context held.
-    ``context_size`` is the session's choice as tokens (see ``context``)."""
+    would start with (``session_instruction``, the messages as ``build_context``
+    gives them and the ``tools`` it would send) up to the last folded message, with
+    the instruction, on the session's model, server and options. A model still loaded
+    since the last call may have it cached up to the instruction, as the messages are
+    what that call's context held. ``context_size`` is the session's choice as tokens
+    (see ``context``)."""
 
     async def summarise(messages: list, instruction: str) -> str:
         system = session_instruction(session)
         request = [{"role": "system", "content": system}] if system else []
-        request += [{"role": m["role"], "content": m["content"]} for m in messages]
+        request += [dict(m) for m in messages]
         request = asked_at_end(request, instruction)
         model = session["model"]
         return await ask_summary(
@@ -846,6 +910,7 @@ def session_chat_summariser(
             timeout,
             context_size=context_size,
             keep_alive=session["keep_alive"],
+            tools=tools,
         )
 
     return summarise

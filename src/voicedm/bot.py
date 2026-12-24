@@ -75,7 +75,7 @@ from voicedm.memory import (
 from voicedm.naming import chat_end
 from voicedm.noise import NoiseFilter
 from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOption
-from voicedm.replies import context_aggregators, continued, resume_point
+from voicedm.replies import KeptPart, context_aggregators, continued, resume_point
 from voicedm.silence import SilenceTimer, effective_silence_message
 from voicedm.sound_tags import spoken_system_prompt
 from voicedm.storage import PHOTO, SILENCE, Storage
@@ -87,6 +87,7 @@ from voicedm.stt import (
     SharedWhisperSTTService,
     load_whisper,
 )
+from voicedm.tools import tool_set
 from voicedm.tts_chatterbox import ChatterboxTTSService
 from voicedm.unheard import SpeechStopStrategy
 from voicedm.upstream import CHATTERBOX, OLLAMA, UpstreamError, Upstreams, explain
@@ -279,6 +280,10 @@ class TurnRecorder:
     them, a reply as the assistant aggregator kept it (``kept_text``, the whole
     message when it went on). The next call starts from that text (see
     ``memory.build_context``).
+
+    A reply that called tools is stored as the messages the context holds of it
+    (``_save_parts``): the model's answers with their calls, the results, and the
+    words it ended with, in one transaction.
     """
 
     def __init__(
@@ -326,8 +331,11 @@ class TurnRecorder:
             model = self._reply_model or self._llm_model()
             # The whole reply as the context holds it, taken before anything is awaited.
             context = getattr(aggregator, "kept_text", "") or message.content
+            parts = getattr(aggregator, "kept_parts", None)
             resuming, self._resuming = self._resuming, None
-            if resuming:
+            if parts:
+                await self._save_parts(parts, model, resuming)
+            elif resuming:
                 await self._save_rest(resuming, message.content, message.interrupted, context)
             else:
                 await self._save(
@@ -412,6 +420,49 @@ class TurnRecorder:
                     await self._on_save_error()
                 return
             self._last = (saved["id"], role, content)
+            if self._on_saved:
+                self._on_saved()
+
+    async def _save_parts(
+        self, parts: list[KeptPart], model: str, resuming: tuple[int, str] | None
+    ) -> None:
+        """Store a reply that called tools (``WrittenReplyAggregator.kept_parts``) in
+        one go: each answer of the model with its calls (also one without words), each
+        result, and the words it ended with. A first round that joined the reply it
+        went on with changes that stored message instead."""
+        rows: list[dict[str, Any]] = []
+        update: dict[str, Any] | None = None
+        for part in parts:
+            message = part.message
+            if message["role"] == "tool":
+                rows.append({"role": "tool", "content": message["content"], "tool": part.meta})
+                continue
+            text = message["content"]
+            row = {
+                "role": "assistant",
+                "content": " ".join(text.split()),
+                "model": model,
+                "interrupted": part.cut,
+                "context_text": text,
+                "tool_calls": message.get("tool_calls"),
+            }
+            if part.joined and resuming:
+                update = {**row, "id": resuming[0]}
+            else:
+                rows.append(row)
+        async with self._lock:
+            try:
+                saved = await self.store.add_messages(self.session_id, rows, update=update)
+            except Exception:
+                logger.exception(f"Session {self.session_id}: could not save a reply with tools")
+                if self._on_save_error:
+                    await self._on_save_error()
+                return
+            if saved:
+                last = saved[-1]
+                self._last = (last["id"], last["role"], last["content"])
+            elif update is not None:
+                self._last = (update["id"], "assistant", update["content"])
             if self._on_saved:
                 self._on_saved()
 
@@ -787,6 +838,9 @@ class Bot:
         def think_left_out(message: str) -> None:
             send({"type": "notice", "key": "think", "message": message})
 
+        def tools_left_out(message: str) -> None:
+            send({"type": "notice", "key": "tools", "message": message})
+
         # What did not work of the reasoning setting for a model, shared by the
         # replies and the summaries and with later calls, so none sends it again.
         think = ThinkOption(
@@ -819,6 +873,10 @@ class Bot:
                 reasoning=reasoning,
             ),
             think=think,
+            # The tools that are on, read at the start of each reply, so a change in
+            # the page applies from the next one; none where the server has them off.
+            tools=(lambda: tool_set(store)) if config.tools else None,
+            on_tools_left_out=tools_left_out,
         )
         tts = ChatterboxTTSService(
             base_url=upstreams.chatterbox_url(voice_server),
@@ -842,6 +900,7 @@ class Bot:
         aggregators = context_aggregators(
             context,
             written=lambda: llm.written,
+            rounds=lambda: llm.rounds,
             connected=connection.is_connected,
             user_params=user_aggregator_params(**vad),
             on_unheard=on_unheard,

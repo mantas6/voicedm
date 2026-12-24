@@ -48,9 +48,16 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
-from voicedm.memory import CHARS_PER_TOKEN, MESSAGE_OVERHEAD, asked_at_end, clean_summary
+from voicedm.memory import (
+    CHARS_PER_TOKEN,
+    MESSAGE_OVERHEAD,
+    asked_at_end,
+    clean_summary,
+    message_size,
+)
 from voicedm.ollama_llm import REASONING_TAGS
 from voicedm.storage import SILENCE, auto_title
+from voicedm.tools import definitions_text
 
 if TYPE_CHECKING:
     from pipecat.processors.aggregators.llm_context import LLMContext
@@ -105,10 +112,12 @@ def clean_title(text: str) -> str | None:
     return auto_title(title)
 
 
-def estimate_tokens(messages: list[dict[str, str]]) -> int:
-    """Tokens ``messages`` take at most, at ``CHARS_PER_TOKEN`` with what the chat
-    template adds around each (the memory budget's estimate)."""
-    chars = sum(len(m["content"]) + MESSAGE_OVERHEAD for m in messages)
+def estimate_tokens(messages: list[dict], tools: list[dict] | None = None) -> int:
+    """Tokens ``messages`` (and the ``tools`` sent with them) take at most, at
+    ``CHARS_PER_TOKEN`` with what the chat template adds around each message (the
+    memory budget's estimate)."""
+    chars = sum(message_size(m) + MESSAGE_OVERHEAD for m in messages)
+    chars += len(definitions_text(tools))
     return -(-chars // CHARS_PER_TOKEN)
 
 
@@ -119,8 +128,9 @@ class ChatEnd:
 
     ``messages`` are the request's messages, the system instruction first; ``window``
     is the context the model really got (``context_size`` is what every request asks
-    for); ``think`` is the value the replies send; ``tokens`` is how many tokens the
-    chat takes, at most as far as can be told.
+    for); ``think`` is the value the replies send, and ``tools`` the tools the last
+    one sent (sent again, never run); ``tokens`` is how many tokens the chat takes, at
+    most as far as can be told.
     """
 
     session_id: int
@@ -130,8 +140,9 @@ class ChatEnd:
     window: int
     keep_alive: int
     think: bool | None
-    messages: list[dict[str, str]]
+    messages: list[dict]
     tokens: int
+    tools: list[dict] | None = None
 
 
 async def chat_end(session_id: int, llm: MemoryLLMService, context: LLMContext) -> ChatEnd | None:
@@ -154,7 +165,8 @@ async def chat_end(session_id: int, llm: MemoryLLMService, context: LLMContext) 
         messages=messages,
         # Ollama's count of the last request and its reply (with any reasoning, so
         # rather more), or the estimate if the context grew since.
-        tokens=max(prompt + reply, estimate_tokens(messages)),
+        tokens=max(prompt + reply, estimate_tokens(messages, llm.tools_sent)),
+        tools=llm.tools_sent,
     )
 
 
@@ -263,6 +275,7 @@ class SessionNamer:
             keep_alive=end.keep_alive,
             think=end.think,
             reply_tokens=predict,
+            tools=end.tools,
         )
         title = clean_title(text)
         if title is None:

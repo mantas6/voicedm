@@ -1256,6 +1256,135 @@ values are stored unencrypted in the database. A tool's answer is read by the mo
 like any other text, so an answer can steer the model (into calling another tool, for
 one): a tool that changes things should only be on when that is wanted.
 
+#### Tools in a call
+
+Each reply asks for the tools at its start (`tools.tool_set`: the ones that are on,
+unless "Use tools" is off), so a change in the page applies from the next reply; a
+reply under way keeps what it started with. They are sent as Ollama's `tools` when
+there are any and the session's model can take them: its capabilities (`/api/tags`,
+asked once a call) list `tools`. A model whose capabilities are known and lack it gets
+none, and the page gets a notice (`{"type": "notice", "key": "tools"}`) saying so,
+once a call. When they cannot be told (an older Ollama), the tools are sent, and if
+Ollama refuses them ("does not support tools", HTTP 400) the request goes again
+without them and the model gets none for the rest of the call, as for a refused
+`think` (both can be left out of one request in turn).
+
+The tool loop is the LLM service's own (`OllamaChatLLMService._process_context`), not
+Pipecat's function calling, so that every request of a reply is built from the same
+messages the context will hold:
+
+1. The model's answer streams in as usual; its words go to the voice, and
+   `tool_calls` are gathered from every piece (a model may send several calls in
+   separate pieces) as Ollama sent them.
+2. With calls, the round is noted (`ToolRound`: where its words start and end in the
+   reply's text, the calls, their results), and the voice is told to speak what it
+   holds (`SpeakNowFrame`): Pipecat's sentence aggregator keeps the end of the text
+   until it sees the next words, which would hold "Let me check." until the tool had
+   answered.
+3. The calls run one after the other. The page gets `{"type": "tool", "state":
+   "running", "name", "arguments"}` before each and `{"type": "tool", "state": "done",
+   "name", "id", "arguments", "outcome", "status", "ms", "result"}` after it, in order
+   with the reply's text. A tool that does not exist gets "There is no tool called
+   “x”.", the same call twice in a round runs once (both get its result), and more
+   than four calls in a round get "Not run: at most 4 tools are run at a time." The
+   model is told each of these as the call's result, and never anything invented.
+4. The request goes again: the same messages, then for each round so far the model's
+   answer (`{"role": "assistant", "content": its words, "tool_calls": the calls as
+   they came}`) and a result for each call (`{"role": "tool", "content": the result,
+   "tool_name", "tool_call_id"}`), as Ollama's documentation asks.
+5. Until the model answers in words. Three rounds run tools; calls in a fourth get
+   "Not run: this reply has used tools 3 times already. Answer with what you have."
+   and the model is asked once more; calls in the answer to that are answered the
+   same and the reply ends there, so a model that keeps calling never loops.
+
+All rounds are one reply between `LLMFullResponseStartFrame` and
+`LLMFullResponseEndFrame`: the page sees one reply, the bot's words before a call
+are spoken at once, nothing is said while the tool runs (the page shows which tool
+is running), and the words after it follow. The reasoning setting is sent with every
+request of the reply; a model's reasoning is never kept, also not in a tool round.
+
+When the reply ends, the assistant aggregator puts it into the context as several
+messages (`WrittenReplyAggregator._add_rounds_to_context`): each round's answer with
+the words of it that were heard and its calls, the results, and the words heard
+after the last round. They are built by the same function as the requests
+(`tools.round_messages`), so the context holds exactly what the requests sent: the
+next reply's request starts with the same bytes, and Ollama reads only the new turn.
+The recorder stores them in one transaction (`Storage.add_messages`): a reply that
+only called tools is stored with empty text, a result as a message of the role
+`tool` with its details (`tool`: name, call id, arguments, outcome, status, time).
+`build_context` gives them back to the next call exactly as they were: the calls as
+JSON in the order the model wrote the arguments, the results as they were capped.
+In a reply that goes on with one cut off by speech without words, the first round
+joins that message, as words would.
+
+The definitions are sent the same way every time (sorted by name, fixed key order),
+and they sit near the start of the prompt, before every message: any change to the
+tools (one switched, added, removed or changed, or "Use tools" switched) makes the
+next reply read the whole conversation again, once. The page says so next to the
+switches.
+
+Measured with a real model, a 7.5B model with tools on a GPU Ollama, one tool
+(`weather`, a GET to a local test server), typed turns, `prompt_eval_count` with
+`prompt_eval_cached_count` and `prompt_eval_duration`:
+
+| request | prompt tokens | of them cached | read in |
+| --- | --- | --- | --- |
+| call 1, first turn, the model calls the tool (no words) | 91 | 0 | 558 ms |
+| the same reply after the result | 125 | 86 | 279 ms |
+| the next turn, after the tool round | 151 | 120 | 256 ms |
+| the turn after that | 196 | 146 | 361 ms |
+| the session's name (`asked_at_end`, with the tools) | 263 | 191 | 488 ms |
+| call 2, its first turn (built from storage) | 253 | 190 | 433 ms |
+| call 2, a summary in the chat (`asked_at_end`) | 304 | 248 | — |
+| without tools: second turn of a session | 72 | 30 | 294 ms |
+| without tools: third turn | 124 | 67 | 372 ms |
+
+Every request after the first reads only what is new: the turn after a tool round
+reads 31 tokens, as a turn without tools reads its new turn, and the second call
+starts from the cache although its messages came from storage, so the stored calls
+and results are the bytes that were sent. The name and the summary asked with the
+tools read only their question and run no tool. A 4B reasoning model did the same
+(the turn after the tool round: 462 tokens, 434 cached; call 2's first turn: 532,
+518 cached), called the tool correctly, but answered at length.
+
+**Cut off while a tool runs.** Speech, a typed message, a photo, a hang-up and a
+call taken over all cut the reply off as they do any reply. A request already sent
+is not stopped: it may have taken effect (a light switched on), and stopping it
+halfway would leave that unknown too. It finishes in the background, within its 10
+seconds, and its outcome is logged. The call gets "The call was interrupted before
+its answer came: the request had been sent and may have taken effect." as its
+result (or the real result, if it came just before), with the outcome
+`interrupted`; calls not yet started get "Not run: the reply was cut off first.";
+calls in a stream cut off before it ended are not run and not kept at all. Every
+call that is kept has a result, so the stored conversation and the next request are
+always valid. The words of a round are kept as far as they were heard, like any
+reply's.
+
+**The neighbouring features**, with tools:
+
+- The silence timer counts from the end of a reply, and a reply that is using a tool
+  has not ended, so it never fires while a tool runs.
+- A typed message or a photo during a tool call interrupts the reply, as speech does
+  (above), and the model answers it with the call and its "interrupted" result in
+  view.
+- Continuous photos wait for the end of a reply, so none is taken while a tool runs.
+- Speech without words (a cough) cuts the reply off as speech does; a reply that was
+  cut while its tool ran then goes on from the result, which says it was interrupted.
+- Taking a call over, or hanging up, ends the reply as an interruption: the call is
+  stored with its result.
+- Reasoning on or off is sent with every request of the reply, and refused values are
+  left out as for any request.
+- Compaction: a fold never ends between a call and its result (`memory.cuttable`),
+  so the folded and the kept messages are each whole; message sizes count the calls'
+  JSON, and the budget counts the tool definitions. The separate summary's
+  transcript has "Assistant used the tool weather with {"city":"Oslo"}" and "Tool
+  weather answered: …", so the summary can mention what the tools said. A summary in
+  the chat, and a session's name, are asked with the tools the last reply request
+  sent (`tools_sent`, also for a summary without a call: the tools a call would send
+  now), so their prompts start as the chat's did and Ollama reads only the question.
+  A tool the model calls there instead of answering is never run: the answer is only
+  its text, and an empty one means no summary or no name this time.
+
 ## Storage
 
 SQLite in the service's state directory (`voicedm.db` in `VOICEDM_DATA_DIR`), WAL mode.
@@ -1296,14 +1425,17 @@ sessions (
 messages (
   id          INTEGER PRIMARY KEY,
   session_id  INTEGER NOT NULL REFERENCES sessions(id),
-  role        TEXT NOT NULL,     -- 'user' | 'assistant'
+  role        TEXT NOT NULL,     -- 'user' | 'assistant' | 'tool' (a tool's result)
   content     TEXT NOT NULL,
   model       TEXT,              -- model that produced an assistant message
   interrupted INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL,
   kind        TEXT,              -- 'silence': stood for the user saying nothing;
                                  -- 'photo': holds a photo's description; else NULL
-  context_text TEXT              -- what the call's context held, if not content; else NULL
+  context_text TEXT,             -- what the call's context held, if not content; else NULL
+  tool_calls  TEXT,              -- a reply's tool calls, JSON as Ollama sent them; else NULL
+  tool        TEXT               -- a 'tool' message's details, JSON: name, id, arguments,
+                                 -- outcome, status, ms (see Tools); else NULL
 )
 
 photo_settings (                 -- the photo model, for every session; one row

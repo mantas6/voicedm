@@ -112,7 +112,16 @@ from voicedm.sound_tags import (
     stored_sound_tag_prompt,
 )
 from voicedm.storage import PHOTO, NameTaken, Storage, ToolNameTaken
-from voicedm.tools import MAX_TOOLS, Tool, ToolInvalid, call_tool, check_tool, public
+from voicedm.tools import (
+    MAX_TOOLS,
+    Tool,
+    ToolInvalid,
+    call_tool,
+    check_tool,
+    definitions_text,
+    public,
+    tool_set,
+)
 from voicedm.upstream import UpstreamError, Upstreams, explain
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -727,6 +736,7 @@ def create_app(
                     config.chatterbox_servers,
                     client,
                     tts_timeout=config.tts_timeout,
+                    tool_transport=transport,
                 )
                 app.state.namer = SessionNamer(
                     app.state.store, app.state.upstreams, config.title_prompt
@@ -1330,10 +1340,23 @@ def create_app(
             lambda: session["reasoning"],
             think,
         )
+        # The tools a call on the session would send now: the chat's prompt has them.
+        tools = await tool_set(store) if config.tools else None
+        if tools is not None and await upstreams.uses_tools(session["model"], server) is False:
+            tools = None
+        definitions = tools.definitions if tools is not None else None
         in_chat = session_chat_summariser(
-            upstreams, session, server, think, config.summary_timeout, context_size=size.tokens
+            upstreams,
+            session,
+            server,
+            think,
+            config.summary_timeout,
+            context_size=size.tokens,
+            tools=definitions,
         )
-        budget = memory_budget(size.tokens, session_instruction(session))
+        budget = memory_budget(
+            size.tokens, session_instruction(session) + definitions_text(definitions)
+        )
         # A title being written would hold the model up: named after a later call.
         namer_of(request).cancel()
         task = compactions.start(
@@ -1519,7 +1542,9 @@ def create_app(
             tool = check_tool(fields, stored)
         except ToolInvalid as e:
             raise tool_invalid(e) from None
-        result = await call_tool(tool, body.arguments, transport=transport)
+        result = await call_tool(
+            tool, body.arguments, transport=upstreams_of(request).tool_transport
+        )
         return {
             **result.info(),
             "result": result.text,

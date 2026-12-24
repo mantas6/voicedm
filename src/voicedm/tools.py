@@ -738,3 +738,116 @@ async def _call(
         return ToolResult(f"The tool answered with no text (HTTP {status}).", OK, status, size=0)
     text, cut = capped(text, complete)
     return ToolResult(text, OK, status, size=len(data), cut=cut)
+
+
+# -- tools in a reply --
+
+
+async def tool_set(store: Any) -> ToolSet | None:
+    """The tools a reply may use now: the ones that are on, unless tools are off for
+    the app as a whole (``Storage``'s ``app_settings``); None if there are none."""
+    if not (await store.app_settings())["tools"]:
+        return None
+    return ToolSet.of(await store.list_tools())
+
+
+@dataclass
+class ToolRound:
+    """One answer of the model within a reply that called tools: where its text
+    starts and ends in the reply's text (``OllamaChatLLMService.written``), its
+    calls as Ollama sent them, and each call's result (None until it has one)."""
+
+    start: int
+    end: int
+    calls: list[dict[str, Any]]
+    results: list[ToolResult | None]
+
+    @property
+    def done(self) -> bool:
+        return all(r is not None for r in self.results)
+
+
+def call_name(call: Mapping[str, Any]) -> str:
+    function = call.get("function")
+    name = function.get("name") if isinstance(function, Mapping) else None
+    return name if isinstance(name, str) else ""
+
+
+def call_arguments(call: Mapping[str, Any]) -> dict[str, Any]:
+    """A call's arguments as a mapping: as Ollama gives them, or parsed from JSON
+    text; an empty one for anything else."""
+    function = call.get("function")
+    arguments = function.get("arguments") if isinstance(function, Mapping) else None
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return {}
+    return dict(arguments) if isinstance(arguments, Mapping) else {}
+
+
+def call_id(call: Mapping[str, Any]) -> str | None:
+    value = call.get("id")
+    return value if isinstance(value, str) and value else None
+
+
+def result_message(call: Mapping[str, Any], result: ToolResult) -> dict[str, Any]:
+    """The context message that answers ``call``: Ollama's ``tool`` role, with the
+    tool's name and the call's id when it had one."""
+    message: dict[str, Any] = {"role": "tool", "content": result.text, "tool_name": call_name(call)}
+    if (ident := call_id(call)) is not None:
+        message["tool_call_id"] = ident
+    return message
+
+
+def result_meta(call: Mapping[str, Any], result: ToolResult) -> dict[str, Any]:
+    """What is stored with a tool's result besides its text, for the page and to
+    rebuild the context: the tool's name, the call's id and arguments, and how the
+    call went."""
+    return {
+        "name": call_name(call),
+        "id": call_id(call),
+        "arguments": call_arguments(call),
+        **result.info(),
+    }
+
+
+def continues(messages: list[dict[str, Any]]) -> bool:
+    """Whether a reply on ``messages`` goes on with the last of them: a reply cut off
+    that is continued (see ``replies``), not one that called tools."""
+    last = messages[-1] if messages else None
+    return (
+        last is not None
+        and last.get("role") == "assistant"
+        and isinstance(last.get("content"), str)
+        and not last.get("tool_calls")
+    )
+
+
+def round_messages(
+    messages: list[dict[str, Any]],
+    rounds: list[ToolRound],
+    texts: list[str],
+    join: Any,
+) -> list[dict[str, Any]]:
+    """Add each round of tool calls to ``messages``, in place: the model's answer
+    with its ``texts[i]`` and its calls, then a result for each call. A reply that
+    goes on with the last message (``continues``) has its first round joined to it
+    (``join(before, text)``, as ``replies.continued``); the messages added, the
+    first of them that joined one, are returned."""
+    added: list[dict[str, Any]] = []
+    for i, (round_, text) in enumerate(zip(rounds, texts, strict=True)):
+        if i == 0 and continues(messages):
+            last = messages[-1]
+            last["content"] = join(last["content"], text)
+            last["tool_calls"] = round_.calls
+            added.append(last)
+        else:
+            message = {"role": "assistant", "content": text, "tool_calls": round_.calls}
+            messages.append(message)
+            added.append(message)
+        for call, result in zip(round_.calls, round_.results, strict=True):
+            message = result_message(call, result or not_run(INTERRUPTED))
+            messages.append(message)
+            added.append(message)
+    return added

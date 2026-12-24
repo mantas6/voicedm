@@ -264,6 +264,14 @@ MIGRATIONS: list[str] = [
     );
     ALTER TABLE app_settings ADD COLUMN tools INTEGER NOT NULL DEFAULT 1;
     """,
+    # A reply that called tools: the calls as Ollama sent them (JSON, as they go back
+    # to it), and on a message of the role 'tool', a call's result in ``content`` and
+    # what else is known of it (JSON: the tool's name, the call's id and arguments,
+    # how it went; see ``tools.result_meta``).
+    """
+    ALTER TABLE messages ADD COLUMN tool_calls TEXT;
+    ALTER TABLE messages ADD COLUMN tool TEXT;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -315,8 +323,12 @@ APP_SETTINGS = ("name_sessions", "tools")
 
 # A session's columns (``s``) with its last message, from which its title is made.
 # Worked out on each read rather than stored, so it never goes stale. A silence is
-# not something said, so it is neither a title nor counted as a message.
-SPOKEN = f"m.session_id = s.id AND m.kind IS NOT '{SILENCE}'"
+# not something said, so it is neither a title nor counted as a message; nor is a
+# tool's result, or a reply that only called tools.
+SPOKEN = (
+    f"m.session_id = s.id AND m.kind IS NOT '{SILENCE}' AND m.role IN ('user', 'assistant')"
+    " AND m.content <> ''"
+)
 SESSION_COLUMNS = (
     f"s.*, (SELECT m.content FROM messages m WHERE {SPOKEN}"
     " ORDER BY m.id DESC LIMIT 1) AS last_message"
@@ -392,6 +404,26 @@ def auto_title(text: str) -> str:
 def other_text(context_text: str | None, content: str) -> str | None:
     """What to store as a message's context text: None when it is its content."""
     return None if context_text == content else context_text
+
+
+# The roles a message can have: the user's, the model's, and a tool's result.
+ROLES = ("user", "assistant", "tool")
+
+
+def message_from(row: sqlite3.Row) -> dict:
+    message = dict(row)
+    message["interrupted"] = bool(message["interrupted"])
+    for name in ("tool_calls", "tool"):
+        if message[name] is not None:
+            message[name] = json.loads(message[name])
+    return message
+
+
+def as_json(value: Any) -> str | None:
+    """A message's tool calls or a result's details as stored: JSON with its keys in
+    the order they came and nothing escaped that need not be, so the calls go back to
+    the model as they came."""
+    return None if value is None else json.dumps(value, ensure_ascii=False)
 
 
 def session_from(row: sqlite3.Row) -> dict:
@@ -667,7 +699,33 @@ class Storage:
             "SELECT * FROM messages WHERE session_id = ? AND id > ? ORDER BY id",
             (session_id, after or 0),
         )
-        return [{**dict(row), "interrupted": bool(row["interrupted"])} for row in rows]
+        return [message_from(row) for row in rows]
+
+    def _insert_message(self, session_id: int, stamp: str, message: dict[str, Any]) -> int:
+        role, kind = message["role"], message.get("kind")
+        if role not in ROLES:
+            raise ValueError(f"invalid role {role!r}")
+        if kind is not None and kind not in MESSAGE_KINDS:
+            raise ValueError(f"invalid message kind {kind!r}")
+        content = message["content"]
+        cursor = self._conn.execute(
+            "INSERT INTO messages"
+            " (session_id, role, content, model, interrupted, kind, created_at,"
+            " context_text, tool_calls, tool) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                session_id,
+                role,
+                content,
+                message.get("model"),
+                int(message.get("interrupted", False)),
+                kind,
+                stamp,
+                other_text(message.get("context_text"), content),
+                as_json(message.get("tool_calls")),
+                as_json(message.get("tool")),
+            ),
+        )
+        return cursor.lastrowid
 
     def _add_message(
         self,
@@ -679,34 +737,44 @@ class Storage:
         kind: str | None,
         context_text: str | None,
     ) -> dict:
-        if role not in ("user", "assistant"):
-            raise ValueError(f"invalid role {role!r}")
-        if kind is not None and kind not in MESSAGE_KINDS:
-            raise ValueError(f"invalid message kind {kind!r}")
+        message = {
+            "role": role,
+            "content": content,
+            "model": model,
+            "interrupted": interrupted,
+            "kind": kind,
+            "context_text": context_text,
+        }
+        return self._add_messages(session_id, [message])[0]
+
+    def _add_messages(
+        self, session_id: int, messages: list[dict[str, Any]], update: dict | None = None
+    ) -> list[dict]:
         stamp = now()
-        with self._conn:  # one transaction: the message and the session timestamp
+        with self._conn:  # one transaction: the messages and the session timestamp
             self._conn.execute("BEGIN")
-            cursor = self._conn.execute(
-                "INSERT INTO messages"
-                " (session_id, role, content, model, interrupted, kind, created_at,"
-                " context_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    session_id,
-                    role,
-                    content,
-                    model,
-                    int(interrupted),
-                    kind,
-                    stamp,
-                    other_text(context_text, content),
-                ),
-            )
+            if update is not None:
+                self._conn.execute(
+                    "UPDATE messages SET content = ?, interrupted = ?, context_text = ?,"
+                    " tool_calls = ? WHERE id = ?",
+                    (
+                        update["content"],
+                        int(update["interrupted"]),
+                        other_text(update.get("context_text"), update["content"]),
+                        as_json(update.get("tool_calls")),
+                        update["id"],
+                    ),
+                )
+            ids = [self._insert_message(session_id, stamp, m) for m in messages]
             self._conn.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?", (stamp, session_id)
             )
-        row = self._conn.execute("SELECT * FROM messages WHERE id = ?", (cursor.lastrowid,))
-        message = dict(row.fetchone())
-        return {**message, "interrupted": bool(message["interrupted"])}
+        if not ids:
+            return []
+        rows = self._conn.execute(
+            f"SELECT * FROM messages WHERE id IN ({', '.join('?' * len(ids))}) ORDER BY id", ids
+        )
+        return [message_from(row) for row in rows]
 
     async def messages(self, session_id: int, after: int | None = None) -> list[dict]:
         """A session's messages, oldest first; only those with an id above ``after`` if
@@ -745,6 +813,18 @@ class Storage:
         return await self._run(
             self._add_message, session_id, role, content, model, interrupted, kind, context_text
         )
+
+    async def add_messages(
+        self, session_id: int, messages: list[dict[str, Any]], *, update: dict | None = None
+    ) -> list[dict]:
+        """Append several messages in one transaction, as ``add_message`` takes them
+        (``role``, ``content``, and ``model``, ``interrupted``, ``kind``,
+        ``context_text``, ``tool_calls`` and ``tool`` where they apply), after
+        changing the stored message ``update`` names by its ``id`` (its ``content``,
+        ``interrupted``, ``context_text`` and ``tool_calls``), if given: a reply that
+        called tools is stored whole or not at all, so no call is ever stored
+        without its result."""
+        return await self._run(self._add_messages, session_id, messages, update)
 
     async def update_message(
         self,

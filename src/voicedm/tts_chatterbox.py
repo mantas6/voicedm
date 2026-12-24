@@ -30,7 +30,8 @@ from dataclasses import dataclass, field
 import httpx
 import numpy as np
 from loguru import logger
-from pipecat.frames.frames import ErrorFrame, Frame, TTSAudioRawFrame
+from pipecat.frames.frames import ControlFrame, ErrorFrame, Frame, TTSAudioRawFrame
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.settings import NOT_GIVEN, NotGiven, TTSSettings
 from pipecat.services.tts_service import TTSService
 
@@ -43,6 +44,13 @@ CHUNK_SECONDS = 0.2  # audio per yielded frame
 STOP_FRAME_MARGIN = 1.0  # seconds
 # Silence that stands in for a sentence with nothing left to say (see ``run_tts``).
 NOTHING_SECONDS = 0.01
+
+
+@dataclass
+class SpeakNowFrame(ControlFrame):
+    """The reply's text so far is all there is for a while (a tool is being called):
+    the voice speaks the text it holds back until it sees how the next words go on,
+    rather than wait for them. Goes no further than the TTS service."""
 
 
 class WavError(ValueError):
@@ -138,6 +146,21 @@ class ChatterboxTTSService(TTSService):
 
     def can_generate_metrics(self) -> bool:
         return True
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        if isinstance(frame, SpeakNowFrame):
+            await super(TTSService, self).process_frame(frame, direction)
+            await self._speak_held_text()
+            return
+        await super().process_frame(frame, direction)
+
+    async def _speak_held_text(self) -> None:
+        """Speak what the sentence aggregator holds, as the end of a reply does
+        (``TTSService._handle_llm_response_end``), without ending the reply."""
+        remaining = await self._text_aggregator.flush()
+        await self.stop_text_aggregation_metrics()
+        if remaining:
+            await self._handle_aggregated_text(self._aggregated_text_frame(remaining))
 
     def request_text(self, text: str) -> str:
         """What is sent to Chatterbox for a sentence; empty if it has nothing to say

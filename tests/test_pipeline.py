@@ -83,9 +83,10 @@ def ndjson(**piece) -> bytes:
 
 class Reply(httpx.AsyncByteStream):
     """One streamed ``/api/chat`` answer: text chunks; ``("think", text)`` for
-    reasoning; an ``asyncio.Event`` holds the answer there until set; an exception
-    is reported by Ollama in the middle of the answer. Notes whether the client
-    closed it before the end."""
+    reasoning; a dict for more fields of a piece's message (``tool_calls``); an
+    ``asyncio.Event`` holds the answer there until set; an exception is reported by
+    Ollama in the middle of the answer. Notes whether the client closed it before
+    the end."""
 
     def __init__(self, chunks: list) -> None:
         self.chunks = chunks
@@ -101,6 +102,8 @@ class Reply(httpx.AsyncByteStream):
                 return
             elif isinstance(chunk, tuple):
                 yield ndjson(message={"role": "assistant", "content": "", "thinking": chunk[1]})
+            elif isinstance(chunk, dict):
+                yield ndjson(message={"role": "assistant", "content": "", **chunk}, done=False)
             else:
                 yield ndjson(message={"role": "assistant", "content": chunk}, done=False)
         yield ndjson(
@@ -127,13 +130,16 @@ class FakeOllama:
 
     A request whose ``think`` value is in ``refuse_think`` is refused as a real
     Ollama refuses ``think: true`` for a model it does not list as able to reason,
-    without taking a reply."""
+    without taking a reply; with ``refuse_tools``, a request with tools is refused as
+    for a model whose template takes none. The ``tools`` of each request are
+    recorded too (None when none were sent)."""
 
     def __init__(self, replies: list) -> None:
         self.replies = list(replies)
         self.requests: list[dict] = []
         self.streams: list[Reply] = []
         self.refuse_think: set[bool] = set()
+        self.refuse_tools = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -147,6 +153,7 @@ class FakeOllama:
                 "options": body["options"],
                 "keep_alive": body["keep_alive"],
                 "think": body.get("think"),
+                "tools": body.get("tools"),
                 "system": system,
                 "messages": messages[1:] if system is not None else messages,
             }
@@ -154,9 +161,15 @@ class FakeOllama:
         if "think" in body and body["think"] in self.refuse_think:
             error = f'"{body["model"]}" does not support thinking'
             return httpx.Response(400, json={"error": error})
+        if "tools" in body and self.refuse_tools:
+            error = f"registry.ollama.ai/library/{body['model']} does not support tools"
+            return httpx.Response(400, json={"error": error})
         reply = self.replies.pop(0)
         if isinstance(reply, httpx.Response):
             return reply
+        if isinstance(reply, str):  # a request not streamed (a summary in the chat)
+            message = {"role": "assistant", "content": reply}
+            return httpx.Response(200, json={"message": message, "done": True})
         stream = Reply(reply)
         self.streams.append(stream)
         return httpx.Response(200, stream=stream)
@@ -234,6 +247,9 @@ class Call:
         tts_status: int = 200,
         tts_timeout: float = 2,
         compaction: Compaction | None = None,
+        tools=None,
+        tool_server=None,
+        capabilities: list[str] | None = None,
     ) -> None:
         self.tts_status = tts_status
         self.store = store
@@ -241,9 +257,24 @@ class Call:
         self.tts_requests: list[dict] = []
         self.tts_hosts: list[str] = []  # the voice server of each of them
         self.ollama = FakeOllama(replies)
+        self.model = session["model"]
+        # What the fake Ollama lists the model as able to do (None: it lists none).
+        self.capabilities = capabilities
+        # The tools' server (``tools.test``): request -> response, or an awaitable one.
+        self.tool_server = tool_server
+        self.tool_requests: list[httpx.Request] = []
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(self._route))
-        upstreams = Upstreams(SERVERS, {"tts.test": "http://tts.test"}, self.http)
+        upstreams = Upstreams(
+            SERVERS,
+            {"tts.test": "http://tts.test"},
+            self.http,
+            tool_transport=httpx.MockTransport(self._tool),
+        )
         self.notices: list[str] = []  # what the call told the page of the reasoning
+
+        async def tool_source():
+            return tools() if callable(tools) else tools
+
         self.llm = MemoryLLMService(
             summary=session["summary"],
             upstreams=upstreams,
@@ -258,6 +289,8 @@ class Call:
                 reasoning=session["reasoning"],
             ),
             think=ThinkOption(notify=self.notices.append),
+            tools=tool_source if tools is not None else None,
+            on_tools_left_out=self.notices.append,
         )
         self.tts = ChatterboxTTSService(
             base_url="http://tts.test",
@@ -297,6 +330,7 @@ class Call:
         aggregators = context_aggregators(
             self.context,
             written=lambda: self.llm.written,
+            rounds=lambda: self.llm.rounds,
             connected=lambda: not self.output.gone,
             user_params=LLMUserAggregatorParams(
                 user_turn_strategies=UserTurnStrategies(
@@ -351,7 +385,19 @@ class Call:
     def _route(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/chat":
             return self.ollama(request)
+        if request.url.path == "/api/tags":
+            if self.capabilities is None:
+                return httpx.Response(404)
+            models = [{"name": self.model, "capabilities": self.capabilities}]
+            return httpx.Response(200, json={"models": models})
         return self._tts(request)
+
+    async def _tool(self, request: httpx.Request) -> httpx.Response:
+        self.tool_requests.append(request)
+        if self.tool_server is None:
+            return httpx.Response(404)
+        response = self.tool_server(request)
+        return await response if asyncio.iscoroutine(response) else response
 
     def _tts(self, request: httpx.Request) -> httpx.Response:
         self.tts_requests.append(json.loads(request.content))

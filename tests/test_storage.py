@@ -33,7 +33,7 @@ def test_fresh_database_gets_the_schema(tmp_path):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     assert columns == {
         "id", "session_id", "role", "content", "model", "interrupted", "kind", "created_at",
-        "context_text",
+        "context_text", "tool_calls", "tool",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
     assert columns == {"id", "name", "text", "created_at", "updated_at"}

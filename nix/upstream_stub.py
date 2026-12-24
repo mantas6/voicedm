@@ -2,6 +2,7 @@
 
 Usage: upstream_stub.py ollama PORT [MODEL [MAX_CONTEXT]]
        upstream_stub.py chatterbox PORT [VOICE...]
+       upstream_stub.py tool PORT
 
 A fake Ollama lists one model (``MODEL``, by default ``stub-model:latest``, with the
 details a recent Ollama gives) and answers requests for no other, so a request sent
@@ -18,11 +19,16 @@ Ollama. Like a real Ollama for a model it does not list as able to reason, it
 refuses a request with ``think: true``; like one whose template reasons by default,
 a streamed chat without ``think`` reasons first (``message.thinking``). Each request
 is logged with its context size, ``keep_alive`` and ``think``, and a chat request
-also with its last message.
+also with its last message and the number of tools it sent. Its model can use tools:
+asked about the weather with tools sent, it says a few words and calls the first
+tool for Paris; given a tool's result, it answers with what the result says.
 
 A fake Chatterbox lists its voices (``VOICE...``, by default ``stub-voice.wav``) and
 speaks with no other, so speech sent to the wrong server fails; it logs each speech
 request with its voice.
+
+A tool endpoint answers ``GET /weather/CITY`` with the weather there as JSON, and
+logs each request with its API key header and User-Agent.
 """
 
 import io
@@ -57,11 +63,18 @@ def tone_wav(seconds: float = 1.0, rate: int = 24000) -> bytes:
     return buffer.getvalue()
 
 
-def piece(model: str, content: str, done: bool = False, thinking: str = "") -> bytes:
+TOOL_WORDS = "Let me look that up."
+
+
+def piece(
+    model: str, content: str, done: bool = False, thinking: str = "", tool_calls=None
+) -> bytes:
     """One line of a streamed native chat answer."""
     message = {"role": "assistant", "content": content}
     if thinking:
         message["thinking"] = thinking
+    if tool_calls:
+        message["tool_calls"] = tool_calls
     body = {"model": model, "message": message, "done": done}
     if done:
         body.update(prompt_eval_count=30, eval_count=8, load_duration=1000)
@@ -95,7 +108,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.service == "ollama" and self.path == "/api/tags":
             details = {"family": "stub", "parameter_size": "1B", "quantization_level": "Q4_K_M"}
             listed = {"name": self.model, "size": SIZE, "details": details}
-            self.send_json({"models": [{**listed, "capabilities": ["completion"]}]})
+            self.send_json({"models": [{**listed, "capabilities": ["completion", "tools"]}]})
         elif self.service == "ollama" and self.path == "/api/ps":
             loaded = Handler.loaded
             models = [
@@ -111,6 +124,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"models": models if loaded else []})
         elif self.service == "chatterbox" and self.path == "/v1/audio/voices":
             self.send_json({"voices": self.voices})
+        elif self.service == "tool" and self.path.startswith("/weather/"):
+            city = self.path.removeprefix("/weather/")
+            print(
+                f"tool GET {self.path} key={self.headers.get('X-Api-Key')} "
+                f"agent={self.headers.get('User-Agent')}",
+                flush=True,
+            )
+            # Pretty-printed, as many APIs answer.
+            self.send(200, json.dumps({"city": city, "sky": "sunny"}, indent=2).encode())
         else:
             self.send(404, b'{"error": "not found"}')
 
@@ -125,7 +147,10 @@ class Handler(BaseHTTPRequestHandler):
             last = ""
             if self.path == "/api/chat":
                 messages = request.get("messages") or [{}]
-                last = f" last={json.dumps(messages[-1].get('content'))}"
+                last = (
+                    f" tools={len(request.get('tools') or [])}"
+                    f" last={messages[-1].get('role')}:{json.dumps(messages[-1].get('content'))}"
+                )
             print(
                 f"ollama {self.path} model={request.get('model')} num_ctx={size} "
                 f"keep_alive={keep_alive} think={request.get('think')}{last}",
@@ -138,7 +163,10 @@ class Handler(BaseHTTPRequestHandler):
         elif self.service == "ollama" and self.path == "/api/show":
             shown = self.max_context or SHOWN_CONTEXT
             self.send_json(
-                {"model_info": {"stub.context_length": shown}, "capabilities": ["completion"]}
+                {
+                    "model_info": {"stub.context_length": shown},
+                    "capabilities": ["completion", "tools"],
+                }
             )
         elif (
             self.service == "ollama"
@@ -180,6 +208,23 @@ class Handler(BaseHTTPRequestHandler):
             if "think" not in request:
                 for i, word in enumerate(REASONING.split(" ")):
                     self.wfile.write(piece(self.model, "", thinking=f" {word}" if i else word))
+            last = (request.get("messages") or [{}])[-1]
+            tools = request.get("tools") or []
+            if tools and last.get("role") == "user" and "weather" in last.get("content", ""):
+                name = tools[0]["function"]["name"]
+                found = {"index": 0, "name": name, "arguments": {"city": "Paris"}}
+                self.wfile.write(piece(self.model, TOOL_WORDS))
+                self.wfile.write(
+                    piece(self.model, "", tool_calls=[{"id": "call_vm", "function": found}])
+                )
+                self.wfile.write(piece(self.model, "", done=True))
+                return
+            if last.get("role") == "tool":
+                answer = json.loads(last["content"])
+                reply = f"It is {answer['sky']} in {answer['city']}."
+                self.wfile.write(piece(self.model, reply))
+                self.wfile.write(piece(self.model, "", done=True))
+                return
             words = REPLY.split(" ")
             for i, word in enumerate(words):
                 self.wfile.write(piece(self.model, word if i == len(words) - 1 else f"{word} "))
