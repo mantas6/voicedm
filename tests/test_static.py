@@ -259,6 +259,21 @@ SECTIONS = {
         "reset-compaction-prompt",
     ],
     "sessions": ["name-sessions"],
+    "tools": [
+        "tools-on",
+        "add-tool",
+        "tool-back",
+        "tool-name",
+        "tool-description",
+        "tool-method",
+        "tool-url",
+        "add-parameter",
+        "add-header",
+        "tool-enabled",
+        "try-tool",
+        "save-tool",
+        "remove-tool",
+    ],
     "memory": ["unload-models", "refresh-memory"],
 }
 
@@ -937,3 +952,174 @@ def test_a_model_not_wholly_on_the_graphics_card_is_shown_beside_the_context_siz
     assert "none of it on a graphics" in notice
     assert "context_size" not in notice  # for any size, not only Max
     assert "renderContextMemory();" in function_body(script, "refreshMemory")
+
+
+# -- Tools: a list with a switch each and one for all, a screen to edit one, Try it,
+# and a call of one in the transcript (the requests themselves: test_tools.py)
+
+
+def tools_panel() -> str:
+    with client() as c:
+        page = c.get("/").text
+    return page.split('<div id="panel-tools"', 1)[1].split('<div id="panel-memory"', 1)[0]
+
+
+def page_script() -> str:
+    with client() as c:
+        return c.get("/app.js").text
+
+
+def test_the_tools_section_has_one_switch_for_all_a_list_and_a_screen_to_edit_one():
+    panel = tools_panel()
+    elements = page_elements()
+    switch = elements["tools-on"]["attrs"]
+    assert switch["type"] == "checkbox" and switch["role"] == "switch"
+    # The list first; a tool's screen is hidden until one is chosen, with its own Back.
+    assert "hidden" in elements["tool-editor"]["attrs"]
+    assert "hidden" not in elements["tools-list-view"]["attrs"]
+    assert panel.index('id="tool-list"') < panel.index('id="add-tool"')
+    assert "tool-editor" in elements["tool-back"]["within"]
+    assert elements["tool-back"]["attrs"]["aria-label"] == "Back to the tools"
+    # An empty list says what a tool is; the notes say what a change costs and that
+    # an answer is read like any text.
+    text = " ".join(panel.split())
+    assert "No tools yet. A tool is one web request the model can make" in text
+    assert "makes the next reply read the whole conversation again, once" in text
+    assert "The model reads a tool's answer like anything else it is told" in text
+    assert "Tools are turned off on this server (VOICEDM_TOOLS)." in text
+    # The methods the server takes, GET first.
+    methods = re.findall(r"<option>(\w+)</option>", panel.split('id="tool-method"', 1)[1])
+    assert methods[:5] == ["GET", "POST", "PUT", "PATCH", "DELETE"]
+
+
+def test_each_tool_in_the_list_opens_its_screen_and_switches_at_once():
+    script = page_script()
+    row = function_body(script, "toolRow")
+    assert 'el("button", "tool-open")' in row and "editTool(tool.id)" in row
+    assert 'toggle.setAttribute("role", "switch")' in row
+    assert 'toggle.setAttribute("aria-label", `Use ${tool.name}`)' in row
+    assert "switchTool(tool, toggle.checked)" in row
+    switch = function_body(script, "switchTool")
+    assert 'api("PATCH", `/api/tools/${tool.id}`, { enabled: on })' in switch
+    assert 'api("PATCH", "/api/app-settings", { tools: on })' in function_body(script, "setToolsOn")
+    # The phone's list says how many are on, or that they are off.
+    line = function_body(script, "toolsStateLine")
+    for words in ('"Off on this server"', '"Off"', '"None"', "`${on} on`"):
+        assert words in line
+    assert "lines.tools = toolsStateLine();" in function_body(script, "renderSectionStates")
+    # A model that lists its capabilities without tools gets none, and the page says so.
+    note = function_body(script, "renderToolsModelNote")
+    assert 'model.capabilities.includes("tools")' in note and "cannot use tools" in note
+
+
+def test_a_tool_s_screen_never_loses_changes_silently():
+    script = page_script()
+    leave = function_body(script, "leaveToolEditor")
+    assert "if (toolChanged())" in leave and "await confirmAction(" in leave
+    assert '"Discard changes"' in leave and '"Keep editing"' in leave
+    # Back, and Escape in Settings, both go through it; leaving the page asks too.
+    assert 'els.toolBack.addEventListener("click", leaveToolEditor);' in script
+    cancel = script.split('els.settings.addEventListener("cancel"', 1)[1].split("\n});", 1)[0]
+    assert 'toolEditorShown() && sectionInSight("tools")' in cancel
+    assert "leaveToolEditor();" in cancel
+    assert "if (toolChanged()) event.preventDefault();" in script
+    # Settings closed or another section shown keeps the screen as it was typed.
+    assert "toolEdit" not in function_body(script, "openSettings")
+    assert "toolEdit" not in function_body(script, "leaveSection")
+    # One Back at a time on a phone.
+    assert "els.settingsBack.hidden = !inSection || toolEditorShown();" in function_body(
+        script, "renderSettingsLayout"
+    )
+    # Removing asks first.
+    remove = function_body(script, "removeTool")
+    assert "await confirmAction(" in remove and 'api("DELETE", `/api/tools/${edit.id}`)' in remove
+
+
+def test_a_header_s_value_is_typed_hidden_and_never_shown_again():
+    script = page_script()
+    row = function_body(script, "headerRow")
+    assert 'value.type = "password";' in row
+    assert 'value.autocomplete = "off";' in row
+    # The value field starts empty: the API gives no value back, only whether one is set.
+    assert "value.value" not in row
+    assert "header?.set" in row and "blank keeps it" in row
+    panel = tools_panel()
+    assert "A value is never shown again once saved; leave it blank to keep it." in " ".join(
+        panel.split()
+    )
+
+
+def test_try_it_sends_the_tool_as_it_stands_with_the_arguments_typed():
+    script = page_script()
+    tried = function_body(script, "tryTool")
+    assert 'api("POST", "/api/tools/try", {' in tried
+    assert "tool: toolFields()," in tried and "id: edit.id," in tried
+    assert "arguments: tryArguments()," in tried
+    # A late answer for a screen left meanwhile is not shown.
+    assert "if (request !== state.toolTryRequest) return;" in tried
+    shown = function_body(script, "tryResultNodes")
+    assert 'el("pre", "tool-text", answer.result)' in shown
+    assert "answer.cut" in shown
+    # Arguments typed as the parameter's type.
+    arguments = function_body(script, "tryArguments")
+    assert 'p.type === "number"' in arguments and 'value === "yes"' in arguments
+
+
+def test_a_tool_call_in_the_transcript_is_an_item_between_the_bot_s_words():
+    script = page_script()
+    shown = function_body(script, "renderTranscript")
+    assert 'm.role === "tool"' in shown and "toolNode(m.tool" in shown
+    # A reply that only called tools has no words to show.
+    assert 'm.role === "assistant" && m.tool_calls && !m.content.trim()' in shown
+    node = function_body(script, "toolNode")
+    assert 'el("button", "tool-item")' in node and 'button.type = "button"' in node
+    assert 'button.setAttribute("aria-haspopup", "dialog")' in node
+    assert "openToolDialog(item)" in node
+    opened = function_body(script, "openToolDialog")
+    assert "JSON.stringify(args, null, 2)" in opened
+    assert "els.toolDialogResult.textContent = item.toolResult" in opened
+    assert "els.toolDialog.showModal()" in opened
+    state_ = function_body(script, "setToolState")
+    assert '"Asking…"' in state_ and "`Tool ${info.name}: ${text}`" in state_
+    with client() as c:
+        page = c.get("/").text
+    dialog = page.split('<dialog id="tool-dialog"', 1)[1].split("</dialog>", 1)[0]
+    for part in ('id="close-tool"', 'id="tool-dialog-arguments"', 'id="tool-dialog-result"'):
+        assert part in dialog
+
+
+def test_a_tool_running_splits_the_reply_and_is_said_in_the_status():
+    script = page_script()
+    assert 'case "tool":\n      onToolMessage(data);' in script
+    told = function_body(script, "onToolMessage")
+    assert 'data.state === "running"' in told and "splitReply(reply, item)" in told
+    assert "state.toolRunning = data.name;" in told
+    assert "state.toolRunning = null;" in told
+    status = function_body(script, "renderStatus")
+    assert "`Using ${tool}…`" in status and "`(using ${tool})`" in status
+    # A reply cut off while its tool runs leaves the item marked as the server stores it.
+    finished = function_body(script, "finishBotReply")
+    assert 'outcome: "interrupted"' in finished and "TOOL_CUT_OFF" in finished
+    # Its words stay with their bubble: the spoken text is shared out by bubble.
+    assert "replyParts(reply)" in function_body(script, "renderBotReply")
+    # A reply split by a tool does not go on after a cut: what comes is a new one.
+    assert "reply.segments.length > 1" in function_body(script, "resumeBotReply")
+
+
+def test_the_outcome_words_cover_every_outcome_the_server_gives():
+    from voicedm import tools
+
+    script = page_script()
+    outcomes = script.split("const TOOL_OUTCOMES = {", 1)[1].split("};", 1)[0]
+    named = set(re.findall(r'^\s*"?([\w-]+)"?:', outcomes, re.M))
+    assert named == {
+        tools.OK,
+        tools.ERROR,
+        tools.FAILED,
+        tools.REFUSED,
+        tools.NOT_RUN,
+        tools.CUT_OFF,
+    }
+    # The page's own text for a call cut off is the server's.
+    cut = script.split("const TOOL_CUT_OFF =", 1)[1].split(";", 1)[0]
+    assert "".join(re.findall(r'"([^"]*)"', cut)) == tools.INTERRUPTED

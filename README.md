@@ -89,7 +89,7 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   for that call; the count is not stored). A reply that goes on after a cough or a
   knock counts on from there, so the count is for the whole reply.
 - Settings is a dialog in sections: Prompt, Model, Photos, Voice, Listening, Silence,
-  Compaction, Sessions and Server memory. On a wider screen the sections are listed
+  Compaction, Sessions, Tools and Server memory. On a wider screen the sections are listed
   down the left and the one picked is shown beside them; Settings opens on the
   section used last. On a phone it opens on the list, each section with its state in
   a line under its name, and a section opens full width with a Back button.
@@ -169,6 +169,25 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   and leaves out other short tags (`[shrug]`). Either, both or neither can be on.
   The transcript and history keep what the model wrote; a change applies from the
   next reply.
+- The model can use tools you set up in Settings, Tools: each tool is one web request
+  (GET, POST, PUT, PATCH or DELETE to an http or https URL) that the model can make
+  while you talk, and it gets the answer as text. A tool has a name, a description
+  the model reads to decide when to use it, parameters the model fills in (text,
+  number or yes/no; `{name}` in the URL is filled from that parameter, the others go
+  in the query string or a JSON body) and headers such as an API key, whose values
+  are never shown again once saved. The list has a switch for each tool and "Use
+  tools" for all of them; a tool opens on a screen of its own, with Save, Remove,
+  and **Try it**, which makes the request from the server and shows what the model
+  would get. The tools are the same for every session. In a call, the bot says
+  its first words, the tool runs (the status says "Using …"), and it goes on with
+  the answer; the transcript shows the call as a small item between the bot's words,
+  which opens what the tool was asked and answered, also after a reload. Limits: 10
+  seconds a request, the first 4000 characters of an answer, three rounds of tools
+  and four calls a round per reply. A model whose server says it cannot use tools
+  gets none, and Settings says so. Any change to the tools makes the next reply read
+  the whole conversation again once, as a change of the system prompt does. The
+  model reads an answer like anything else it is told, so add only tools whose
+  answers you trust; `VOICEDM_TOOLS=off` turns tools off on the server.
 - To run it as a service instead, use the NixOS module below.
 
 ## Development

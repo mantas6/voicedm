@@ -142,6 +142,42 @@ const els = {
   takeOverDialog: $("take-over-dialog"),
   takeOverText: $("take-over-text"),
   cancelTakeOver: $("cancel-take-over"),
+  toolsUnavailable: $("tools-unavailable"),
+  toolsListView: $("tools-list-view"),
+  toolsOn: $("tools-on"),
+  toolsModelNote: $("tools-model-note"),
+  toolList: $("tool-list"),
+  toolsEmpty: $("tools-empty"),
+  addTool: $("add-tool"),
+  toolEditor: $("tool-editor"),
+  toolBack: $("tool-back"),
+  toolEditorHeading: $("tool-editor-heading"),
+  toolName: $("tool-name"),
+  toolDescription: $("tool-description"),
+  toolMethod: $("tool-method"),
+  toolUrl: $("tool-url"),
+  toolParameters: $("tool-parameters"),
+  addParameter: $("add-parameter"),
+  toolHeaders: $("tool-headers"),
+  addHeader: $("add-header"),
+  toolEnabled: $("tool-enabled"),
+  toolTryArguments: $("tool-try-arguments"),
+  tryTool: $("try-tool"),
+  toolTryResult: $("tool-try-result"),
+  toolNote: $("tool-note"),
+  saveTool: $("save-tool"),
+  removeTool: $("remove-tool"),
+  toolDialog: $("tool-dialog"),
+  toolDialogHeading: $("tool-dialog-heading"),
+  toolDialogState: $("tool-dialog-state"),
+  toolDialogArguments: $("tool-dialog-arguments"),
+  toolDialogResult: $("tool-dialog-result"),
+  closeTool: $("close-tool"),
+  confirmDialog: $("confirm-dialog"),
+  confirmHeading: $("confirm-heading"),
+  confirmText: $("confirm-text"),
+  confirmCancel: $("confirm-cancel"),
+  confirmOk: $("confirm-ok"),
 };
 
 // Pause after "bot stopped speaking" before showing "Listening": the server reports
@@ -281,6 +317,21 @@ const state = {
   photoPreviews: new Map(),
   // The object URLs of the pictures kept, oldest first (see `keepPicture`).
   photoPictures: [],
+  // The tools (of the app): as /api/tools lists them, null until loaded; why they
+  // could not be had; and whether "Use tools" is on (null until known).
+  tools: null,
+  toolsError: null,
+  toolsOn: null,
+  // The tool being edited, while its screen is shown: { id (null for a new one),
+  // saved (its fields as last saved, to tell a change), tryValues (the arguments
+  // typed to try it, by parameter name) }. Kept when Settings closes, so nothing
+  // typed is lost.
+  toolEdit: null,
+  toolBusy: false, // a save or removal is on its way
+  toolTryRequest: 0, // the number of the latest "Try it"
+  // The tool the reply under way is waiting for, by name, for the status line.
+  toolRunning: null,
+  botSpeaking: false, // between the bot's "started" and "stopped speaking"
 };
 
 // -- helpers --
@@ -401,8 +452,12 @@ function renderStatus() {
   let text = state.statusText ?? STATUS_TEXT[name] ?? name;
   // Compaction is added to the state, never shown instead of it.
   let note = null;
+  // A tool the reply waits for is said instead of "Thinking…", beside "Speaking".
+  const tool = state.live?.bot ? state.toolRunning : null;
+  if (!state.statusText && tool && name === "thinking") text = `Using ${tool}…`;
   if (!state.statusText && ["listening", "thinking", "speaking"].includes(name)) {
-    if (state.compacting) note = "(compacting)";
+    if (tool && name === "speaking") note = `(using ${tool})`;
+    else if (state.compacting) note = "(compacting)";
     else if (name === "thinking" && state.rereading) note = "(re-reading)";
     else if (name === "listening" && state.unheard) note = "(not understood)";
   }
@@ -964,6 +1019,7 @@ function renderSettings() {
   soundTagText.show(s);
   silenceText.show(s);
   renderCompaction(s);
+  renderToolsModelNote();
   if (document.activeElement !== els.prompt) els.prompt.value = promptText(s);
   renderSavedPrompts();
   const model = modelLabel(sessionServer(s), s.model);
@@ -1614,6 +1670,7 @@ function openSettings() {
   loadPrompts(); // they may have been changed on another device
   loadPhotoSettings(); // of the app: they may have been changed on another device
   loadAppSettings(); // the same
+  loadTools(); // the same
   // The only time the page asks Chatterbox anything by itself (see state.voices).
   state.voiceServerNote = null;
   loadVoices();
@@ -1745,7 +1802,8 @@ function renderSettingsLayout() {
       panel.setAttribute("aria-labelledby", row.id);
     }
   }
-  els.settingsBack.hidden = !inSection;
+  // A tool's screen has its own Back, to the tools: one Back at a time.
+  els.settingsBack.hidden = !inSection || toolEditorShown();
   // On a phone a section's heading has its icon from the list, as decoration.
   if (inSection) {
     const icon = sectionRow(state.settingsSection)
@@ -1836,6 +1894,7 @@ function renderSectionStates() {
   if (state.nameSessions !== null) {
     lines.sessions = state.nameSessions ? "Named by themselves" : "Not named by themselves";
   }
+  lines.tools = toolsStateLine();
   for (const row of sectionRows) {
     row.querySelector(".settings-tab-state").textContent = lines[row.dataset.section] ?? "";
   }
@@ -2183,6 +2242,13 @@ function renderTranscript() {
       els.transcript.append(...photoMessageNodes(m.content));
       continue;
     }
+    // A tool's result, after the words the bot said before calling it; a reply that
+    // only called tools has no words to show.
+    if (m.role === "tool") {
+      els.transcript.append(toolNode(m.tool ?? { name: "tool" }, m.content));
+      continue;
+    }
+    if (m.role === "assistant" && m.tool_calls && !m.content.trim()) continue;
     els.transcript.append(
       m.kind === "silence"
         ? silenceNode()
@@ -2291,8 +2357,12 @@ function botReply() {
     // far), `reasonedBefore` those of its parts before it went on (see
     // `resumeBotReply`); `answered`: the request under way has written text;
     // `settled`: the answer has started or the reply has ended.
+    // `segments`: the bubbles of the reply, split by its tool calls, each with where
+    // its text starts in `generated`; `node` is the last of them.
     live.bot = {
       node,
+      segments: [{ node, from: 0 }],
+      tools: [],
       generated: "",
       spoken: "",
       llmActive: false,
@@ -2316,6 +2386,7 @@ function resumeBotReply() {
   const reply = live.cut;
   live.cut = null;
   if (!reply || live.bot || els.transcript.lastElementChild !== reply.node) return;
+  if (reply.segments.length > 1) return; // after a tool: what comes is a new reply
   reply.node.classList.remove("interrupted");
   reply.mark?.remove();
   reply.node.querySelector(".body").after(el("span", "pending"));
@@ -2365,9 +2436,64 @@ function unspokenTail(generated, spoken) {
 }
 
 function renderBotReply(reply) {
-  reply.node.querySelector(".body").textContent = reply.spoken;
-  const tail = unspokenTail(reply.generated, reply.spoken);
-  reply.node.querySelector(".pending").textContent = reply.spoken ? tail : tail.trimStart();
+  const parts = replyParts(reply);
+  reply.segments.forEach((segment, k) => {
+    const { said, pending } = parts[k];
+    segment.node.querySelector(".body").textContent = said;
+    const tail = segment.node.querySelector(".pending");
+    if (tail) tail.textContent = said ? pending : pending.trimStart();
+  });
+  scrollTranscript();
+}
+
+// The reply's text in its bubbles (a tool call splits it): for each, what has been
+// spoken of it and what is still to come. The spoken text is matched to the text
+// generated as in `unspokenTail`; where it stops matching, the rest of it stays
+// with that bubble.
+function replyParts(reply) {
+  const { generated, spoken, segments } = reply;
+  const parts = [];
+  let j = 0; // in `spoken`
+  let matching = true;
+  segments.forEach((segment, k) => {
+    const last = k === segments.length - 1;
+    const end = last ? generated.length : segments[k + 1].from;
+    let i = segment.from;
+    const start = j;
+    while (matching && i < end && j < spoken.length) {
+      if (/\s/.test(generated[i])) {
+        i++;
+      } else if (/\s/.test(spoken[j])) {
+        j++;
+      } else if (generated[i] === spoken[j]) {
+        i++;
+        j++;
+      } else {
+        matching = false;
+      }
+    }
+    if (!matching || last) j = spoken.length;
+    parts.push({ said: spoken.slice(start, j).trim(), pending: generated.slice(i, end) });
+  });
+  return parts;
+}
+
+// A tool call of the reply under way: its item goes after the words so far, and the
+// words after it in a bubble of their own. A bubble without words yet stays where it
+// is, after the item.
+function splitReply(reply, item) {
+  const current = reply.segments[reply.segments.length - 1];
+  if (!reply.generated.slice(current.from).trim()) {
+    current.node.before(item);
+  } else {
+    if (!/\s$/.test(reply.generated)) reply.generated += " ";
+    const node = messageNode("assistant", "");
+    node.querySelector(".body").after(el("span", "pending"));
+    current.node.after(item, node);
+    reply.segments.push({ node, from: reply.generated.length });
+    reply.node = node;
+  }
+  reply.tools.push(item);
   scrollTranscript();
 }
 
@@ -2423,15 +2549,29 @@ function finishBotReply(interrupted) {
   if (!reply) return;
   state.live.bot = null;
   settleReasoning(reply);
-  reply.node.querySelector(".pending").remove();
-  if (!reply.spoken.trim()) {
-    reply.node.remove();
-    return;
+  // A tool still running was cut off with the reply: the server stores it so.
+  for (const item of reply.tools) {
+    if (item.toolInfo.outcome === undefined) {
+      setToolState(item, { ...item.toolInfo, outcome: "interrupted" }, TOOL_CUT_OFF);
+    }
   }
+  if (state.toolRunning !== null) {
+    state.toolRunning = null;
+    renderStatus();
+  }
+  const parts = replyParts(reply);
+  let spoken = null;
+  reply.segments.forEach((segment, k) => {
+    segment.node.querySelector(".pending")?.remove();
+    if (parts[k].said) spoken = segment;
+    else segment.node.remove();
+  });
+  if (!spoken) return;
   if (interrupted) {
-    reply.node.classList.add("interrupted");
+    spoken.node.classList.add("interrupted");
     reply.mark = el("span", "meta", "interrupted");
-    reply.node.append(reply.mark);
+    spoken.node.append(reply.mark);
+    reply.node = spoken.node;
     state.live.cut = reply;
   }
 }
@@ -2542,11 +2682,17 @@ function onServerMessage(call, event) {
       break;
     }
     case "bot-started-speaking":
+      state.botSpeaking = true;
       setCallState("speaking");
       break;
     case "bot-stopped-speaking":
-      // Between sentences, keep "Speaking" while the reply has more to say.
-      if (replyInProgress()) break;
+      // Between sentences, keep "Speaking" while the reply has more to say; while it
+      // waits for a tool, say that instead.
+      state.botSpeaking = false;
+      if (replyInProgress()) {
+        if (state.toolRunning !== null) setCallState("thinking");
+        break;
+      }
       finishBotReply(false);
       scheduleListening();
       break;
@@ -2685,6 +2831,9 @@ function onAppMessage(call, data) {
       renderReasoning(reply);
       break;
     }
+    case "tool":
+      onToolMessage(data);
+      break;
     case "notice":
       // Something about the call worth knowing, such as a model that got less
       // context than asked for; a notice without a message is withdrawn.
@@ -3431,10 +3580,11 @@ async function loadAppSettings() {
     const settings = await api("GET", "/api/app-settings");
     els.nameSessions.checked = settings.name_sessions;
     state.nameSessions = settings.name_sessions;
+    state.toolsOn = settings.tools;
   } catch {
     // Kept as shown.
   }
-  renderSectionStates();
+  renderTools();
 }
 
 async function setNameSessions(on) {
@@ -4422,6 +4572,574 @@ function savePhotoTexts() {
   for (const text of PHOTO_TEXTS) text.save();
 }
 
+// -- tools: of the app, in their own section. A list with a switch for each, and a
+// screen to edit one (with its own Back), Try it on it, and a dialog for a call of
+// one in the transcript. --
+
+// The parameter types, as the server names them and as the page says them.
+const TOOL_TYPES = [
+  ["text", "Text"],
+  ["number", "Number"],
+  ["boolean", "Yes or no"],
+];
+
+// How a call went, in a few words, by its outcome (tools.ToolResult on the server).
+const TOOL_OUTCOMES = {
+  ok: "Answered",
+  error: "Answered with an error",
+  failed: "No answer",
+  refused: "Answer not read",
+  "not-run": "Not run",
+  interrupted: "Interrupted",
+};
+
+// What the model is told of a call cut off with its reply (tools.INTERRUPTED); the
+// page shows it until the stored conversation is shown again.
+const TOOL_CUT_OFF =
+  "The call was interrupted before its answer came: the request had been sent and may " +
+  "have taken effect.";
+
+// Whether the server has the tools at all (VOICEDM_TOOLS); assumed until it says.
+function toolsAvailable() {
+  return state.health?.tools !== false;
+}
+
+async function loadTools() {
+  if (!toolsAvailable()) {
+    renderTools();
+    return;
+  }
+  try {
+    state.tools = await api("GET", "/api/tools");
+    state.toolsError = null;
+  } catch (err) {
+    state.toolsError = `Cannot list the tools: ${err.message}`;
+  }
+  renderTools();
+}
+
+function toolsStateLine() {
+  if (!toolsAvailable()) return "Off on this server";
+  if (state.toolsOn === false) return "Off";
+  if (state.toolsOn === null || state.tools === null) return "";
+  if (!state.tools.length) return "None";
+  const on = state.tools.filter((tool) => tool.enabled).length;
+  return on ? `${on} on` : "None on";
+}
+
+function toolEditorShown() {
+  return state.settingsSection === "tools" && state.toolEdit !== null && toolsAvailable();
+}
+
+// "GET · example.com"
+function toolSummary(tool) {
+  let host = tool.url;
+  try {
+    host = new URL(tool.url.replace(/\{[^{}]*\}/g, "x")).host;
+  } catch {
+    // Shown as written.
+  }
+  return `${tool.method} · ${host}`;
+}
+
+function renderTools() {
+  const available = toolsAvailable();
+  const editing = toolEditorShown();
+  els.toolsUnavailable.hidden = available;
+  els.toolsListView.hidden = !available || editing;
+  els.toolEditor.hidden = !editing;
+  els.toolsOn.checked = state.toolsOn ?? false;
+  els.toolsOn.disabled = state.toolsOn === null;
+  els.toolsListView.classList.toggle("all-off", state.toolsOn === false);
+  // The focus stays on the row it was on.
+  const focused = document.activeElement?.closest?.(".tool-row");
+  const where = focused && els.toolList.contains(focused)
+    ? [focused.dataset.toolId, document.activeElement.className]
+    : null;
+  const tools = state.tools ?? [];
+  els.toolList.replaceChildren(...tools.map(toolRow));
+  els.toolList.hidden = !tools.length;
+  if (where) {
+    const row = els.toolList.querySelector(`[data-tool-id="${where[0]}"]`);
+    row?.querySelector(`[class="${where[1]}"]`)?.focus();
+  }
+  els.toolsEmpty.hidden = state.tools === null || tools.length > 0;
+  els.addTool.disabled = state.tools === null;
+  renderToolsModelNote();
+  renderSectionStates();
+  renderSettingsLayout();
+}
+
+function toolRow(tool) {
+  const item = el("li", "tool-row");
+  item.dataset.toolId = String(tool.id);
+  const open = el("button", "tool-open");
+  open.type = "button";
+  const words = el("span", "tool-words");
+  words.append(el("span", "tool-name", tool.name), el("span", "tool-summary", toolSummary(tool)));
+  open.append(words);
+  open.addEventListener("click", () => editTool(tool.id));
+  const toggle = el("input", "switch");
+  toggle.type = "checkbox";
+  toggle.setAttribute("role", "switch");
+  toggle.checked = tool.enabled;
+  toggle.setAttribute("aria-label", `Use ${tool.name}`);
+  toggle.addEventListener("change", () => switchTool(tool, toggle.checked));
+  item.append(open, toggle);
+  return item;
+}
+
+// Under "Use tools": why the session's model gets none, or why the list is missing.
+function renderToolsModelNote() {
+  const note = els.toolsModelNote;
+  note.classList.toggle("error", Boolean(state.toolsError));
+  if (state.toolsError) {
+    note.textContent = state.toolsError;
+    return;
+  }
+  const s = state.session;
+  let text = "";
+  if (s && state.toolsOn) {
+    const shown = shownModel(s);
+    const model = modelsOf(shown.server)?.models.find((m) => m.name === shown.name);
+    const known = model?.capabilities?.length;
+    if (known && !model.capabilities.includes("tools")) {
+      text = `This session's model, ${shortModel(shown.name)}, cannot use tools: it is given none.`;
+    }
+  }
+  note.textContent = text;
+}
+
+async function setToolsOn(on) {
+  try {
+    const settings = await api("PATCH", "/api/app-settings", { tools: on });
+    state.toolsOn = settings.tools;
+    setSettingsNote(on ? "Saved: tools on from the next reply." : "Saved: no tools from the next reply.");
+  } catch (err) {
+    setSettingsNote(`Not saved: ${err.message}`, true);
+  }
+  renderTools();
+}
+
+async function switchTool(tool, on) {
+  try {
+    const saved = await api("PATCH", `/api/tools/${tool.id}`, { enabled: on });
+    replaceTool(saved);
+    setSettingsNote(`Saved: ${saved.name} ${on ? "on" : "off"} from the next reply.`);
+  } catch (err) {
+    setSettingsNote(`Not saved: ${err.message}`, true);
+    if (err.status === 404) await loadTools();
+  }
+  renderTools();
+}
+
+function replaceTool(tool) {
+  const tools = (state.tools ?? []).filter((t) => t.id !== tool.id);
+  tools.push(tool);
+  tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  state.tools = tools;
+}
+
+// -- a tool's screen --
+
+function editTool(id) {
+  const tool = id === null ? null : state.tools?.find((t) => t.id === id);
+  if (id !== null && !tool) return;
+  els.toolName.value = tool?.name ?? "";
+  els.toolDescription.value = tool?.description ?? "";
+  els.toolMethod.value = tool?.method ?? "GET";
+  els.toolUrl.value = tool?.url ?? "";
+  els.toolParameters.replaceChildren(...(tool?.parameters ?? []).map(parameterRow));
+  els.toolHeaders.replaceChildren(...(tool?.headers ?? []).map(headerRow));
+  els.toolEnabled.checked = tool?.enabled ?? true;
+  state.toolEdit = { id, saved: null, tryValues: {} };
+  state.toolEdit.saved = JSON.stringify(toolFields());
+  setToolNote(null);
+  els.toolTryResult.replaceChildren();
+  els.toolEditorHeading.textContent = tool ? tool.name : "New tool";
+  els.removeTool.hidden = !tool;
+  renderTryArguments();
+  renderTools();
+  $("panel-tools").scrollTop = 0;
+  els.toolEditorHeading.focus();
+}
+
+function parameterRow(parameter = null) {
+  const p = parameter ?? { name: "", type: "text", description: "", required: true };
+  const item = el("li", "tool-param");
+  const name = el("input", "param-name");
+  Object.assign(name, { type: "text", value: p.name, maxLength: 64, placeholder: "Name" });
+  name.autocomplete = "off";
+  name.spellcheck = false;
+  name.setAttribute("autocapitalize", "off");
+  name.setAttribute("aria-label", "Parameter name");
+  const type = el("select", "param-type");
+  type.setAttribute("aria-label", "Type");
+  for (const [value, label] of TOOL_TYPES) {
+    const option = el("option", null, label);
+    option.value = value;
+    type.append(option);
+  }
+  type.value = p.type;
+  const description = el("input", "param-description");
+  Object.assign(description, {
+    type: "text",
+    value: p.description,
+    maxLength: 500,
+    placeholder: "What it is, for the model",
+  });
+  description.setAttribute("aria-label", "What it is");
+  const required = el("label", "check param-required");
+  const box = el("input");
+  box.type = "checkbox";
+  box.checked = p.required;
+  required.append(box, el("span", null, "Required"));
+  const remove = el("button", "button small danger", "Remove");
+  remove.type = "button";
+  const name_ = () => name.value.trim() || "without a name";
+  remove.setAttribute("aria-label", `Remove the parameter ${name_()}`);
+  name.addEventListener("input", () => {
+    remove.setAttribute("aria-label", `Remove the parameter ${name_()}`);
+    renderTryArguments();
+  });
+  type.addEventListener("change", renderTryArguments);
+  box.addEventListener("change", renderTryArguments);
+  remove.addEventListener("click", () => {
+    item.remove();
+    renderTryArguments();
+    els.addParameter.focus();
+  });
+  const row = el("div", "param-line");
+  row.append(required, remove);
+  item.append(name, type, description, row);
+  return item;
+}
+
+// A header: its name, and its value, which the page never gets back once saved (`set`
+// says one is): left blank, the saved one is kept.
+function headerRow(header = null) {
+  const item = el("li", "tool-header");
+  const name = el("input", "header-name");
+  Object.assign(name, { type: "text", value: header?.name ?? "", maxLength: 100 });
+  name.placeholder = "Name, such as X-Api-Key";
+  name.autocomplete = "off";
+  name.spellcheck = false;
+  name.setAttribute("autocapitalize", "off");
+  name.setAttribute("aria-label", "Header name");
+  const value = el("input", "header-value");
+  value.type = "password";
+  value.maxLength = 4000;
+  value.autocomplete = "off";
+  value.placeholder = header?.set ? "Saved; blank keeps it" : "Value";
+  value.setAttribute("aria-label", header?.set ? "Value (saved; blank keeps it)" : "Value");
+  const remove = el("button", "button small danger", "Remove");
+  remove.type = "button";
+  remove.setAttribute("aria-label", `Remove the header ${header?.name || "without a name"}`);
+  name.addEventListener("input", () => {
+    remove.setAttribute("aria-label", `Remove the header ${name.value.trim() || "without a name"}`);
+  });
+  remove.addEventListener("click", () => {
+    item.remove();
+    els.addHeader.focus();
+  });
+  item.append(name, value, remove);
+  return item;
+}
+
+// The tool as it stands in its screen, as the API takes it.
+function toolFields() {
+  return {
+    name: els.toolName.value.trim(),
+    description: els.toolDescription.value.trim(),
+    method: els.toolMethod.value,
+    url: els.toolUrl.value.trim(),
+    parameters: [...els.toolParameters.children].map((row) => ({
+      name: row.querySelector(".param-name").value.trim(),
+      type: row.querySelector(".param-type").value,
+      description: row.querySelector(".param-description").value.trim(),
+      required: row.querySelector(".param-required input").checked,
+    })),
+    headers: [...els.toolHeaders.children].map((row) => ({
+      name: row.querySelector(".header-name").value.trim(),
+      value: row.querySelector(".header-value").value,
+    })),
+    enabled: els.toolEnabled.checked,
+  };
+}
+
+function toolChanged() {
+  return state.toolEdit !== null && JSON.stringify(toolFields()) !== state.toolEdit.saved;
+}
+
+function setToolNote(text, error = false) {
+  els.toolNote.textContent = text ?? "";
+  els.toolNote.classList.toggle("error", error);
+}
+
+// Back to the list. Changes not saved are dropped only when the owner says so.
+async function leaveToolEditor() {
+  const edit = state.toolEdit;
+  if (!edit) return;
+  if (toolChanged()) {
+    const name = els.toolName.value.trim();
+    const drop = await confirmAction({
+      title: "Leave without saving?",
+      text: `The changes to ${name ? `“${name}”` : "the new tool"} are not saved.`,
+      ok: "Discard changes",
+      cancel: "Keep editing",
+    });
+    if (!drop || state.toolEdit !== edit) return;
+  }
+  closeToolEditor(edit.id);
+}
+
+function closeToolEditor(id) {
+  state.toolEdit = null;
+  state.toolTryRequest += 1; // an answer still to come is no longer shown
+  renderTools();
+  const row = els.toolList.querySelector(`[data-tool-id="${id}"] .tool-open`);
+  (row ?? els.addTool).focus();
+}
+
+async function saveTool(event) {
+  event.preventDefault();
+  const edit = state.toolEdit;
+  if (!edit || state.toolBusy) return;
+  const fields = toolFields();
+  state.toolBusy = true;
+  els.saveTool.disabled = true;
+  setToolNote("Saving…");
+  try {
+    const saved = edit.id === null
+      ? await api("POST", "/api/tools", fields)
+      : await api("PATCH", `/api/tools/${edit.id}`, fields);
+    replaceTool(saved);
+    if (state.toolEdit === edit) closeToolEditor(saved.id);
+    setSettingsNote(`Saved: ${saved.name}. The next reply reads the conversation again.`);
+  } catch (err) {
+    setToolNote(`Not saved: ${err.message}`, true);
+  } finally {
+    state.toolBusy = false;
+    els.saveTool.disabled = false;
+  }
+}
+
+async function removeTool() {
+  const edit = state.toolEdit;
+  if (!edit || edit.id === null || state.toolBusy) return;
+  const name = state.tools?.find((t) => t.id === edit.id)?.name ?? "this tool";
+  const yes = await confirmAction({
+    title: `Remove “${name}”?`,
+    text: "The model can no longer call it. Calls it has made stay in the conversations.",
+    ok: "Remove",
+    cancel: "Keep it",
+  });
+  if (!yes || state.toolEdit !== edit) return;
+  state.toolBusy = true;
+  try {
+    await api("DELETE", `/api/tools/${edit.id}`);
+  } catch (err) {
+    if (err.status !== 404) {
+      setToolNote(`Not removed: ${err.message}`, true);
+      state.toolBusy = false;
+      return;
+    }
+  }
+  state.toolBusy = false;
+  state.tools = (state.tools ?? []).filter((t) => t.id !== edit.id);
+  closeToolEditor(null);
+  setSettingsNote(`Removed: ${name}.`);
+}
+
+// -- Try it: the request made now, by the server, with arguments typed here --
+
+function renderTryArguments() {
+  const edit = state.toolEdit;
+  if (!edit) return;
+  const values = edit.tryValues;
+  const parameters = toolFields().parameters.filter((p) => p.name);
+  els.toolTryArguments.replaceChildren(
+    ...parameters.map((p) => {
+      const label = el("label", "tool-try-field");
+      label.append(el("span", null, p.required ? p.name : `${p.name} (optional)`));
+      let input;
+      if (p.type === "boolean") {
+        input = el("select");
+        for (const [value, text] of [["", "—"], ["yes", "Yes"], ["no", "No"]]) {
+          const option = el("option", null, text);
+          option.value = value;
+          input.append(option);
+        }
+      } else {
+        input = el("input");
+        input.type = "text";
+        input.autocomplete = "off";
+        if (p.type === "number") input.inputMode = "decimal";
+      }
+      input.value = values[p.name] ?? "";
+      input.addEventListener("input", () => {
+        values[p.name] = input.value;
+      });
+      label.append(input);
+      return label;
+    }),
+  );
+}
+
+function tryArguments() {
+  const values = state.toolEdit.tryValues;
+  const found = {};
+  for (const p of toolFields().parameters) {
+    const value = (values[p.name] ?? "").trim();
+    if (!p.name || value === "") continue;
+    if (p.type === "number") found[p.name] = Number.isFinite(Number(value)) ? Number(value) : value;
+    else if (p.type === "boolean") found[p.name] = value === "yes";
+    else found[p.name] = value;
+  }
+  return found;
+}
+
+async function tryTool() {
+  const edit = state.toolEdit;
+  if (!edit) return;
+  const request = ++state.toolTryRequest;
+  els.tryTool.disabled = true;
+  els.toolTryResult.replaceChildren(el("p", "tool-try-state", "Asking…"));
+  let shown;
+  try {
+    const answer = await api("POST", "/api/tools/try", {
+      tool: toolFields(),
+      id: edit.id,
+      arguments: tryArguments(),
+    });
+    shown = tryResultNodes(answer);
+  } catch (err) {
+    shown = [el("p", "tool-try-state error", `Could not try it: ${err.message}`)];
+  }
+  if (request !== state.toolTryRequest) return;
+  els.tryTool.disabled = false;
+  els.toolTryResult.replaceChildren(...shown);
+}
+
+function tryResultNodes(answer) {
+  const line = el("p", `tool-try-state ${answer.outcome === "ok" ? "ok" : "error"}`);
+  line.textContent = toolOutcomeText(answer);
+  const nodes = [line];
+  if (answer.url) nodes.push(el("p", "tool-try-url", `${answer.method} ${answer.url}`));
+  nodes.push(el("pre", "tool-text", answer.result));
+  if (answer.cut) {
+    nodes.push(el("small", "tool-try-cut", "Cut short, as the model gets it: a long answer is cut to its first 4000 characters."));
+  }
+  return nodes;
+}
+
+// "Answered · HTTP 200 · 0.21 s"
+function toolOutcomeText(info) {
+  const parts = [TOOL_OUTCOMES[info.outcome] ?? info.outcome];
+  if (info.status) parts.push(`HTTP ${info.status}`);
+  if (info.ms) parts.push(`${(info.ms / 1000).toFixed(info.ms < 10000 ? 2 : 1)} s`);
+  return parts.join(" · ");
+}
+
+// A small dialog asking yes or no, over whatever is open: resolves true for yes.
+function confirmAction({ title, text, ok, cancel }) {
+  const dialog = els.confirmDialog;
+  if (dialog.open) return Promise.resolve(false);
+  els.confirmHeading.textContent = title;
+  els.confirmText.textContent = text;
+  els.confirmOk.textContent = ok;
+  els.confirmCancel.textContent = cancel;
+  dialog.returnValue = "";
+  dialog.showModal();
+  els.confirmCancel.focus();
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true });
+  });
+}
+
+// -- a tool call in the transcript: one small item between the bot's words; what it
+// was asked and what it answered in a dialog --
+
+const TOOL_SIGN =
+  '<svg viewBox="0 0 24 24" width="20" height="20"><path d="M19.85 7.33A4.5 4.5 0 0 1 13.86 12.69L6.52 20.02a1.8 1.8 0 0 1-2.54-2.54L11.31 10.14A4.5 4.5 0 0 1 16.66 4.15L16.77 7.23z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>';
+
+// `info`: the call ({ name, arguments }) and, once it has answered, how ({ outcome,
+// status, ms }); `result`: what the model got.
+function toolNode(info, result = null) {
+  const item = el("li", "message assistant tool");
+  const button = el("button", "tool-item");
+  button.type = "button";
+  button.setAttribute("aria-haspopup", "dialog");
+  const sign = el("span", "tool-sign");
+  sign.setAttribute("aria-hidden", "true");
+  sign.innerHTML = TOOL_SIGN;
+  const words = el("span", "tool-words");
+  words.append(el("span", "tool-label", info.name), el("span", "tool-state"));
+  button.append(sign, words);
+  button.addEventListener("click", () => openToolDialog(item));
+  item.append(button);
+  setToolState(item, info, result);
+  return item;
+}
+
+function setToolState(item, info, result = null) {
+  item.toolInfo = info;
+  item.toolResult = result;
+  const running = info.outcome === undefined;
+  const text = running ? "Asking…" : (TOOL_OUTCOMES[info.outcome] ?? info.outcome);
+  item.classList.toggle("running", running);
+  item.classList.toggle("failed", !running && info.outcome !== "ok");
+  item.querySelector(".tool-state").textContent = text;
+  item.querySelector(".tool-item").setAttribute("aria-label", `Tool ${info.name}: ${text}`);
+}
+
+function openToolDialog(item) {
+  const info = item.toolInfo;
+  els.toolDialogHeading.textContent = `Tool: ${info.name}`;
+  els.toolDialogState.textContent =
+    info.outcome === undefined ? "Waiting for its answer…" : toolOutcomeText(info);
+  const args = info.arguments ?? {};
+  els.toolDialogArguments.textContent = Object.keys(args).length
+    ? JSON.stringify(args, null, 2)
+    : "Nothing";
+  els.toolDialogResult.textContent = item.toolResult ?? "Nothing yet.";
+  els.toolDialog.showModal();
+  els.toolDialog.querySelector(".tool-dialog-body").scrollTop = 0;
+}
+
+// The server says a tool of the reply under way is running, or has answered (or was
+// not run): the item goes where the reply is, and the status says which one it waits
+// for.
+function onToolMessage(data) {
+  const reply = botReply();
+  if (data.state === "running") {
+    const item = toolNode({ name: data.name, arguments: data.arguments });
+    splitReply(reply, item);
+    state.toolRunning = data.name;
+    if (!state.botSpeaking && state.callState === "speaking") setCallState("thinking");
+    else renderStatus();
+    return;
+  }
+  let item = reply.tools.findLast((t) => t.toolInfo.outcome === undefined);
+  if (!item) {
+    item = toolNode({ name: data.name, arguments: data.arguments });
+    splitReply(reply, item);
+  }
+  setToolState(
+    item,
+    {
+      name: data.name,
+      arguments: data.arguments,
+      outcome: data.outcome,
+      status: data.status,
+      ms: data.ms,
+    },
+    data.result ?? "",
+  );
+  state.toolRunning = null;
+  renderStatus();
+}
+
 // -- upstream health --
 
 // Check the upstreams and the server's call; reschedules itself while idle.
@@ -4442,6 +5160,8 @@ async function refreshHealth() {
     if (back) loadModels();
   }
   renderAvailability();
+  // Whether the server has tools at all decides what their section shows.
+  if (before?.tools !== h.tools) renderTools();
   if (state.session) {
     renderSttEngine(state.session);
     renderNoiseFilter(state.session);
@@ -4707,6 +5427,9 @@ els.settings.addEventListener("cancel", (event) => {
   if (state.naming !== null && sectionInSight("prompt")) {
     event.preventDefault();
     stopNaming();
+  } else if (toolEditorShown() && sectionInSight("tools")) {
+    event.preventDefault();
+    leaveToolEditor();
   } else if (onPhone() && !state.settingsList) {
     event.preventDefault();
     backToSections();
@@ -4733,6 +5456,43 @@ for (const type of ["pointerup", "pointercancel"]) {
 els.settings.addEventListener("click", (event) => {
   if (pressedOutside && event.target === els.settings) els.settings.close();
   pressedOutside = false;
+});
+
+els.toolsOn.addEventListener("change", () => setToolsOn(els.toolsOn.checked));
+els.addTool.addEventListener("click", () => editTool(null));
+els.toolBack.addEventListener("click", leaveToolEditor);
+els.toolEditor.addEventListener("submit", saveTool);
+els.removeTool.addEventListener("click", removeTool);
+els.tryTool.addEventListener("click", tryTool);
+els.addParameter.addEventListener("click", () => {
+  const row = parameterRow();
+  els.toolParameters.append(row);
+  renderTryArguments();
+  row.querySelector(".param-name").focus();
+});
+els.addHeader.addEventListener("click", () => {
+  const row = headerRow();
+  els.toolHeaders.append(row);
+  row.querySelector(".header-name").focus();
+});
+// Enter in a one-line field of a tool's screen does not save it: Save does.
+els.toolEditor.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && event.target.matches("input:not([type=checkbox])")) {
+    event.preventDefault();
+  }
+});
+// Leaving the page with a tool's changes not saved asks first.
+window.addEventListener("beforeunload", (event) => {
+  if (toolChanged()) event.preventDefault();
+});
+els.closeTool.addEventListener("click", () => els.toolDialog.close());
+let toolPressedOutside = false;
+els.toolDialog.addEventListener("pointerdown", (event) => {
+  toolPressedOutside = event.target === els.toolDialog;
+});
+els.toolDialog.addEventListener("click", (event) => {
+  if (toolPressedOutside && event.target === els.toolDialog) els.toolDialog.close();
+  toolPressedOutside = false;
 });
 
 els.openMessage.addEventListener("click", openMessage);

@@ -1930,6 +1930,59 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
 - "Name sessions by themselves", in the Sessions section of Settings, turns naming
   on or off for the whole app (`/api/app-settings`), read again
   each time Settings opens.
+- The Tools section of Settings (see Tools; for every session, and read again each
+  time Settings opens): "Use tools" at the top, a switch (`role="switch"`) for all of
+  them that leaves each tool's own switch as it is; under it, in the warning colour,
+  "This session's model, …, cannot use tools: it is given none." when the session's
+  model lists its capabilities without `tools`. Then the list: a row per tool, sorted
+  by name, with its name, a line with its method and host ("GET · example.com"), and
+  its own switch; a switch applies at once and the note under the heading says so
+  ("Saved: get_weather off from the next reply."). With "Use tools" off the rows are
+  dimmed but can still be switched. "Add a tool" comes after the list; an empty list
+  says in two lines what a tool is instead. Two notes end the section: a change makes
+  the next reply read the whole conversation again once, and the model reads a tool's
+  answer like anything else it is told, so only tools whose answers can be trusted
+  belong there. A server with `VOICEDM_TOOLS=off` shows only that tools are off there.
+
+  A row (or "Add a tool") opens the tool's screen in place of the list, inside the
+  section, with its own Back ("‹ Tools") and the tool's name as its heading (the focus
+  moves to it); on a phone the top Back of the sheet is hidden meanwhile, so there is
+  one Back at a time. The screen has the name, "What it does" (the description), the
+  request (a method select and the URL, with a hint on how parameters are put in),
+  Parameters (a row each: name, type Text / Number / Yes or no, "What it is, for the
+  model", Required, Remove; "Add a parameter"), Headers (a row each: name, a value
+  typed hidden, Remove; a header with a saved value shows "Saved; blank keeps it" and
+  an empty field, as the API never gives a value back), the tool's own switch, Try
+  it, and Save and Remove at the end. Save stores the tool (the server's reason,
+  such as a name taken or a parameter in the URL that is not required, shows above
+  the buttons) and goes back to the list with the focus on the tool's row; Enter in a
+  one-line field does not save. Remove asks first ("Remove “get_weather”?", Keep it /
+  Remove). Back, and Escape, with changes not saved ask "Leave without saving?"
+  (Keep editing / Discard changes); closing Settings or showing another section keeps
+  the screen as it was typed for the next time, and leaving the page with changes
+  not saved asks the browser's own question. The questions are a small dialog of
+  their own over Settings (a sheet on a phone), its Cancel button focused.
+
+  Try it has a field for each parameter of the tool as it stands on the screen (a
+  select for yes or no), saved or not, and makes the request from the server as the
+  model would (`POST /api/tools/try`, with the tool's id so that its saved headers
+  are used): it shows how it went ("Answered · HTTP 200 · 0.21 s", in green, or the
+  outcome in red), the method and URL asked, and what the model would get, as text
+  kept whole in a box that scrolls when long, with a line when it was cut short.
+- A tool call in the transcript: a small item on the bot's side between the bot's
+  words before the call and after it (the bubble is split there), with a wrench, the
+  tool's name and how it went ("Asking…", pulsing, while it runs; "Answered", "No
+  answer", "Interrupted"…, in the warning colour when it did not answer). It is a
+  button (`aria-haspopup="dialog"`, named "Tool get_weather: Answered") that opens
+  a dialog with how it went, what it was asked with (the arguments as indented JSON)
+  and what the model got. During a call the items come from the server's `tool`
+  messages, in order with the reply's text; after a reload, from the stored
+  messages, the same way. While the reply waits for a tool the status says "Using
+  get_weather…" (or "Speaking (using get_weather)" while the words before it are
+  still being spoken), and the bubble after the item shows the dots of a reply to
+  come. A reply cut off while its tool runs marks the item "Interrupted", as it is
+  stored; such a reply does not go on in place after a cough, as one without a tool
+  does: what the model says next is a new bubble.
 - Model, voice, context size, system prompt, "voice actions as sounds" and "ask the
   model for sound tags" controls for
   the current session, in a Settings panel over the chat (a modal `<dialog>`): a
@@ -1948,6 +2001,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   | Silence | "When you say nothing", and under it "Said to the model for you", the message a silence sends |
   | Compaction | the earlier conversation's compaction (see below) |
   | Sessions | for every session: "Name sessions by themselves" |
+  | Tools | for every session: "Use tools", the list of tools with a switch each, and a tool's screen (see below) |
   | Server memory | the unload button and the memory in use |
 
   A section that mixes settings of different reach says so (Photos: "For every
@@ -1968,7 +2022,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   readers (`aria-hidden`, not focusable), so the names are unchanged. Prompt a page
   of text, Model a chip, Photos a picture, Voice a speaker, Listening a microphone,
   Silence an hourglass, Compaction arrows pressing inwards, Sessions two speech
-  bubbles, Server memory a server rack.
+  bubbles, Tools a wrench, Server memory a server rack.
 
   On a phone (720 px or narrower) Settings opens on the list of sections, the
   "main settings": a row per section with its name and, under it, one muted line on
@@ -1979,7 +2033,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   only" for a detection level other than normal and "· noise filter" when noise
   suppression is on), "Off" or "After 30 seconds" for
   the silence timer, how the summary is written ("Compacting…" while one runs),
-  and whether sessions are named by themselves; nothing for Server memory, whose figures are read only while it is shown. A row
+  whether sessions are named by themselves, and how many tools are on ("2 on",
+  "None on", "None", "Off", or "Off on this server"); nothing for Server memory, whose figures are read only while it is shown. A row
   opens its section in the whole sheet, with Back at the top left and the section's
   name as the heading, the focus on that heading; Back, and Escape, go back to the
   list with the focus on the section's row, and from the list Escape closes Settings.

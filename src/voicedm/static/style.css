@@ -523,7 +523,9 @@ body {
 /* 16px at least: iOS zooms the page into a smaller form control when it is focused. */
 select,
 textarea,
-input[type="text"] {
+input[type="text"],
+input[type="url"],
+input[type="password"] {
   width: 100%;
   min-height: 44px;
   padding: 0.5rem 0.6rem;
@@ -2153,4 +2155,568 @@ textarea {
 
 .voice-server-note:empty {
   display: none;
+}
+
+/* -- Tools (Settings): a list with a switch for each, and a screen to edit one -- */
+
+/* A switch: a checkbox drawn as one, for what applies at once. */
+input.switch {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 2.75rem;
+  height: 1.6rem;
+  margin: 0;
+  border-radius: 999px;
+  background: var(--border);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+input.switch::after {
+  content: "";
+  position: absolute;
+  top: 0.2rem;
+  left: 0.2rem;
+  width: 1.2rem;
+  height: 1.2rem;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+  transition: transform 0.15s;
+}
+
+input.switch:checked {
+  background: var(--accent);
+}
+
+input.switch:checked::after {
+  transform: translateX(1.15rem);
+}
+
+input.switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+input.switch:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+@media (prefers-color-scheme: dark) {
+  input.switch {
+    background: #4a4a52;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  input.switch,
+  input.switch::after {
+    transition: none;
+  }
+}
+
+.settings-body .check input.switch {
+  width: 2.75rem;
+  height: 1.6rem;
+  margin-top: 0.1rem;
+}
+
+.tools-view,
+.tool-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  min-width: 0;
+}
+
+.tools-model-note {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--warn);
+}
+
+.tools-model-note:empty {
+  display: none;
+}
+
+.tools-model-note.error {
+  color: var(--danger);
+}
+
+.tool-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.tool-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding-right: 0.85rem;
+}
+
+.tool-row + .tool-row {
+  border-top: 1px solid var(--border);
+}
+
+.tool-open {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  min-height: 3.5rem;
+  padding: 0.5rem 0.4rem 0.5rem 0.85rem;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tool-open::after {
+  content: "›" / "";
+  margin-left: auto;
+  font-size: 1.3rem;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.tool-open:hover {
+  background: var(--bg);
+}
+
+.tool-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.tool-words {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+
+.tool-name,
+.tool-summary {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tool-name {
+  font-weight: 600;
+}
+
+.tool-summary {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+/* "Use tools" off: the list stays as it is, plainly not in use. */
+.all-off .tool-list .tool-words {
+  opacity: 0.55;
+}
+
+.tools-empty,
+.tools-hint {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.tools-add-row {
+  display: flex;
+}
+
+/* A tool's screen. */
+.tool-editor-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.tool-editor-head .back-button {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+  flex: none;
+  min-height: 44px;
+  padding-left: 0.45rem;
+}
+
+.tool-editor-head h3 {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 1.05rem;
+}
+
+.tool-editor-head h3:focus {
+  outline: none;
+}
+
+.tool-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.tool-field small,
+.tool-group-hint {
+  font-size: 0.8rem;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.tool-field textarea {
+  min-height: 5rem;
+}
+
+.tool-request {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(0, 1fr);
+  gap: 0.5rem;
+}
+
+.tool-group {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0.6rem 0.85rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.tool-group legend {
+  padding: 0 0.3rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.tool-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  align-self: stretch;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tool-rows:empty {
+  display: none;
+}
+
+.tool-param {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 9rem;
+  gap: 0.4rem 0.5rem;
+  padding-bottom: 0.6rem;
+  border-bottom: 1px dashed var(--border);
+}
+
+.param-description,
+.param-line {
+  grid-column: 1 / -1;
+}
+
+.param-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.settings-body .param-required {
+  align-items: center;
+  font-size: 0.95rem;
+}
+
+.tool-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.tool-try {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border);
+}
+
+.tool-try h4 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.tool-try-arguments {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem 0.75rem;
+}
+
+.tool-try-arguments:empty {
+  display: none;
+}
+
+.tool-try-row,
+.tool-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.tool-actions .danger {
+  margin-left: auto;
+}
+
+.tool-actions .button {
+  min-width: 6rem;
+}
+
+.tool-try-result {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.tool-try-result:empty {
+  display: none;
+}
+
+.tool-try-state {
+  margin: 0;
+  font-weight: 600;
+}
+
+.tool-try-state.ok {
+  color: var(--ok);
+}
+
+.tool-try-state.error {
+  color: var(--danger);
+}
+
+.tool-try-url {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.tool-try-cut {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+/* What a tool answered: as the model got it, kept whole, and scrolled when long. */
+.tool-text {
+  margin: 0;
+  max-height: 16rem;
+  overflow: auto;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 0.85rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 480px) {
+  .tool-param {
+    grid-template-columns: minmax(0, 1fr) 7.5rem;
+  }
+
+  .tool-header {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .tool-header .header-name {
+    grid-column: 1 / -1;
+  }
+
+  .tool-try-arguments {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tool-request {
+    grid-template-columns: 6.5rem minmax(0, 1fr);
+  }
+}
+
+/* A tool call in the transcript: one small item on the bot's side, between its
+   words, pressed to see what the tool was asked and answered. */
+.message.tool {
+  padding: 0.3rem;
+  white-space: normal;
+  background: transparent;
+  border-style: dashed;
+}
+
+.tool-item {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 44px;
+  padding: 0.25rem 0.7rem 0.25rem 0.3rem;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tool-item::after {
+  content: "›" / "";
+  margin-left: 0.2rem;
+  font-size: 1.2rem;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.tool-item:hover {
+  background: var(--bot-bubble);
+}
+
+.tool-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tool-sign {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 7px;
+  background: rgb(0 0 0 / 0.06);
+  color: var(--muted);
+}
+
+.tool-label {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.tool-state {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.message.tool.running .tool-state {
+  font-style: italic;
+  animation: reasoning-pulse 1.6s ease-in-out infinite;
+}
+
+.message.tool.failed .tool-state {
+  color: var(--warn);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message.tool.running .tool-state {
+    animation: none;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .tool-sign {
+    background: rgb(255 255 255 / 0.08);
+  }
+}
+
+.tool-dialog {
+  width: min(36rem, calc(100vw - 2rem));
+  height: fit-content;
+}
+
+.tool-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1rem;
+}
+
+.tool-dialog-body h3 {
+  margin: 0.4rem 0 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.tool-dialog-state {
+  margin: 0;
+  font-weight: 600;
+}
+
+.tool-dialog-text {
+  margin: 0;
+  max-height: 40dvh;
+  overflow: auto;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 0.85rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* A question before something is lost: as small as taking a call over. */
+.confirm-dialog {
+  width: min(28rem, calc(100vw - 2rem));
+  height: fit-content;
+}
+
+.confirm-dialog .take-over-row {
+  gap: 0.5rem;
+}
+
+@media (max-width: 720px) {
+  .tool-dialog,
+  .confirm-dialog {
+    width: 100%;
+    height: fit-content;
+    max-height: calc(100dvh - env(safe-area-inset-top) - 2.5rem);
+    margin: auto 0 0;
+  }
+
+  .tool-dialog-body {
+    padding: 1rem calc(1rem + env(safe-area-inset-right))
+      calc(1rem + env(safe-area-inset-bottom)) calc(1rem + env(safe-area-inset-left));
+  }
+
+  .confirm-dialog .take-over-body {
+    padding-bottom: calc(1rem + env(safe-area-inset-bottom));
+  }
+
+  .confirm-dialog .take-over-row .button {
+    flex: 1;
+    width: auto;
+  }
 }
