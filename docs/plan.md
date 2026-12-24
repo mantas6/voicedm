@@ -1124,6 +1124,86 @@ Measured on about 70 replies of a model given the built-in instruction: about th
 of four replies have a tag, almost all of them known ones; under role-play prompts a
 few others (`[clears throat]`, `[shrug]`) and a tag cut off by the reply's length.
 
+### Tools
+
+The chat model can call tools: each one is a single HTTP request the server makes,
+and the answer's text is given to the model (`tools.py`). They are set up in the page
+(Settings, Tools), stored in SQLite and the same for every session.
+
+A tool has:
+
+- a **name** the model calls it by: letters, digits and `_`, at most 64 characters,
+  unique regardless of letter case;
+- a **description**, which the model reads to decide when to use it (at most 1000
+  characters; may be empty, but a model rarely picks a tool it is not told about);
+- a **method**: GET (the default), POST, PUT, PATCH or DELETE;
+- a **URL**, http or https, with a host and no user name or password in it;
+- **parameters** the model fills in (at most 20): each a name (as the tool's), a type
+  (text, number or yes/no), a description, and whether it is required. A parameter
+  named in the URL as `{name}` (only after the host) is put there, URL-encoded; it
+  must be required. The others go in the query string for GET and DELETE (after any
+  query the URL has), and in a JSON object body for the other methods, in the tool's
+  order; one the model leaves out is left out, and nothing goes in a body when no
+  argument is for it. A tool without parameters is fine;
+- **headers** (optional, at most 20), name and value, for API keys and the like. The
+  values are secrets: the API gives back only each header's name and whether it has a
+  value, a header saved with a blank value keeps the stored one, and they are never
+  logged. Host, Content-Length, Transfer-Encoding, Connection, TE, Upgrade and
+  User-Agent are the server's own and cannot be set;
+- a switch, **on** or off.
+
+At most 50 tools. A switch of the app as a whole (`app_settings.tools`, "Use tools")
+stops them all without changing each tool's own switch.
+
+The request (`build_request`, `call_tool`) carries nothing but what the tool defines:
+its URL with the arguments, its headers, a fixed User-Agent
+(`voicedm/<version> (tool call)`) and, for a JSON body, `Content-Type:
+application/json` unless the tool sets its own. Each request has a client of its own
+that keeps no cookies and takes no proxy or `.netrc` credentials from the
+environment. The arguments are checked against the parameters first: a required one
+missing, or a value that is not a number or yes/no where one is wanted, is a result
+("Not run: the parameter city is required.") and nothing is sent; numbers and yes/no
+given as text are taken (`"4"`, `"yes"`), and arguments the tool does not have are
+left out.
+
+What the model gets of the answer, within fixed limits:
+
+| Limit | Value |
+|---|---|
+| Time for the whole request, connecting included | 10 seconds |
+| Bytes of the answer read | 16 KiB |
+| Characters given to the model | 4000 (about 1000 tokens), then `[Cut here: the answer was longer than 4000 characters.]` |
+| Characters of an error answer given with its status | 300, on one line |
+| Redirects followed | 3, and only to the same scheme, host and port |
+
+- A 2xx answer in a text type (`text/*`, JSON, XML, YAML, JavaScript and `+json`,
+  `+xml` types) is given as its text; JSON is made compact (pretty printing only
+  costs tokens). An answer without a content type is taken when it is UTF-8 without
+  NUL bytes. An empty one is "The tool answered with no text (HTTP 204)."
+- An answer of another type is not read: "The tool answered with image/png, which is
+  not text, so it was not read."
+- An HTTP error is "The tool answered with an error: HTTP 404 Not Found: …" with the
+  start of its text; no connection, a host name not found or no answer in time are
+  "The tool could not be reached: the connection was refused." and the like. None of
+  these is an exception: the model gets the sentence and can tell the user.
+- A redirect to another host (or scheme or port) is not followed: "The tool's address
+  redirected to another host (…), which is not followed." Following one would send the
+  tool's headers, API keys included, somewhere the owner did not name. A 301, 302 or
+  303 after a POST, PUT, PATCH or DELETE becomes a GET without body, as browsers do.
+
+The log has each call's tool name, method, status, time and bytes read; never the
+URL with its arguments, the header values, the arguments or the answer.
+
+Turning the whole feature off is `VOICEDM_TOOLS=off` (the NixOS option
+`tools.enable`): the Tools section and its API are gone (404), and no tool is ever
+sent to a model. It is on by default. With it on, whoever can open the page can have
+the server send requests to any address the server can reach, including ones on its
+own host and network that the browser cannot reach, and read the answers through the
+model; v1 has no authentication, so that is everyone who can reach the page. Header
+values are stored unencrypted in the database. A tool's answer is read by the model
+like any other text, so an answer can steer the model (into calling another tool, for
+one): a tool that changes things should only be on when that is wanted.
+
 ## Storage
 
 SQLite in the service's state directory (`voicedm.db` in `VOICEDM_DATA_DIR`), WAL mode.
@@ -1190,7 +1270,21 @@ photo_settings (                 -- the photo model, for every session; one row
 
 app_settings (                   -- settings of the app as a whole, set in the page; one row
   id     INTEGER PRIMARY KEY CHECK (id = 1),
-  name_sessions INTEGER NOT NULL DEFAULT 1 -- whether the model names sessions after a call
+  name_sessions INTEGER NOT NULL DEFAULT 1, -- whether the model names sessions after a call
+  tools  INTEGER NOT NULL DEFAULT 1 -- whether the tools that are on are used at all
+)
+
+tools (                          -- tools the chat model can call (see Tools); for every session
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  description TEXT NOT NULL DEFAULT '',
+  method      TEXT NOT NULL DEFAULT 'GET',
+  url         TEXT NOT NULL,     -- with {parameter} placeholders
+  parameters  TEXT NOT NULL DEFAULT '[]', -- JSON: [{"name", "type", "description", "required"}]
+  headers     TEXT NOT NULL DEFAULT '[]', -- JSON: [{"name", "value"}]; values never given out
+  enabled     INTEGER NOT NULL DEFAULT 1,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
 )
 
 prompts (                        -- saved system prompts, never pruned
@@ -1578,8 +1672,13 @@ are settings of each session; the budget follows each session's context size.
 | `POST` | `/api/sessions/{id}/compact` | Compact now (see Memory): during a call 202 `{"state": "started"}`, and the call tells how it goes; without one 200 `{"state": "done", "summary", "summary_upto", "folded", "kept"}` once stored; 409 with a plain-words `detail` for too little to compact, one running already, the call still starting, or a call that started meanwhile; 502 when the model failed |
 | `POST` | `/api/sessions/{id}/messages` | A message typed during a call: `{"text": ...}` goes to the call running on the session as the user's turn (see Typed messages); 204, 409 if no call runs on it, 422 for text that is empty after trimming or over 2000 characters |
 | `POST` | `/api/sessions/{id}/photos` | A photo sent during a call (the body: a JPEG or PNG, at most 10 MB): the photo model describes it and the call takes the description as the user's turn (see Photos); `{"description": ...}`, 409 if no call runs on it or no photo model is chosen, 413, 415, 502 when it could not be described. `?continuous=true`: taken by itself in continuous mode, and wrapped as the camera's view now (see Continuous photos) |
-| `GET` | `/api/app-settings` | Settings of the app as a whole: `{"name_sessions": true or false}` |
-| `PATCH` | `/api/app-settings` | Change them: `name_sessions` (a boolean, else 422); turning it off stops a title being written |
+| `GET` | `/api/app-settings` | Settings of the app as a whole: `{"name_sessions": true or false, "tools": true or false}` |
+| `PATCH` | `/api/app-settings` | Change them: `name_sessions` and `tools` (booleans, else 422); turning `name_sessions` off stops a title being written |
+| `GET` | `/api/tools` | The tools, by name: `[{"id", "name", "description", "method", "url", "parameters": [{"name", "type", "description", "required"}], "headers": [{"name", "set"}], "enabled"}]`; a header's value is never given (see Tools) |
+| `POST` | `/api/tools` | Add a tool: those fields, `headers` as `[{"name", "value"}]`; 201 with the tool, 422 with a plain-words `detail` for one that cannot be saved, 409 for a name in use or 50 tools already |
+| `PATCH` | `/api/tools/{id}` | Change some of its fields; in `headers`, a header without a value (or a blank one) keeps the stored value, and one left out is removed. 422, 409 as above, 404 |
+| `DELETE` | `/api/tools/{id}` | Remove a tool (204) |
+| `POST` | `/api/tools/try` | Try a tool as it stands in the page, saved or not: `{"tool": {...}, "id": optional, "arguments": {...}}`; with `id`, blank header values are the saved ones. The server makes the real request and answers `{"outcome", "status", "ms", "result", "cut", "method", "url"}`: `result` is the text the model would get, `outcome` one of `ok`, `error`, `failed`, `refused`, `not-run` |
 | `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "reasoning", "wording", "wording_effective", "wording_default", "camera_wording", "camera_wording_effective", "camera_wording_default", "max_bytes"}` (model and server null for none, prompt and wordings null for the built-in one; `keep_alives` the times that can be chosen) |
 | `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none), the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null), `keep_alive` (one of 0, 300, 1800, 7200, 28800 and -1, else 422), `reasoning` (`default`, `on` or `off`, else 422), and `wording` and `camera_wording` (each with `{description}` exactly once, else 422 with the reason; at most 2000 characters; null, empty or the built-in text is stored as null). A refused field leaves all of the change unsaved |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
@@ -1595,7 +1694,9 @@ call); an offer or reconnect whose call was taken over gets 409 with `taken_over
 true`. Sessions carry `in_call` while a call runs on them, and `/api/health` reports
 `call` (`{"session_id": ...}` or null). `/api/health` also has `upstreams.ollama`,
 true while at least one Ollama server answers, and `ollama_servers` with each server's
-answer by name (the page warns about the one its session uses). `PATCH` validates its
+answer by name (the page warns about the one its session uses), and `tools`, whether
+the server offers tools at all (`VOICEDM_TOOLS`; with it off every `/api/tools` route
+answers 404). `PATCH` validates its
 fields (422 for unknown fields, nulls, an empty model or voice, a `context_size` that
 is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is not
 one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 400,
@@ -2161,6 +2262,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_TITLE_PROMPT` | built in | What the model is asked, at the end of the chat, for a session's name |
 | `VOICEDM_SESSION_MAX_AGE_DAYS` | `14` | Sessions not used for this many days are deleted; `0` keeps them all |
 | `VOICEDM_SESSION_KEEP_MESSAGES` | `100` | Sessions with at least this many messages (silences not counted) are never deleted for their age; `0` lets them go too |
+| `VOICEDM_TOOLS` | `on` | `off` turns tools off for the whole server: no Tools section, no `/api/tools`, no tool sent to a model (see Tools for what `on` lets the page do) |
 | `VOICEDM_LOG_LEVEL` | `INFO` | Log level; `DEBUG` adds Pipecat's per-frame detail, including conversation text |
 
 The summary settings and the title prompt have no dedicated NixOS module options; set
@@ -2188,6 +2290,7 @@ src/voicedm/
   sound_tags.py            the instruction asking for sound tags, and their cleaning
   silence.py               the silence timer and the message it sends
   photos.py                photos sent in a call: described by a model that can see
+  tools.py                 tools the model can call: checking, the request, the answer
   storage.py               SQLite access and migrations
   memory.py                prompt layout, summary folding
   naming.py                naming a session after a call, at the end of its chat

@@ -28,6 +28,7 @@ let
     VOICEDM_WHISPER_MODEL =
       if cfg.whisperModelPath != null then "${cfg.whisperModelPath}" else cfg.whisperModel;
     VOICEDM_PARAKEET = if cfg.parakeet.enable then cfg.parakeet.variant else "off";
+    VOICEDM_TOOLS = if cfg.tools.enable then "on" else "off";
     # DynamicUser has no writable home: anything the libraries cache goes to the
     # cache directory (the Whisper and Parakeet models themselves live in
     # VOICEDM_DATA_DIR/models).
@@ -182,6 +183,24 @@ in
           but it got about a sixth more words wrong in noisy tests.
         '';
       };
+    };
+
+    tools.enable = mkOption {
+      type = types.bool;
+      default = true;
+      example = false;
+      description = ''
+        Let the chat model call tools: HTTP requests that anyone who can open the
+        page sets up there (Settings, Tools), each to a URL and with headers of their
+        choosing. The service makes these requests itself, so with this on, whoever
+        can reach the page can have the service send GET, POST, PUT, PATCH and DELETE
+        requests to any address it can reach, including ones on this host and its
+        network that the browser cannot reach, and read their answers through the
+        model. Header values (API keys) are stored in the state directory, unencrypted.
+        Set it to false when the page is open to people who should not have that;
+        the Tools section and its API are then gone, and no tool is ever sent to
+        the model.
+      '';
     };
 
     sessionMaxAgeDays = mkOption {

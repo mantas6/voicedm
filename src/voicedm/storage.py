@@ -1,4 +1,4 @@
-"""SQLite storage for sessions, their messages, and saved system prompts.
+"""SQLite storage for sessions, their messages, saved system prompts and tools.
 
 One connection, used from worker threads via ``asyncio.to_thread`` so queries never
 block the event loop; a lock serialises access to it. Schema changes are numbered
@@ -8,6 +8,7 @@ migrations tracked in SQLite's ``user_version`` and applied when the database op
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -28,6 +29,7 @@ from voicedm.config import (
     DEFAULT_VAD_STOP_MS,
 )
 from voicedm.photos import shown
+from voicedm.tools import Parameter, Tool
 
 T = TypeVar("T")
 
@@ -243,6 +245,25 @@ MIGRATIONS: list[str] = [
     ALTER TABLE photo_settings ADD COLUMN wording TEXT;
     ALTER TABLE photo_settings ADD COLUMN camera_wording TEXT;
     """,
+    # Tools the chat model can call, the same for every session (see ``tools``): one
+    # HTTP request each. ``parameters`` and ``headers`` are JSON lists; the headers
+    # hold their values, which the API never gives back. ``app_settings.tools`` stops
+    # them all without changing each one's ``enabled``.
+    """
+    CREATE TABLE tools (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        name        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        description TEXT NOT NULL DEFAULT '',
+        method      TEXT NOT NULL DEFAULT 'GET',
+        url         TEXT NOT NULL,
+        parameters  TEXT NOT NULL DEFAULT '[]',
+        headers     TEXT NOT NULL DEFAULT '[]',
+        enabled     INTEGER NOT NULL DEFAULT 1,
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
+    );
+    ALTER TABLE app_settings ADD COLUMN tools INTEGER NOT NULL DEFAULT 1;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -288,8 +309,9 @@ PHOTO_SETTINGS = (
     "camera_wording",
 )
 
-# The columns of ``app_settings``, all of them on/off.
-APP_SETTINGS = ("name_sessions",)
+# The columns of ``app_settings``, all of them on/off: whether the model names
+# sessions, and whether tools are used at all.
+APP_SETTINGS = ("name_sessions", "tools")
 
 # A session's columns (``s``) with its last message, from which its title is made.
 # Worked out on each read rather than stored, so it never goes stale. A silence is
@@ -312,6 +334,41 @@ class NameTaken(Exception):
 def name_taken(error: sqlite3.IntegrityError, name: str) -> Exception:
     """NameTaken for a clash of prompt names; any other broken rule as it was."""
     return NameTaken(name) if "UNIQUE" in str(error) else error
+
+
+class ToolNameTaken(Exception):
+    """Another tool already has this name (in any letter case)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"a tool is already called {name!r}")
+        self.name = name
+
+
+def tool_from(row: sqlite3.Row) -> Tool:
+    return Tool(
+        id=row["id"],
+        name=row["name"],
+        description=row["description"],
+        method=row["method"],
+        url=row["url"],
+        parameters=tuple(Parameter(**p) for p in json.loads(row["parameters"])),
+        headers=tuple((h["name"], h["value"]) for h in json.loads(row["headers"])),
+        enabled=bool(row["enabled"]),
+    )
+
+
+def tool_columns(tool: Tool) -> dict[str, Any]:
+    return {
+        "name": tool.name,
+        "description": tool.description,
+        "method": tool.method,
+        "url": tool.url,
+        "parameters": json.dumps([p.as_dict() for p in tool.parameters], ensure_ascii=False),
+        "headers": json.dumps(
+            [{"name": name, "value": value} for name, value in tool.headers], ensure_ascii=False
+        ),
+        "enabled": int(tool.enabled),
+    }
 
 
 def timestamp(moment: datetime) -> str:
@@ -773,6 +830,75 @@ class Storage:
                 )
 
         await self._run(write)
+
+    # -- tools, for every session --
+
+    def _get_tool(self, tool_id: int) -> Tool | None:
+        row = self._conn.execute("SELECT * FROM tools WHERE id = ?", (tool_id,)).fetchone()
+        return tool_from(row) if row else None
+
+    async def list_tools(self) -> list[Tool]:
+        """All tools, by name regardless of letter case, header values included."""
+
+        def listing() -> list[Tool]:
+            rows = self._conn.execute("SELECT * FROM tools ORDER BY name COLLATE NOCASE, id")
+            return [tool_from(row) for row in rows]
+
+        return await self._run(listing)
+
+    async def get_tool(self, tool_id: int) -> Tool | None:
+        return await self._run(self._get_tool, tool_id)
+
+    async def create_tool(self, tool: Tool, limit: int | None = None) -> Tool | None:
+        """Save a new tool; ToolNameTaken if another has its name, None if there are
+        ``limit`` tools already."""
+
+        def create() -> Tool | None:
+            with self._conn:
+                self._conn.execute("BEGIN")
+                if limit is not None:
+                    (count,) = self._conn.execute("SELECT count(*) FROM tools").fetchone()
+                    if count >= limit:
+                        return None
+                columns = tool_columns(tool)
+                stamp = now()
+                try:
+                    cursor = self._conn.execute(
+                        f"INSERT INTO tools ({', '.join(columns)}, created_at, updated_at)"
+                        f" VALUES ({', '.join('?' * (len(columns) + 2))})",
+                        (*columns.values(), stamp, stamp),
+                    )
+                except sqlite3.IntegrityError as e:
+                    raise (ToolNameTaken(tool.name) if "UNIQUE" in str(e) else e) from e
+            return self._get_tool(cursor.lastrowid)
+
+        return await self._run(create)
+
+    async def update_tool(self, tool: Tool) -> Tool | None:
+        """Store ``tool`` (by its id) as it is now; None if there is no such tool,
+        ToolNameTaken if another has its name."""
+
+        def update() -> Tool | None:
+            columns = tool_columns(tool)
+            assignments = ", ".join(f"{name} = ?" for name in columns)
+            try:
+                cursor = self._conn.execute(
+                    f"UPDATE tools SET {assignments}, updated_at = ? WHERE id = ?",
+                    (*columns.values(), now(), tool.id),
+                )
+            except sqlite3.IntegrityError as e:
+                raise (ToolNameTaken(tool.name) if "UNIQUE" in str(e) else e) from e
+            return self._get_tool(tool.id) if cursor.rowcount else None
+
+        return await self._run(update)
+
+    async def delete_tool(self, tool_id: int) -> bool:
+        """Delete a tool for good; False if there is no such tool."""
+
+        def delete() -> bool:
+            return self._conn.execute("DELETE FROM tools WHERE id = ?", (tool_id,)).rowcount > 0
+
+        return await self._run(delete)
 
     # -- saved prompts --
 

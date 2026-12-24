@@ -285,6 +285,11 @@ are in
   for use from a phone or another computer put an HTTPS reverse proxy in front of the
   HTTP port (see "HTTPS and the microphone" in the [plan](docs/plan.md)). v1 has no
   authentication: keep it on a trusted network or add access control in the proxy.
+- **Tools:** with `tools.enable` (on by default) the page can set up tools the
+  model calls: HTTP requests the service makes itself, to any address it can reach
+  (also on its own host and network), with headers such as API keys stored
+  unencrypted in `/var/lib/voicedm`. Without authentication that is open to anyone
+  who can reach the page; set `tools.enable = false` where that is not wanted.
 - **Firewall:** the call audio goes straight from the browser to the host over UDP,
   not through the proxy. WebRTC (aiortc) uses a kernel-chosen ephemeral UDP port per
   call and cannot be pinned to a range, so `openFirewall` opens TCP 8780 and the whole

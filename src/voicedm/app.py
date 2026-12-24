@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Annotated, Any, Protocol
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
@@ -108,7 +108,8 @@ from voicedm.sound_tags import (
     effective_sound_tag_prompt,
     stored_sound_tag_prompt,
 )
-from voicedm.storage import PHOTO, NameTaken, Storage
+from voicedm.storage import PHOTO, NameTaken, Storage, ToolNameTaken
+from voicedm.tools import MAX_TOOLS, Tool, ToolInvalid, call_tool, check_tool, public
 from voicedm.upstream import UpstreamError, Upstreams, explain
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -536,6 +537,24 @@ class AppSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name_sessions: StrictBool | None = None
+    # Whether the tools that are on are used at all (each keeps its own switch).
+    tools: StrictBool | None = None
+
+
+# What a tool is sent as (see ``tools.check_tool``).
+TOOL_FIELDS = {"name", "description", "method", "url", "parameters", "headers", "enabled"}
+
+
+class ToolTry(BaseModel):
+    """A tool to try: as it stands in the page (``tool``), its ``id`` if it is saved,
+    so the headers it leaves blank keep their saved values, and example
+    ``arguments``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool: dict[str, Any]
+    id: StrictInt | None = None
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 class PhotoSettings(BaseModel):
@@ -782,6 +801,7 @@ def create_app(
             "naming": {"session_id": named} if named is not None else None,
             "stt_engines": list(config.stt_engines),
             "noise_filter": config.noise_filter,
+            "tools": config.tools,
         }
 
     @app.get("/api/models")
@@ -1357,6 +1377,108 @@ def create_app(
         if not await store_of(request).delete_prompt(prompt_id):
             raise HTTPException(status_code=404, detail=f"No saved prompt {prompt_id}")
         return Response(status_code=204)
+
+    # -- tools --
+
+    def tools_on() -> None:
+        if not config.tools:
+            raise HTTPException(
+                status_code=404, detail="Tools are turned off on this server (VOICEDM_TOOLS)."
+            )
+
+    def tool_invalid(e: ToolInvalid) -> HTTPException:
+        return HTTPException(status_code=422, detail=e.message)
+
+    def tool_taken(e: ToolNameTaken) -> HTTPException:
+        return HTTPException(status_code=409, detail=f"A tool is already called “{e.name}”.")
+
+    async def existing_tool(request: Request, tool_id: int) -> Tool:
+        tool = await store_of(request).get_tool(tool_id)
+        if tool is None:
+            raise HTTPException(status_code=404, detail=f"No tool {tool_id}")
+        return tool
+
+    def fields_of(body: Any) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="Send the tool as a JSON object.")
+        unknown = set(body) - TOOL_FIELDS
+        if unknown:
+            raise HTTPException(
+                status_code=422, detail=f"Unknown fields: {', '.join(sorted(unknown))}."
+            )
+        return body
+
+    @app.get("/api/tools")
+    async def list_tools(request: Request) -> list[dict]:
+        """The tools, by name, with their headers by name only: a header's value is
+        never given back once saved."""
+        tools_on()
+        return [public(tool) for tool in await store_of(request).list_tools()]
+
+    @app.post("/api/tools", status_code=201)
+    async def new_tool(request: Request, body: Annotated[Any, Body()]) -> dict:
+        """Add a tool: ``name``, ``description``, ``method``, ``url``, ``parameters``
+        (``name``, ``type``, ``description``, ``required``), ``headers`` (``name``,
+        ``value``) and ``enabled``. 422 with the reason in plain words if it cannot
+        be saved, 409 if another tool has its name."""
+        tools_on()
+        try:
+            tool = check_tool(fields_of(body))
+            created = await store_of(request).create_tool(tool, limit=MAX_TOOLS)
+        except ToolInvalid as e:
+            raise tool_invalid(e) from None
+        except ToolNameTaken as e:
+            raise tool_taken(e) from None
+        if created is None:
+            raise HTTPException(status_code=409, detail=f"There can be at most {MAX_TOOLS} tools.")
+        return public(created)
+
+    @app.patch("/api/tools/{tool_id}")
+    async def patch_tool(request: Request, tool_id: int, body: Annotated[Any, Body()]) -> dict:
+        """Change some of a tool's fields. A header sent without a value (or with a
+        blank one) keeps the value it has; a header left out of ``headers`` goes."""
+        tools_on()
+        stored = await existing_tool(request, tool_id)
+        try:
+            tool = check_tool(fields_of(body), stored)
+            updated = await store_of(request).update_tool(tool)
+        except ToolInvalid as e:
+            raise tool_invalid(e) from None
+        except ToolNameTaken as e:
+            raise tool_taken(e) from None
+        if updated is None:  # deleted meanwhile
+            raise HTTPException(status_code=404, detail=f"No tool {tool_id}")
+        return public(updated)
+
+    @app.delete("/api/tools/{tool_id}", status_code=204)
+    async def delete_tool(request: Request, tool_id: int) -> Response:
+        tools_on()
+        if not await store_of(request).delete_tool(tool_id):
+            raise HTTPException(status_code=404, detail=f"No tool {tool_id}")
+        return Response(status_code=204)
+
+    @app.post("/api/tools/try")
+    async def try_tool(request: Request, body: ToolTry) -> dict:
+        """Make a tool's request as the model would, with ``arguments``, and give what
+        the model would get. ``tool`` is the tool as it stands in the page, saved or
+        not; with ``id``, the headers it does not give a value keep the saved ones."""
+        tools_on()
+        stored = await existing_tool(request, body.id) if body.id is not None else None
+        fields = fields_of(body.tool)
+        if not str(fields.get("name") or "").strip():
+            fields = {**fields, "name": "tool"}  # not saved, so a name is not needed yet
+        try:
+            tool = check_tool(fields, stored)
+        except ToolInvalid as e:
+            raise tool_invalid(e) from None
+        result = await call_tool(tool, body.arguments, transport=transport)
+        return {
+            **result.info(),
+            "result": result.text,
+            "cut": result.cut,
+            "method": result.method,
+            "url": result.url,
+        }
 
     @app.post("/api/offer")
     async def offer(request: Request, body: Offer) -> dict[str, Any]:

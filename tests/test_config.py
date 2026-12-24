@@ -23,6 +23,7 @@ def test_defaults():
     assert config.summary_timeout == 300.0
     assert config.session_max_age_days == 14
     assert config.session_keep_messages == 100
+    assert config.tools is True
 
 
 def test_overrides():
@@ -58,6 +59,16 @@ def test_overrides():
     assert config.summary_timeout == 60.0
     assert config.session_max_age_days == 30
     assert config.session_keep_messages == 50
+
+
+@pytest.mark.parametrize(("value", "on"), [("on", True), ("OFF", False), ("", True)])
+def test_tools_can_be_turned_off_for_the_whole_server(value, on):
+    assert Config.from_env({"VOICEDM_TOOLS": value}).tools is on
+
+
+def test_tools_take_only_on_or_off():
+    with pytest.raises(ValueError, match="VOICEDM_TOOLS"):
+        Config.from_env({"VOICEDM_TOOLS": "yes"})
 
 
 def test_empty_values_fall_back_to_defaults():

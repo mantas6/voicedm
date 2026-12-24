@@ -45,7 +45,12 @@ def test_fresh_database_gets_the_schema(tmp_path):
     assert conn.execute("SELECT * FROM photo_settings").fetchall() == [
         (1, None, None, None, 300, "off", None, None)
     ]
-    assert conn.execute("SELECT * FROM app_settings").fetchall() == [(1, 1)]
+    assert conn.execute("SELECT * FROM app_settings").fetchall() == [(1, 1, 1)]
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(tools)")}
+    assert columns == {
+        "id", "name", "description", "method", "url", "parameters", "headers", "enabled",
+        "created_at", "updated_at",
+    }  # fmt: skip
     conn.close()
     s.close()
 

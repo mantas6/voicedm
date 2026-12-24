@@ -221,6 +221,9 @@ class Config:
     # A session with at least this many messages (as the session list counts them:
     # silences left out) is never deleted for its age; 0 lets every unused session go.
     session_keep_messages: int = 100
+    # Whether the chat model may call the tools set in the page (Settings, Tools):
+    # HTTP requests this server makes to the URLs they name (see ``tools``).
+    tools: bool = True
     # Loguru level for the service's log; DEBUG adds Pipecat's per-frame detail
     # (including conversation text).
     log_level: str = "INFO"
@@ -272,6 +275,9 @@ class Config:
         max_age = int(get("SESSION_MAX_AGE_DAYS") or defaults.session_max_age_days)
         keep_messages = int(get("SESSION_KEEP_MESSAGES") or defaults.session_keep_messages)
         parakeet = (get("PARAKEET") or defaults.parakeet or "off").lower()
+        tools = (get("TOOLS") or "on").lower()
+        if tools not in ("on", "off"):
+            raise ValueError(f"VOICEDM_TOOLS must be on or off, not {tools!r}")
         if max_age < 0:
             raise ValueError("VOICEDM_SESSION_MAX_AGE_DAYS must be a number of days, or 0")
         if keep_messages < 0:
@@ -293,5 +299,6 @@ class Config:
             title_prompt=get("TITLE_PROMPT") or defaults.title_prompt,
             session_max_age_days=max_age,
             session_keep_messages=keep_messages,
+            tools=tools == "on",
             log_level=(get("LOG_LEVEL") or defaults.log_level).upper(),
         )

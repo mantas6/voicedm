@@ -114,6 +114,8 @@ pkgs.testers.runNixOSTest {
             "stt_engines": ["whisper", "parakeet"],
             # RNNoise is installed with the package.
             "noise_filter": True,
+            # Tools are on, as by default.
+            "tools": True,
         }, health
 
     with subtest("models of every server and voices come through the proxy"):

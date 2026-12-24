@@ -437,11 +437,13 @@ async def test_a_name_can_be_typed_and_cleared():
 
 async def test_naming_is_switched_on_and_off_for_the_whole_app():
     async with running(FakeBot()) as (client, app):
-        assert (await client.get("/api/app-settings")).json() == {"name_sessions": True}
+        on = {"name_sessions": True, "tools": True}
+        assert (await client.get("/api/app-settings")).json() == on
         off = await client.patch("/api/app-settings", json={"name_sessions": False})
-        assert off.json() == {"name_sessions": False}
-        assert await app.state.store.app_settings() == {"name_sessions": False}
-        assert (await client.patch("/api/app-settings", json={})).json() == {"name_sessions": False}
+        assert off.json() == {**on, "name_sessions": False}
+        assert await app.state.store.app_settings() == {**on, "name_sessions": False}
+        unchanged = (await client.patch("/api/app-settings", json={})).json()
+        assert unchanged == {**on, "name_sessions": False}
         bad = [{"name_sessions": "no"}, {"other": True}]
         for body in bad:
             assert (await client.patch("/api/app-settings", json=body)).status_code == 422
