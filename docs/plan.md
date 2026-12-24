@@ -99,7 +99,8 @@ transport.input()  (RNNoise on the incoming audio, if the session asks for it)
   which ignores a context size. Ollama keeps one loaded copy of a model with one
   context size and reloads it (seconds to minutes) for a request that asks for another
   or for none, so every request of a call (turns, warm-up, summaries) sends the
-  session's context size as `options.num_ctx`. Each of them also sends the session's
+  session's context size as `options.num_ctx` (for Max, the number it came to when
+  the call resolved it; see Max context size). Each of them also sends the session's
   `keep_alive` (see Keeping models loaded); one body builder (`ollama_body` in
   `upstream.py`) puts the two into every request that uses a model, with the `think`
   option of the session's reasoning setting (see Reasoning), which each caller has to
@@ -968,6 +969,57 @@ fails). An interrupted reply sends nothing more. A reply without reasoning sends
 none. The count is shown only during the call: it is not stored (no migration), and
 the history loaded after the call has no counts.
 
+### Max context size
+
+Besides the fixed sizes (4k to 128k), a session can choose Max: the largest context
+its model was made for.
+
+- **Where the number comes from:** Ollama's `/api/show` for the model, which gives
+  the model's metadata in `model_info`; the context the model was trained for is
+  under `<architecture>.context_length` (`general.architecture` names it, such as
+  `llama.context_length`; failing that, the largest key
+  ending in `.context_length` is taken). It is not rounded to the fixed sizes (models
+  seen report 131072 and 262144). Ollama loads a model with no more than that,
+  whatever is asked, as `/api/ps` then shows. Nothing else holds back a request that
+  sends `num_ctx`: a model's own `num_ctx` parameter (Modelfile) and the server's
+  default (`OLLAMA_CONTEXT_LENGTH`, by default chosen from the graphics memory) apply
+  only to requests without one. What can make the effective context smaller is the
+  loaded size, which the warm-up checks as for any size (see Warm-up): the memory
+  budget then follows it and the page is told. With `OLLAMA_NUM_PARALLEL` above 1 the
+  memory taken grows with it, not the context.
+- **Stored as the choice:** `context_size` -1 (`config.CONTEXT_MAX`), in the same
+  column, so no migration; older sessions keep their number, and a copied session
+  copies the choice. Another model or server therefore gives another number by
+  itself.
+- **Resolved once, in one place** (`context.resolve`): a call resolves it when it
+  starts and again when its model, server or choice changes, and keeps what it found
+  for each model and server for the rest of the call, so every request of the call
+  (replies, warm-up, summaries, the title after the call, a photo described by the
+  call's own model) sends the same `num_ctx`, staying on Max never reloads the model,
+  and a server that cannot be asked later on does not change it. A change that
+  leaves the number as it was sends nothing to the LLM service and warms nothing up;
+  a change to another number warms the model up with it, as for a fixed size. The
+  call's number is kept on the running call (`ActiveCall.context_tokens`), which the
+  photo request and `/api/sessions/{id}/context` use. A request without a call that
+  uses the model (Compact now) resolves it once for both its summary request and its
+  budget. `ollama_body` refuses anything but a positive number, so Max can never
+  reach Ollama as -1.
+- **The fallback:** when the limit cannot be found (the server cannot be asked, does
+  not have the model, or reports none), Max uses 4096 tokens
+  (`config.CONTEXT_FALLBACK`), the smallest size, which fits wherever the model
+  fits, rather than a guess at a larger one; the call tells the page in a notice and
+  the Model section says why and what is used.
+- **Memory:** the context's cache is allocated when the model loads, whether the
+  conversation fills it or not. Measured on a CPU-only Ollama (0.40) with a 4B model
+  (Q4_K_M): 3.0 GB held at 4096 tokens, 7.0 GB at 32768 and
+  39.6 GB at its Max of 262144, loaded in 1.8 s, 3.4 s and 16.4 s. A 7.5B model with
+  mostly sliding-window attention (Q4_0) grows far less: 5.1 GB at
+  4096, 5.3 GB at 32768 and 6.0 GB at its Max of 131072, loaded in 3.4 s, 3.8 s and
+  4.3 s. On a server with a graphics card, whatever does not fit there runs on the
+  CPU. An Ollama error that speaks of memory (it could not load the model, or
+  allocate) gets a second sentence on the page: the context size may be too large,
+  with where to choose a smaller one (`upstream.TOO_LARGE`).
+
 ### Memory in use
 
 `GET /api/memory` is read-only and stores nothing. For each configured Ollama server,
@@ -1222,7 +1274,7 @@ sessions (
   summary       TEXT NOT NULL DEFAULT '',
   summary_upto  INTEGER,         -- last message id folded into the summary
   expressions   INTEGER NOT NULL DEFAULT 0, -- voice actions such as *laughs* as sounds
-  context_size  INTEGER NOT NULL DEFAULT 4096, -- tokens Ollama loads the model with
+  context_size  INTEGER NOT NULL DEFAULT 4096, -- tokens Ollama loads the model with; -1: Max
   keep_alive    INTEGER NOT NULL DEFAULT 7200, -- seconds Ollama keeps it loaded; -1: no limit
   vad_stop_ms   INTEGER NOT NULL DEFAULT 200,  -- silence that ends a piece of speech (VAD)
   vad_level     TEXT NOT NULL DEFAULT 'normal', -- how easily the VAD hears speech: normal, lower, lowest
@@ -1662,6 +1714,7 @@ are settings of each session; the budget follows each session's context size.
 | `GET` | `/api/sessions` | List sessions, each with `message_count`, `in_call` and `kept` (long enough never to be deleted for not being used; false while no session is deleted for that) |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
+| `GET` | `/api/sessions/{id}/context` | What the session's context size comes to: `{"context_size": choice (-1 for Max), "tokens": what its requests send (during a call on it, the call's own number), "limit": the model's largest context or null, "problem": why it could not be found or null}` (asks the model's server `/api/show`, loads nothing; see Max context size) |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
 | `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `chatterbox_server` (see Several Chatterbox servers), `context_size`, `keep_alive`, `vad_stop_ms`, `vad_level` (`normal`, `lower` or `lowest`), `stt_engine` (from the next call), `noise_filter` (a boolean; at once), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules), `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) or `name` (at most 100 characters, whitespace tidied; null or empty clears it). Sessions come with `name` and `title` (the name, else the last message), `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default`; `compaction` (`separate` or `chat`), `compaction_keep` (-1, 0, 2, 4, 6, 8, 10, 16 or 20) and `compaction_prompt` (the rules of `sound_tag_prompt`), with `compaction_prompt_effective` and `compaction_prompt_default`, and `compacting` (a compaction asked for without a call runs on it) |
@@ -1698,7 +1751,7 @@ answer by name (the page warns about the one its session uses), and `tools`, whe
 the server offers tools at all (`VOICEDM_TOOLS`; with it off every `/api/tools` route
 answers 404). `PATCH` validates its
 fields (422 for unknown fields, nulls, an empty model or voice, a `context_size` that
-is not one of 4096, 8192, 16384, 32768, 65536 and 131072, a `keep_alive` that is not
+is not one of 4096, 8192, 16384, 32768, 65536, 131072 and -1 (Max), a `keep_alive` that is not
 one of 300, 1800, 7200, 28800 and -1, a `vad_stop_ms` that is not one of 200, 400,
 600, 800 and 1000, a `vad_level` that is not one of `normal`, `lower` and `lowest`, a `silence_timeout` that is not one of 0, 15, 30, 60, 120 and 300,
 a `reasoning` that is not one of `default`, `on` and `off`,
@@ -1789,7 +1842,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   "main settings": a row per section with its name and, under it, one muted line on
   its state where there is something worth showing: the saved prompt's name (else the
   first line of the prompt, or "None"), the model's short name and context size
-  ("stub-model · 8k context"), the photo model or "None", the voice, the speech
+  ("stub-model · 8k context", "stub-model · Max context (32k)"), the photo model or "None", the voice, the speech
   recognition and pause ("Whisper · 0.2 s pause", with "· not far voices" or "· close voice
   only" for a detection level other than normal and "· noise filter" when noise
   suppression is on), "Off" or "After 30 seconds" for
@@ -1859,9 +1912,23 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   same `PATCH` as any setting (so the model left is unloaded, and the note under the
   heading says "Saved." or why not), and the screen closes with the focus back on Change.
   Rows are at least 44 pixels tall, 52 on a phone.
-- The context size is a select (4k to 128k) under the model, with a hint that larger sizes need
+- The context size is a select (4k to 128k, then Max) under the model, with a hint that larger sizes need
   more memory and are slower and that a change reloads the model; on a wider screen
-  the hint sits beside the select. Under it, "Keep the model loaded" (5 minutes, 30
+  the hint sits beside the select. Max shows the number it comes to for the session's
+  model ("Max (32,768 tokens)", or "Max (not found, 4k used)"), asked of
+  `/api/sessions/{id}/context` whenever the session, its model or server, its choice
+  or a call on it changes, and each time the Model section comes into sight. Chosen,
+  its hint says what Max is, the number for this model, why it could not be found if
+  so, and in plain words that a large context takes memory whether it is used or not,
+  that a model's largest is often more than fits on the graphics card, and that the
+  server then runs part of it on the CPU and replies get much slower, or it does not
+  load at all. A fixed size larger than the model's limit says that the model gets no
+  more. Under the select, in the warning colour, a line shows when the session's model
+  (on its server) is loaded now and not wholly on the graphics card, whatever the
+  size: "Loaded now with 32,768 tokens of context: 2.3 GB, only 40% of it on the
+  graphics card (0.9 GB on the graphics card, 1.4 GB in RAM)…", or all in RAM; it
+  comes from the readings of Server memory (`/api/memory`), which are taken while
+  Model is in sight too, every 10 seconds. Under it, "Keep the model loaded" (5 minutes, 30
   minutes, 2 hours, 8 hours, no limit) with the note that the model and its cache stay
   in the server's memory for this long after the last reply. In Server memory, an
   "Unload all models" button with a one-line note on what it does (no confirmation). The button is
@@ -2009,7 +2076,8 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   goes soon after that call ends, such as the page's own call before a reload, which
   the server lets go of only after a moment; pressing Call asks whether to take that
   call over, see Taking over a call), explains a missing or denied microphone, and
-  says when the model got less context than the session asks for.
+  says when the model got less context than the session asks for, and when a call's
+  Max had to use the fallback (`{"type": "notice", "key": "context-max"}`).
 - Screen kept on: while the page is visible it holds a screen wake lock
   (`navigator.wakeLock.request("screen")`), call or not, as it is used hands-free.
   The browser drops the lock when the page is hidden, so it is taken again on
@@ -2371,7 +2439,9 @@ docs/
   request must be refused for `think: true` and sent again without it, and no later
   request may ask again; the call client must get the counts of reasoned words (the
   first at once, the full count before the answer) and never the reasoning. Moving the session off the first server's model
-  must unload it there, a refused keep-alive time is checked, `/api/memory` after
+  must unload it there, a refused keep-alive time is checked, Max on the second
+  server's model must come to its 8192 tokens (`/api/sessions/{id}/context`, from the
+  fake `/api/show`, loading nothing), `/api/memory` after
   the call must list the second server's model with its size, 8192 tokens and about
   8 hours left, the third server as unreachable, and the machine's total RAM and the
   service's own memory as `/proc` shows them from outside the sandbox, and "unload

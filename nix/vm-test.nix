@@ -420,6 +420,19 @@ pkgs.testers.runNixOSTest {
         assert loaded == {"models": []}, loaded
         assert [s["models"] for s in get("/api/memory")["servers"]] == [[], [], []]
 
+    with subtest("Max takes the largest context the model reports"):
+        # The second fake Ollama says its model was made for 8192 tokens.
+        maxed = send("PATCH", f"/api/sessions/{created['id']}", {"context_size": -1})
+        assert maxed["context_size"] == -1, maxed
+        context = get(f"/api/sessions/{created['id']}/context")
+        assert context == {
+            "context_size": -1, "tokens": 8192, "limit": 8192, "problem": None
+        }, context
+        server.succeed("journalctl -u fake-ollama-2 | grep -q 'ollama /api/show model=second-model'")
+        # Asking loads nothing.
+        loaded = json.loads(server.succeed("curl -sf http://127.0.0.1:11435/api/ps"))
+        assert loaded == {"models": []}, loaded
+
     with subtest("a voice server that is down is named"):
         server.succeed("systemctl stop fake-chatterbox-2")
         health = get("/api/health?chatterbox=true")

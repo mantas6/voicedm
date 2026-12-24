@@ -32,6 +32,10 @@ class FakeBot:
         self.compacts: list[str | None] = []
         self.compacted = 0  # how often its calls were asked to compact
         self.chat_end = None  # handed on as the chat a call ended with, if set
+        # The context size (tokens) its calls say they send, as the bot resolves it;
+        # None leaves it unset. ``active`` is the call running, if any.
+        self.context_tokens: int | None = None
+        self.active = None
 
     async def load(self) -> None:
         self.loaded = True
@@ -72,6 +76,9 @@ class FakeBot:
             self.compacted += 1
             return self.compacts.pop(0) if self.compacts else None
 
+        if self.context_tokens is not None:
+            call.context_tokens = self.context_tokens
+        self.active = call
         await call.attach(apply, end, typed, compact=compact)
         try:
             crash = asyncio.create_task(self.crash.wait())

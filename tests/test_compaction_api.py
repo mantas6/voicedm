@@ -177,7 +177,9 @@ async def test_compact_now_without_a_call_says_why_it_did_not():
         failed = await client.post(f"/api/sessions/{sid}/compact")
         assert failed.status_code == 502
         assert failed.json()["detail"] == (
-            "The language model server (Ollama) returned an error (HTTP 500): out of memory"
+            "The language model server (Ollama) returned an error (HTTP 500): out of memory. "
+            "The context size may be too large for the server's memory: choose a smaller one "
+            "in Settings, under Model (Context size)."
         )
         assert (await client.get(f"/api/sessions/{sid}")).json()["summary"] == ""
         assert (await client.post("/api/sessions/999/compact")).status_code == 404

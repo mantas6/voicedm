@@ -10,7 +10,7 @@ from fakes import FakeBot
 from fastapi.testclient import TestClient
 
 from voicedm import app as app_module
-from voicedm.config import REASONINGS, VAD_LEVELS, Config
+from voicedm.config import CONTEXT_MAX, CONTEXT_SIZES, REASONINGS, VAD_LEVELS, Config
 from voicedm.photos import (
     CAMERA_INTRO,
     PHOTO_END,
@@ -368,8 +368,11 @@ def test_a_section_is_left_as_a_field_is_and_kept_for_the_next_time():
     assert 'const SETTINGS_SECTION_KEY = "voicedm-settings-tab";' in script
     old = re.search(r"const OLD_SECTIONS = \{(.*?)\};", script).group(1)
     assert set(re.findall(r': "(\w+)"', old)) <= set(SECTIONS)
-    # The figures of Server memory are read only while it is in sight.
-    assert 'return sectionInSight("memory");' in function_body(script, "memoryShown")
+    # The figures of Server memory are read only while it, or Model (for the notice
+    # of a model that did not fit on the graphics card), is in sight.
+    assert 'return sectionInSight("memory") || sectionInSight("model");' in function_body(
+        script, "memoryShown"
+    )
 
 
 # -- the camera view (taking a photo itself needs a camera; see docs/plan.md, Photos)
@@ -870,3 +873,67 @@ def test_the_settings_button_names_the_voice_server_when_there_are_several():
     assert "voiceLabel(s)" in function_body(script, "renderSettings")
     assert "lines.voice = voiceLabel(s);" in function_body(script, "renderSectionStates")
     assert "voiceServerLabel(sessionVoiceServer(session))" in function_body(script, "voiceLabel")
+
+
+# -- the context size and its Max --
+
+
+def test_max_is_offered_after_the_fixed_context_sizes():
+    with client() as c:
+        page = c.get("/").text
+    field = page.split('<select id="context-size"', 1)[1].split("</select>", 1)[0]
+    values = [int(v) for v in re.findall(r'<option value="(-?\d+)"', field)]
+    assert values == [*CONTEXT_SIZES, CONTEXT_MAX]
+    assert f'<option value="{CONTEXT_MAX}">Max</option>' in field
+    assert 'aria-describedby="context-hint context-memory"' in page
+    model = page.split('<div id="panel-model"', 1)[1].split('<div id="panel-', 1)[0]
+    assert '<p id="context-memory" class="context-memory" role="status"></p>' in model
+
+
+def test_max_shows_the_number_it_comes_to_and_what_it_costs():
+    with client() as c:
+        script = c.get("/app.js").text
+    assert f"const CONTEXT_MAX = {CONTEXT_MAX};" in script
+    refresh = function_body(script, "refreshContext")
+    assert "`/api/sessions/${s.id}/context`" in refresh
+    # Asked again when the session, its model or server, its choice or the call changed.
+    key = function_body(script, "contextKey")
+    assert "[s.id, sessionServer(s), s.model, s.context_size, inCall()]" in key
+    assert "refreshContext();" in function_body(script, "renderSettings")
+    assert 'if (sectionInSight("model")) refreshContext(true);' in function_body(
+        script, "watchMemory"
+    )
+    render = function_body(script, "renderContext")
+    assert "`Max (${tokenCount(info.limit)} tokens)`" in render
+    assert "`Max (not found, ${shortTokens(info.tokens)} used)`" in render
+    assert "parts.push(info.problem);" in render
+    assert "parts.push(MAX_MEMORY);" in render
+    # The cost in plain words: memory whether used or not, the graphics card, the CPU.
+    memory = script.split("const MAX_MEMORY =", 1)[1].split(";", 1)[0]
+    for words in (
+        "whether the conversation fills it",
+        "graphics card",
+        "on the CPU",
+        "much slower",
+        'does " +\n  "not load',
+    ):
+        assert words in memory, words
+    assert "lines.model = `${shortModel(shownModel(s).name)} · ${contextLabel(s)}`;" in (
+        function_body(script, "renderSectionStates")
+    )
+    assert "patchSession({ context_size: Number(els.contextSize.value) })" in script
+
+
+def test_a_model_not_wholly_on_the_graphics_card_is_shown_beside_the_context_size():
+    """From the readings of Server memory, whatever the context size."""
+    with client() as c:
+        script = c.get("/app.js").text
+    notice = function_body(script, "renderContextMemory")
+    assert "e.server === sessionServer(s)" in notice
+    assert "loaded.name === s.model" in notice
+    assert "m.vram < m.size" in notice
+    assert "Math.floor((m.vram / m.size) * 100)" in notice
+    assert "memoryPlace(m.size, m.vram)" in notice
+    assert "none of it on a graphics" in notice
+    assert "context_size" not in notice  # for any size, not only Max
+    assert "renderContextMemory();" in function_body(script, "refreshMemory")

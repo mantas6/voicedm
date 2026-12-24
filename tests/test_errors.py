@@ -50,8 +50,11 @@ def test_llm_errors_name_the_problem():
     message = explain_llm_error(llm_error(failing), "small:1b")
     assert "HTTP 500" in message and "out of memory" in message
     assert "did not answer in time" in explain_llm_error(llm_error(timeout), "small:1b")
+    # Memory that ran out may be the context size's doing: the setting is named.
     assert explain_llm_error(llm_error(MIDWAY), "small:1b") == (
-        "The language model server (Ollama) reported an error: out of memory"
+        "The language model server (Ollama) reported an error: out of memory. The context "
+        "size may be too large for the server's memory: choose a smaller one in Settings, "
+        "under Model (Context size)."
     )
     assert explain_llm_error(ErrorFrame(error="odd"), "m") == "The language model failed: odd"
 

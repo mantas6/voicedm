@@ -862,7 +862,9 @@ async def test_compacting_a_session_without_a_call_in_the_chat(store):
         upstreams = Upstreams(
             {"gpu.test": "http://gpu.test"}, {"tts.test": "http://tts.test"}, client
         )
-        in_chat = session_chat_summariser(upstreams, session, "gpu.test", ThinkOption(), 5)
+        in_chat = session_chat_summariser(
+            upstreams, session, "gpu.test", ThinkOption(), 5, context_size=session["context_size"]
+        )
         result = await compact_session(store, session, Summariser(), in_chat, 1000, asyncio.Event())
     stored = await store.messages(session["id"])
     assert result == {"summary": "New.", "summary_upto": stored[1]["id"], "folded": 2, "kept": 2}

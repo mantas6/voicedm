@@ -10,7 +10,9 @@ context size (``options.num_ctx``), which on a real Ollama would reload the mode
 or without a time to keep the model loaded (``keep_alive``), and "loads" the model
 with at most ``MAX_CONTEXT`` tokens of context (by default as many as asked for), as
 its list of loaded models (``/api/ps``) then says, holding ``SIZE`` bytes of memory,
-``VRAM`` of them on a graphics card, until ``keep_alive`` runs out. A generate
+``VRAM`` of them on a graphics card, until ``keep_alive`` runs out. Its model
+information (``/api/show``) gives ``MAX_CONTEXT`` (by default ``SHOWN_CONTEXT``) as
+the largest context the model was made for. A generate
 request without a prompt and with ``keep_alive`` 0 unloads the model, as on a real
 Ollama. Like a real Ollama for a model it does not list as able to reason, it
 refuses a request with ``think: true``; like one whose template reasons by default,
@@ -37,6 +39,7 @@ VOICE = "stub-voice.wav"
 REPLY = "Paris is the capital of France."
 REASONING = "The user asks for a capital city, so I name it."  # 11 words
 SIZE, VRAM = 2_500_000_000, 1_000_000_000
+SHOWN_CONTEXT = 32768
 
 
 def tone_wav(seconds: float = 1.0, rate: int = 24000) -> bytes:
@@ -116,7 +119,9 @@ class Handler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(length) or b"{}")
         size = (request.get("options") or {}).get("num_ctx")
         keep_alive = request.get("keep_alive")
-        if self.service == "ollama":
+        if self.service == "ollama" and self.path == "/api/show":
+            print(f"ollama /api/show model={request.get('model')}", flush=True)
+        elif self.service == "ollama":
             last = ""
             if self.path == "/api/chat":
                 messages = request.get("messages") or [{}]
@@ -129,6 +134,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.service == "ollama" and request.get("model") != self.model:
             self.send(
                 404, json.dumps({"error": f"model '{request.get('model')}' not found"}).encode()
+            )
+        elif self.service == "ollama" and self.path == "/api/show":
+            shown = self.max_context or SHOWN_CONTEXT
+            self.send_json(
+                {"model_info": {"stub.context_length": shown}, "capabilities": ["completion"]}
             )
         elif (
             self.service == "ollama"

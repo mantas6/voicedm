@@ -30,6 +30,8 @@ const els = {
   modelProblems: $("model-problems"),
   modelList: $("model-list"),
   contextSize: $("context-size"),
+  contextHint: $("context-hint"),
+  contextMemory: $("context-memory"),
   keepAlive: $("keep-alive"),
   vadStop: $("vad-stop"),
   vadLevel: $("vad-level"),
@@ -245,6 +247,11 @@ const state = {
   memory: null,
   memoryRequest: 0,
   memoryTimer: null,
+  // What the session's context size comes to (/api/sessions/{id}/context): { key,
+  // info } or { key, error }, for the session, model, server, choice and call state
+  // in `key` (see contextKey); and the number of the latest request.
+  context: null,
+  contextRequest: 0,
   // The Settings section shown (or, on a phone, last opened), and whether a phone
   // shows the list of sections instead of it.
   settingsSection: "prompt",
@@ -938,6 +945,9 @@ function renderSettings() {
   els.voiceNote.textContent = forThisServer ? (state.voicesError ?? "") : "";
   renderVoiceServer(s);
   els.contextSize.value = String(s.context_size);
+  renderContext();
+  renderContextMemory();
+  refreshContext();
   renderPhotoSettings();
   els.keepAlive.value = String(s.keep_alive);
   els.vadStop.value = String(s.vad_stop_ms);
@@ -1808,8 +1818,7 @@ function renderSectionStates() {
     const chosen = chosenPrompt();
     const text = els.prompt.value.trim();
     lines.prompt = chosen ? chosen.name : (text.split("\n")[0] || "None");
-    const size = els.contextSize.selectedOptions[0]?.textContent;
-    lines.model = `${shortModel(shownModel(s).name)}${size ? ` · ${size} context` : ""}`;
+    lines.model = `${shortModel(shownModel(s).name)} · ${contextLabel(s)}`;
     lines.voice = voiceLabel(s);
     const engine = s.stt_engine[0].toUpperCase() + s.stt_engine.slice(1);
     const noise = s.noise_filter && (state.health?.noise_filter ?? true);
@@ -1890,8 +1899,10 @@ async function unloadModels() {
 
 const MEMORY_REFRESH_MS = 10000;
 
+// Shown in Server memory, and in Model when the session's model did not fit on the
+// graphics card (see renderContextMemory).
 function memoryShown() {
-  return sectionInSight("memory");
+  return sectionInSight("memory") || sectionInSight("model");
 }
 
 // The figures are read while their section is in sight: at once (showing the last reading
@@ -1900,7 +1911,11 @@ function watchMemory() {
   clearInterval(state.memoryTimer);
   state.memoryTimer = null;
   if (!memoryShown()) return;
+  // What Max comes to is asked again each time Model comes into sight: the model's
+  // server may answer now.
+  if (sectionInSight("model")) refreshContext(true);
   renderMemory();
+  renderContextMemory();
   refreshMemory();
   state.memoryTimer = setInterval(refreshMemory, MEMORY_REFRESH_MS);
 }
@@ -2013,6 +2028,131 @@ async function refreshMemory() {
   if (request !== state.memoryRequest) return;
   state.memory = memory;
   renderMemory();
+  renderContextMemory();
+}
+
+// -- context size --
+
+const CONTEXT_MAX = -1;
+const CONTEXT_HINT =
+  "How much of the conversation the model reads. Larger sizes need more memory and are " +
+  "slower; a change reloads the model.";
+const MAX_MEMORY =
+  "A large context takes memory on the server whether the conversation fills it " +
+  "or not, and a model's largest is often more than fits on its graphics card: the server " +
+  "then runs part of the model on the CPU and replies get much slower, or the model does " +
+  "not load at all. A change reloads the model.";
+
+// "32,768"
+function tokenCount(count) {
+  return count.toLocaleString("en-US");
+}
+
+// "32k", or the whole number when it is not a round one.
+function shortTokens(count) {
+  return count % 1024 === 0 ? `${count / 1024}k` : tokenCount(count);
+}
+
+// What an answer about the context size is for: the stored session (not a model
+// still being saved), its server, its choice and whether a call runs on it, whose own
+// number then counts.
+function contextKey(s) {
+  return JSON.stringify([s.id, sessionServer(s), s.model, s.context_size, inCall()]);
+}
+
+function contextInfo(s) {
+  return state.context?.key === contextKey(s) ? (state.context.info ?? null) : null;
+}
+
+// Ask what the session's context size comes to, when what it is for has changed
+// since the last answer, or `again`.
+async function refreshContext(again = false) {
+  const s = state.session;
+  if (!s) return;
+  const key = contextKey(s);
+  if (!again && state.context?.key === key) return;
+  const request = ++state.contextRequest;
+  if (state.context?.key !== key) state.context = { key, info: null };
+  let answer;
+  try {
+    answer = { key, info: await api("GET", `/api/sessions/${s.id}/context`) };
+  } catch (err) {
+    answer = { key, info: null, error: err.message };
+  }
+  if (request !== state.contextRequest) return;
+  state.context = answer;
+  renderContext();
+  renderSectionStates();
+}
+
+// The context size in the section's line: "8k context", "Max context (32k)".
+function contextLabel(s) {
+  if (s.context_size !== CONTEXT_MAX) return `${shortTokens(s.context_size)} context`;
+  const info = contextInfo(s);
+  return info ? `Max context (${shortTokens(info.tokens)})` : "Max context";
+}
+
+// Max with the number it comes to for the session's model, and the hint under the
+// choice: for Max what it is and what it costs, for another size whether the model
+// takes that much.
+function renderContext() {
+  const s = state.session;
+  if (!s) return;
+  const info = contextInfo(s);
+  const max = s.context_size === CONTEXT_MAX;
+  const option = els.contextSize.querySelector(`option[value="${CONTEXT_MAX}"]`);
+  if (info?.limit) {
+    option.textContent = `Max (${tokenCount(info.limit)} tokens)`;
+  } else if (info && max) {
+    option.textContent = `Max (not found, ${shortTokens(info.tokens)} used)`;
+  } else {
+    option.textContent = "Max";
+  }
+  let hint = CONTEXT_HINT;
+  if (max) {
+    const parts = ["Max is the largest context the model was made for, as its server reports it."];
+    if (info?.limit) {
+      parts.push(`For this model that is ${tokenCount(info.limit)} tokens; another model has its own.`);
+      if (info.tokens !== info.limit) {
+        parts.push(`This call uses ${tokenCount(info.tokens)}, as it found when it started.`);
+      }
+    } else if (info?.problem) {
+      parts.push(info.problem);
+    } else if (state.context?.key === contextKey(s) && state.context.error) {
+      parts.push(`What it comes to could not be checked: ${state.context.error}`);
+    }
+    parts.push(MAX_MEMORY);
+    hint = parts.join(" ");
+  } else if (info?.limit && s.context_size > info.limit) {
+    hint += ` This model was made for at most ${tokenCount(info.limit)} tokens, so it gets no more.`;
+  }
+  els.contextHint.textContent = hint;
+}
+
+// The session's model loaded now with part of it, or all, off the graphics card,
+// from the readings of Server memory: whatever the context size, as a larger one is
+// the usual reason.
+function renderContextMemory() {
+  const s = state.session;
+  let text = "";
+  const entry = s ? state.memory?.servers?.find((e) => e.server === sessionServer(s)) : null;
+  const m = entry?.models.find((loaded) => loaded.name === s.model);
+  if (m && m.size !== null && m.vram !== null && m.vram < m.size) {
+    const context = m.context ? ` with ${tokenCount(m.context)} tokens of context` : "";
+    if (m.vram === 0) {
+      text =
+        `Loaded now${context}: ${gigabytes(m.size)}, all in RAM, none of it on a graphics ` +
+        "card. If the server has one, the model did not fit on it, and replies are much " +
+        "slower; a smaller context size may fit.";
+    } else {
+      const share = Math.floor((m.vram / m.size) * 100);
+      text =
+        `Loaded now${context}: ${gigabytes(m.size)}, only ${share}% of it on the graphics ` +
+        `card (${memoryPlace(m.size, m.vram)}). The rest runs on the CPU, which makes ` +
+        "replies much slower; a smaller context size may fit.";
+    }
+  }
+  els.contextMemory.textContent = text;
 }
 
 // -- transcript --

@@ -42,7 +42,8 @@ from voicedm.config import (
     COMPACTION_KEEPS,
     COMPACTION_PROMPT_LENGTH,
     COMPACTIONS,
-    CONTEXT_SIZES,
+    CONTEXT_CHOICES,
+    CONTEXT_MAX,
     DEFAULT_COMPACTION,
     DEFAULT_COMPACTION_KEEP,
     DEFAULT_COMPACTION_PROMPT,
@@ -63,6 +64,8 @@ from voicedm.config import (
     VAD_STOP_PAUSES,
     Config,
 )
+from voicedm.context import model_limit
+from voicedm.context import resolve as resolve_context
 from voicedm.host_memory import host_memory
 from voicedm.memory import (
     ALREADY_RUNNING,
@@ -206,6 +209,9 @@ class ActiveCall:
         self.session_id = session_id
         self.chat_ended = chat_ended or (lambda end: None)
         self.pc_id: str | None = None
+        # The context size (tokens) the call's requests send, as the bot resolved the
+        # session's choice; None until it has.
+        self.context_tokens: int | None = None
         self.task: asyncio.Task | None = None
         self._handler: SettingsHandler | None = None
         self._end: EndHandler | None = None
@@ -412,8 +418,11 @@ PromptName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=
 
 
 def offered_context_size(size: int) -> int:
-    if size not in CONTEXT_SIZES:
-        raise ValueError(f"the context size must be one of {', '.join(map(str, CONTEXT_SIZES))}")
+    if size not in CONTEXT_CHOICES:
+        sizes = ", ".join(str(size) for size in CONTEXT_CHOICES if size != CONTEXT_MAX)
+        raise ValueError(
+            f"the context size must be one of {sizes}, or {CONTEXT_MAX} for the model's largest"
+        )
     return size
 
 
@@ -610,7 +619,8 @@ class SessionPatch(BaseModel):
     system_prompt: str = Field(default=None, max_length=PROMPT_LENGTH)
     # Voice actions such as *laughs* as sounds instead of reading them out.
     expressions: StrictBool = Field(default=None)
-    # Tokens of context Ollama loads the model with; one of ``CONTEXT_SIZES``.
+    # Tokens of context Ollama loads the model with; one of ``CONTEXT_SIZES``, or
+    # ``CONTEXT_MAX`` for the largest the model was made for (see ``context``).
     context_size: ContextSize = Field(default=None)
     # Seconds Ollama keeps the model loaded after a request, -1 for no limit; one of
     # ``KEEP_ALIVES``.
@@ -939,6 +949,31 @@ def create_app(
         messages = await store_of(request).messages(session_id)
         return {**with_call_state(session), "messages": messages}
 
+    @app.get("/api/sessions/{session_id}/context")
+    async def session_context(request: Request, session_id: int) -> dict:
+        """The session's context size as its requests send it: ``context_size`` (the
+        choice, ``CONTEXT_MAX`` for Max), ``tokens`` (what the requests send: during
+        a call on the session, the call's own number; else what the choice comes to
+        now), ``limit`` (the largest context the session's model was made for, as its
+        server reports it, or null) and ``problem`` (why it could not be found, in
+        plain words, or null). With Max and no limit, ``tokens`` is the fallback."""
+        session = await existing_session(request, session_id)
+        upstreams = upstreams_of(request)
+        model = session["model"]
+        server = await upstreams.resolve_server(model, session["ollama_server"])
+        found = await model_limit(upstreams, model, server)
+        choice = session["context_size"]
+        tokens = found.tokens if choice == CONTEXT_MAX else choice
+        call = active_call(session_id)
+        if call is not None and call.context_tokens is not None:
+            tokens = call.context_tokens
+        return {
+            "context_size": choice,
+            "tokens": tokens,
+            "limit": found.limit,
+            "problem": found.problem,
+        }
+
     @app.patch("/api/sessions/{session_id}")
     async def patch_session(request: Request, session_id: int, body: SessionPatch) -> dict:
         """Change settings; a call running on the session picks them up from its next
@@ -1217,6 +1252,13 @@ def create_app(
         picture = await read_picture(request)
         chat_server = await upstreams.resolve_server(session["model"], session["ollama_server"])
         own = (server, model) == (chat_server, session["model"])
+        # The call's own model keeps the number the call sends, so it is not reloaded.
+        size = PHOTO_CONTEXT
+        if own:
+            size = (
+                call.context_tokens
+                or (await resolve_context(upstreams, session["context_size"], model, server)).tokens
+            )
         call.describing(True)
         try:
             description = await describe(
@@ -1225,7 +1267,7 @@ def create_app(
                 model,
                 settings["prompt_effective"],
                 picture,
-                context_size=session["context_size"] if own else PHOTO_CONTEXT,
+                context_size=size,
                 keep_alive=session["keep_alive"] if own else settings["keep_alive"],
                 reasoning=settings["reasoning"],
             )
@@ -1273,19 +1315,25 @@ def create_app(
                 raise HTTPException(status_code=409, detail=reason)
             return JSONResponse(status_code=202, content={"state": "started"})
         think = ThinkOption(dropped=bot.think_dropped, reasoned=bot.reasoned)
+        # The number the next call on the session will send, once for both the
+        # request and the budget: so the model is not reloaded for the summary, and
+        # it folds to fit what the call will have.
+        size = await resolve_context(upstreams, session["context_size"], session["model"], server)
         summarise = ollama_summariser(
             upstreams,
             lambda: session["model"],
             config.summary_prompt,
             config.summary_timeout,
             lambda: server,
-            lambda: session["context_size"],
+            lambda: size.tokens,
             lambda: session["keep_alive"],
             lambda: session["reasoning"],
             think,
         )
-        in_chat = session_chat_summariser(upstreams, session, server, think, config.summary_timeout)
-        budget = memory_budget(session["context_size"], session_instruction(session))
+        in_chat = session_chat_summariser(
+            upstreams, session, server, think, config.summary_timeout, context_size=size.tokens
+        )
+        budget = memory_budget(size.tokens, session_instruction(session))
         # A title being written would hold the model up: named after a later call.
         namer_of(request).cancel()
         task = compactions.start(

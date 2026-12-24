@@ -245,17 +245,19 @@
             <div class="wide size-field">
               <label for="context-size">Context size</label>
               <div class="size-row">
-                <select id="context-size" aria-describedby="context-hint">
+                <select id="context-size" aria-describedby="context-hint context-memory">
                   <option value="4096">4k</option>
                   <option value="8192">8k</option>
                   <option value="16384">16k</option>
                   <option value="32768">32k</option>
                   <option value="65536">64k</option>
                   <option value="131072">128k</option>
+                  <option value="-1">Max</option>
                 </select>
                 <small id="context-hint">How much of the conversation the model reads. Larger
                   sizes need more memory and are slower; a change reloads the model.</small>
               </div>
+              <p id="context-memory" class="context-memory" role="status"></p>
             </div>
             <div class="wide size-field">
               <label for="keep-alive">Keep the model loaded</label>

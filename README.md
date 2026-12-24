@@ -60,7 +60,17 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   loaded now or when it reasons. Choosing one applies it at once.
 - Each session picks the context size Ollama loads its model with (4k to 128k
   tokens) in Settings; older parts of a conversation are summarised to stay within
-  it. Larger sizes need more memory on the Ollama host and are slower.
+  it. Larger sizes need more memory on the Ollama host and are slower. **Max** takes
+  the largest context the session's model was made for, as its Ollama server reports
+  it, and follows the model: Settings shows the number for the session's model, such
+  as "Max (131,072 tokens)". When the server cannot say, Max uses 4k and the page
+  says why. A large context takes memory whether the conversation fills it or not
+  (a 4B model held 3 GB at 4k and 40 GB at its Max of 256k), and a model's largest
+  is often more than fits on the graphics card: the server then runs part of it on
+  the CPU and replies get much slower, or it does not load. Settings, Model shows when
+  the session's model is loaded and not wholly on the graphics card, with how much
+  is, and a load that fails for lack of memory says the context size may be too
+  large.
 - Each session also picks how long Ollama keeps its model loaded after the last
   reply (5 minutes to no limit; 2 hours by default), so a pause does not cost a full
   re-read of the conversation. Switching a session to another model unloads the one

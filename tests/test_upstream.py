@@ -332,9 +332,9 @@ async def test_stream_chat_unreachable_and_timeout():
 
 
 def test_an_error_in_the_middle_of_an_answer_is_explained():
-    error = UpstreamError("x", "error", detail="out of memory")
+    error = UpstreamError("x", "error", detail="the runner stopped")
     assert explain(error, OLLAMA) == (
-        "The language model server (Ollama) reported an error: out of memory"
+        "The language model server (Ollama) reported an error: the runner stopped"
     )
 
 

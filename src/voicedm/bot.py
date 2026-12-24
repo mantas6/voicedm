@@ -53,6 +53,7 @@ from pipecat.utils.time import time_now_iso8601
 from pipecat.workers.runner import WorkerRunner
 
 from voicedm.config import (
+    CONTEXT_MAX,
     DEFAULT_VAD_LEVEL,
     DEFAULT_VAD_STOP_MS,
     PARAKEET,
@@ -60,6 +61,8 @@ from voicedm.config import (
     WHISPER,
     Config,
 )
+from voicedm.context import Resolved
+from voicedm.context import resolve as resolve_context
 from voicedm.memory import (
     CallMemory,
     Compaction,
@@ -689,9 +692,27 @@ class Bot:
         # The Chatterbox server the call speaks with (the first one when the session
         # has none, or one no longer configured); another picked mid-call moves it.
         voice_server = upstreams.voice_server(session["chatterbox_server"])
-        # What every request to Ollama asks the model to be loaded with: a request
-        # with another size would make Ollama reload it.
-        context_size = session["context_size"]
+        # The session's context size choice: a number of tokens, or Max (the model's
+        # own largest context, ``CONTEXT_MAX``).
+        context_choice = session["context_size"]
+        # What each choice came to for a model on a server in this call. Max is
+        # resolved once per model and server, so the number stays the same for the
+        # whole call (including when the server cannot be asked again later on).
+        resolved: dict[tuple[str | None, str, int], Resolved] = {}
+
+        async def resolved_size() -> Resolved:
+            key = (server, model, context_choice)
+            if key not in resolved:
+                resolved[key] = await resolve_context(upstreams, context_choice, model, server)
+            return resolved[key]
+
+        # What every request to Ollama asks the model to be loaded with, in tokens: a
+        # request with another size would make Ollama reload it. The replies, the
+        # warm-up, the summaries, the photos of the call's own model and the title
+        # after the call all send this one.
+        first = await resolved_size()
+        context_size = first.tokens
+        call.context_tokens = context_size
         # How long Ollama keeps the model loaded after each request; every request
         # sends it, as one without it would keep whatever time the last one set.
         keep_alive = session["keep_alive"]
@@ -727,7 +748,8 @@ class Bot:
         context = LLMContext(messages=build_context(session, history))
         logger.info(
             f"Call {pc_id} on session {call.session_id}: model {model} on {server}, context "
-            f"{context_size}, kept loaded {keep_alive}s, reasoning {reasoning}, voice "
+            f"{context_size}{' (max)' if context_choice == CONTEXT_MAX else ''}, kept loaded "
+            f"{keep_alive}s, reasoning {reasoning}, voice "
             f"{voice} on {voice_server}, speech pause {vad['vad_stop_ms']} ms, speech "
             f"detection {vad['vad_level']}, speech recognition {engine}, noise "
             f"suppression {noise}, silence timer "
@@ -955,8 +977,17 @@ class Bot:
             await asyncio.sleep(END_MESSAGE_GRACE)  # let the message go out first
             await worker.cancel(reason=reason)
 
+        # A change may wait for the model's largest context to be asked; the next
+        # waits for it, so none is resolved for a model another change has left.
+        changing = asyncio.Lock()
+
         async def update_settings(changes: dict[str, Any]) -> None:
-            nonlocal server, model, context_size, keep_alive, reasoning, voice, voice_server
+            async with changing:
+                await change_settings(changes)
+
+        async def change_settings(changes: dict[str, Any]) -> None:
+            nonlocal server, model, context_size, context_choice, keep_alive, reasoning
+            nonlocal voice, voice_server
             logger.info(f"Call {pc_id}: settings changed: {sorted(changes)}")
             moved = changes.get("ollama_server") or server
             if moved != server:
@@ -979,7 +1010,17 @@ class Bot:
                 # once if it cannot be reached.
                 background(warm_up({"chatterbox": voice}))
             model = changes.get("model", model)
-            context_size = changes.get("context_size", context_size)
+            # The choice goes on as tokens, and only when the number changes: with Max,
+            # another model or server can give another number, or the same one.
+            if changes.keys() & {"model", "ollama_server", "context_size"}:
+                context_choice = changes.get("context_size", context_choice)
+                changes = {name: value for name, value in changes.items() if name != "context_size"}
+                size = await resolved_size()
+                tell_fallback(size)
+                if size.tokens != context_size:
+                    context_size = size.tokens
+                    call.context_tokens = context_size
+                    changes["context_size"] = context_size
             keep_alive = changes.get("keep_alive", keep_alive)
             reasoning = changes.get("reasoning", reasoning)
             if changes.keys() & prompt.keys():
@@ -1010,6 +1051,13 @@ class Bot:
                 # Load the model (again, with the new size) now rather than on the
                 # next turn.
                 background(warm_up({"ollama": model}))
+
+        def tell_fallback(size: Resolved) -> None:
+            """Tell the page when Max uses the fallback, as the model's largest context
+            could not be found; withdrawn once the call uses a number that was."""
+            if size.problem:
+                logger.warning(f"Call {pc_id}: {size.problem}")
+            send({"type": "notice", "key": "context-max", "message": size.problem})
 
         async def warm_up(targets: dict[str, str]) -> None:
             """Warm the upstreams in ``targets`` (name -> model or voice), telling the
@@ -1151,5 +1199,8 @@ class Bot:
             logger.info(f"Call {pc_id}: client disconnected")
             await worker.cancel(reason="client disconnected")
 
+        # Sent now, and given to the page once the data channel opens.
+        if first.problem:
+            tell_fallback(first)
         background(watch_connection())
         return worker, memory

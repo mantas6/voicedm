@@ -52,7 +52,12 @@ def ollama_body(
     None sends nothing, and the model does as it does by default. Every caller has to
     say which (see ``think_option``). The option changes only how the model writes,
     so a change never reloads it.
+
+    ``context_size`` is a number of tokens: a session's Max is resolved to one first
+    (see ``context``), and anything else is a mistake that would reach Ollama.
     """
+    if isinstance(context_size, bool) or not isinstance(context_size, int) or context_size <= 0:
+        raise ValueError(f"not a context size in tokens: {context_size!r}")
     body = {
         "model": model,
         **fields,
@@ -94,6 +99,15 @@ def think_refused(error: UpstreamError) -> bool:
 
 OLLAMA = "the language model server (Ollama)"
 CHATTERBOX = "the voice server (Chatterbox)"
+# Words in Ollama's reason for a failure that say memory ran out: on loading a model
+# ("model requires more system memory ... than is available", "unable to allocate
+# CUDA0 buffer", "cudaMalloc failed: out of memory") and while it runs.
+OUT_OF_MEMORY = re.compile(r"memory|alloc|\boom\b", re.IGNORECASE)
+# What the page adds to such a failure: the context is what a session can change.
+TOO_LARGE = (
+    "The context size may be too large for the server's memory: choose a smaller one in "
+    "Settings, under Model (Context size)."
+)
 
 
 class UpstreamError(RuntimeError):
@@ -142,6 +156,13 @@ def explain(error: UpstreamError, service: str, what: str = "") -> str:
     ``ollama_service``, ``CHATTERBOX`` or a ``chatterbox_service``). ``what`` names
     the model or voice the request was for."""
     ollama = service.startswith(OLLAMA)
+    message = _explained(error, service, what, ollama)
+    if ollama and error.kind in ("status", "error") and OUT_OF_MEMORY.search(error.detail):
+        message = f"{message.rstrip('.')}. {TOO_LARGE}"
+    return message
+
+
+def _explained(error: UpstreamError, service: str, what: str, ollama: bool) -> str:
     if error.kind == "unreachable":
         return f"Cannot reach {service}."
     if error.kind == "empty":
@@ -342,6 +363,33 @@ class Upstreams:
         if digest:
             self._shown[key] = found
         return found
+
+    async def context_limit(self, model: str, server: str | None) -> int | None:
+        """The largest context ``model`` on ``server`` was made for, in tokens, as
+        ``/api/show`` reports it: in ``model_info``, under its architecture's
+        ``<architecture>.context_length`` (the only key ending in ``.context_length``
+        for the models seen; failing that, the largest such key); None when it reports
+        none. Ollama loads a model with no more than that, whatever is asked: neither a
+        model's own ``num_ctx`` parameter nor the server's default context length
+        (``OLLAMA_CONTEXT_LENGTH``) holds back a request that sends ``num_ctx``.
+        Raises ``UpstreamError`` when it cannot be asked (also for a model the server
+        does not have).
+
+        Not kept: the answer follows the model as it is now on the server, so another
+        model, server or a model made anew gives its own number.
+        """
+        url = f"{self.ollama_url(server)}/api/show"
+        body = await self._request("POST", url, LIST_TIMEOUT, json={"model": model})
+        info = body.get("model_info") if isinstance(body, dict) else None
+        if not isinstance(info, dict):
+            return None
+        found = {
+            key: value
+            for key, value in info.items()
+            if key.endswith(".context_length") and _count(value) and value > 0
+        }
+        own = f"{info.get('general.architecture')}.context_length"
+        return found.get(own) or max(found.values(), default=None)
 
     async def sees(self, model: str, server: str) -> bool | None:
         """Whether ``model`` on ``server`` can see pictures (its capabilities have

@@ -1055,7 +1055,9 @@ async def test_thinking_is_neither_spoken_nor_stored(store, reasoning):
         ),
         (
             ["Half a", RuntimeError("out of memory")],
-            "The language model server (Ollama) reported an error: out of memory",
+            "The language model server (Ollama) reported an error: out of memory. The context "
+            "size may be too large for the server's memory: choose a smaller one in Settings, "
+            "under Model (Context size).",
         ),
     ],
 )

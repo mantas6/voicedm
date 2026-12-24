@@ -820,12 +820,15 @@ def session_chat_summariser(
     server: str | None,
     think: ThinkOption,
     timeout: float,
+    *,
+    context_size: int,
 ) -> ChatSummariser:
     """Summarise in the chat of a session without a call: the request a call on it
     would start with (``session_instruction`` and the messages as ``build_context``
     gives them) up to the last folded message, with the instruction, on the session's
     model, server and options. A model still loaded since the last call may have it
-    cached up to the instruction, as the messages are what that call's context held."""
+    cached up to the instruction, as the messages are what that call's context held.
+    ``context_size`` is the session's choice as tokens (see ``context``)."""
 
     async def summarise(messages: list, instruction: str) -> str:
         system = session_instruction(session)
@@ -841,7 +844,7 @@ def session_chat_summariser(
             server,
             think.value(session["reasoning"], model, server),
             timeout,
-            context_size=session["context_size"],
+            context_size=context_size,
             keep_alive=session["keep_alive"],
         )
 

@@ -20,6 +20,15 @@ DEFAULT_SYSTEM_PROMPT = (
 # size of the first session; later sessions copy theirs.
 CONTEXT_SIZES = (4096, 8192, 16384, 32768, 65536, 131072)
 DEFAULT_CONTEXT_SIZE = 4096
+# The other choice: the largest context the session's model was made for, as its
+# Ollama server reports it (see ``context``). Stored as this value, not as a number,
+# so it follows the model: another model or server gives another number.
+CONTEXT_MAX = -1
+CONTEXT_CHOICES = (*CONTEXT_SIZES, CONTEXT_MAX)
+# What Max uses when the model's largest context cannot be found (its server cannot
+# be asked, or reports none): the smallest size, which every model takes and which
+# fits wherever the model fits, rather than a guess at a larger one.
+CONTEXT_FALLBACK = DEFAULT_CONTEXT_SIZE
 
 # How long (seconds) Ollama keeps a session's model, and with it the cache of the
 # conversation it has read, in memory after the last request (``keep_alive``); -1
