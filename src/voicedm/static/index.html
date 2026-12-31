@@ -12,9 +12,11 @@
       <aside id="sidebar" class="sidebar" aria-label="Sessions">
         <div class="sidebar-head">
           <span class="brand"><img src="icon.svg" alt="" width="24" height="24"> voicedm</span>
-          <button id="new-session" type="button" class="button small">New session</button>
+          <button id="new-session" type="button" class="button small" disabled>New session</button>
         </div>
-        <ul id="sessions" class="sessions"></ul>
+        <ul id="sessions" class="sessions" aria-busy="true">
+          <li class="sessions-note late">Loading sessions…</li>
+        </ul>
       </aside>
       <div id="scrim" class="scrim" hidden></div>
 
@@ -28,11 +30,11 @@
             </svg>
           </button>
           <h1 class="title">
-            <button id="title" type="button" class="title-text"></button>
+            <button id="title" type="button" class="title-text" disabled></button>
             <input id="title-input" class="title-input" type="text" maxlength="100"
                    aria-label="Session name" autocomplete="off" hidden>
           </h1>
-          <button id="open-settings" type="button" class="settings-button"
+          <button id="open-settings" type="button" class="settings-button" disabled
                   aria-haspopup="dialog" aria-controls="settings" aria-label="Settings">
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
               <path d="M4 7h10M18 7h2M4 17h2M10 17h10" stroke="currentColor"
@@ -45,14 +47,17 @@
           </button>
         </header>
 
-        <ol id="transcript" class="transcript" aria-live="polite"></ol>
+        <!-- What the page shows until app.js has the sessions and one conversation. -->
+        <ol id="transcript" class="transcript" aria-live="polite" aria-busy="true">
+          <li class="empty late">Loading the conversation…</li>
+        </ol>
 
         <ul id="notices" class="notices" aria-live="polite"></ul>
 
         <footer class="controls">
           <div class="state">
-            <span id="state-dot" class="dot" data-state="idle"></span>
-            <span id="status" role="status">Idle</span>
+            <span id="state-dot" class="dot" data-state="loading"></span>
+            <span id="status" role="status"><span class="late">Loading…</span></span>
           </div>
           <button id="open-message" type="button" class="button type-button" hidden
                   aria-haspopup="dialog" aria-controls="message-dialog"
@@ -76,7 +81,7 @@
             <span class="type-label">Photo</span>
           </button>
           <button id="mute" type="button" class="button" aria-pressed="false" disabled>Mute</button>
-          <button id="call" type="button" class="button call">Call</button>
+          <button id="call" type="button" class="button call" disabled>Call</button>
         </footer>
       </main>
     </div>
@@ -573,7 +578,7 @@
           <div id="panel-sessions" class="settings-body" role="tabpanel"
                aria-labelledby="tab-sessions" hidden>
             <label class="wide check">
-              <input id="name-sessions" type="checkbox">
+              <input id="name-sessions" type="checkbox" disabled>
               <span>Name sessions by themselves
                 <small>After a call, the session's model gives a session without a name a
                   short title, in the background and only while nothing else needs the
@@ -598,6 +603,7 @@
               </label>
               <p id="tools-model-note" class="tools-model-note" role="status"></p>
               <ul id="tool-list" class="tool-list" aria-label="Tools"></ul>
+              <p id="tools-loading" class="tools-empty late">Loading the tools…</p>
               <p id="tools-empty" class="tools-empty" hidden>No tools yet. A tool is one web
                 request the model can make while you talk, such as asking a weather service;
                 the model gets the answer and tells you what it says.</p>
@@ -888,6 +894,18 @@
       </form>
     </dialog>
     <audio id="remote" autoplay></audio>
-    <script src="app.js"></script>
+    <!-- Without app.js nothing else can say that the page did not load. -->
+    <template id="page-failed">
+      <li class="empty">The page could not be loaded.
+        <button type="button" class="button" onclick="location.reload()">Reload the page</button>
+      </li>
+    </template>
+    <script src="app.js" onerror="
+      const failed = document.getElementById('page-failed').content;
+      document.getElementById('transcript').replaceChildren(failed);
+      document.getElementById('sessions').textContent = '';
+      document.getElementById('status').textContent = 'Not loaded';
+      document.getElementById('state-dot').dataset.state = 'error';
+    "></script>
   </body>
 </html>

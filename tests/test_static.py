@@ -1179,3 +1179,71 @@ def test_the_outcome_words_cover_every_outcome_the_server_gives():
     # The page's own text for a call cut off is the server's.
     cut = script.split("const TOOL_CUT_OFF =", 1)[1].split(";", 1)[0]
     assert "".join(re.findall(r'"([^"]*)"', cut)) == tools.INTERRUPTED
+
+
+# -- loading
+
+
+def test_the_page_says_it_is_loading_before_the_script_runs():
+    with client() as c:
+        page = c.get("/").text
+        style = c.get("/style.css").text
+    sessions = page.split('<ul id="sessions"', 1)[1].split("</ul>", 1)[0]
+    transcript = page.split('<ol id="transcript"', 1)[1].split("</ol>", 1)[0]
+    for part, text in ((sessions, "Loading sessions…"), (transcript, "Loading the conversation…")):
+        assert 'aria-busy="true"' in part and text in part
+        # Only once it takes a while, so a quick start does not flash it.
+        assert re.search(r'class="[^"]*\blate\b', part)
+    assert '<span id="status" role="status"><span class="late">Loading…</span></span>' in page
+    assert re.search(r"\.late \{\s*animation: late 0\.15s ease-out 0\.3s backwards;", style)
+    assert "const LOADING_DELAY_MS = 300;" in page_script()
+    # Nothing that needs a session can be pressed before there is one.
+    for button in ("new-session", "title", "open-settings", "call"):
+        tag = page.split(f'<button id="{button}"', 1)[1].split(">", 1)[0]
+        assert re.search(r"\bdisabled\b", tag), button
+    # Without the script the page itself says that it did not load.
+    failed = page.split('<script src="app.js" onerror="', 1)[1].split('"></script>', 1)[0]
+    assert "page-failed" in failed
+    assert "location.reload()" in page.split('<template id="page-failed">', 1)[1]
+
+
+def test_nothing_looks_empty_before_the_start_has_an_answer():
+    script = page_script()
+    shown = function_body(script, "renderTranscript")
+    assert shown.index("if (!state.session)") < shown.index("No messages yet")
+    assert "startNode()" in shown
+    listed = function_body(script, "renderSessions")
+    assert '"Loading sessions…"' in listed and '"Not loaded"' in listed
+    assert "inCall() || !state.session" in listed
+    assert "!state.session" in function_body(script, "renderAvailability")
+
+
+def test_a_start_that_fails_or_takes_long_says_so_and_can_be_tried_again():
+    script = page_script()
+    start = function_body(script, "init")
+    assert 'state.start = "failed";' in start and 'state.start = "slow";' in start
+    assert 'setNotice("sessions", "error", `Cannot load sessions: ${err.message}`)' in start
+    assert "clearTimeout(slow);" in start
+    node = function_body(script, "startNode")
+    assert '"Try again"' in node and "retryStart" in node
+    assert '"Reload the page"' in node and "location.reload()" in node
+    again = function_body(script, "retryStart")
+    assert 'state.start = "loading";' in again and "await init();" in again
+    # Longer than the server gives an Ollama server to list its models.
+    from voicedm import upstream
+
+    slow = int(re.search(r"const START_SLOW_MS = (\d+);", script).group(1))
+    assert slow > upstream.LIST_TIMEOUT * 1000
+
+
+def test_settings_say_what_is_still_loading():
+    script = page_script()
+    with client() as c:
+        page = c.get("/").text
+    assert re.search(r'<p id="tools-loading" class="[^"]*">Loading the tools…</p>', page)
+    assert "els.toolsLoading.hidden" in function_body(script, "renderTools")
+    assert "Loading the voices…" in function_body(script, "renderVoiceNote")
+    prompts = function_body(script, "renderSavedPrompts")
+    assert "Loading the saved prompts…" in prompts and "Saved prompts not loaded" in prompts
+    assert "disabled" in page.split('<input id="name-sessions"', 1)[1].split(">", 1)[0]
+    assert "els.nameSessions.disabled = false;" in function_body(script, "loadAppSettings")

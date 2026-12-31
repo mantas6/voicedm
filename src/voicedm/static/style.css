@@ -61,6 +61,24 @@ body {
   color: var(--muted);
 }
 
+/* Says that something is loading, only once it takes a while: what loads at once
+   does not flash it first. (LOADING_DELAY_MS in app.js is the same.) */
+.late {
+  animation: late 0.15s ease-out 0.3s backwards;
+}
+
+@keyframes late {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .late {
+    animation-duration: 1ms;
+  }
+}
+
 /* -- layout: sidebar + main column -- */
 
 .app {
@@ -143,6 +161,12 @@ body {
   color: var(--muted);
 }
 
+.sessions-note {
+  padding: 0.55rem 0.65rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
 .main {
   display: flex;
   flex-direction: column;
@@ -188,7 +212,11 @@ body {
   cursor: text;
 }
 
-.title-text:hover {
+.title-text:disabled {
+  cursor: default;
+}
+
+.title-text:hover:not(:disabled) {
   background: rgba(127, 127, 127, 0.12);
 }
 
@@ -219,6 +247,11 @@ body {
   font: inherit;
   font-size: 0.9rem;
   cursor: pointer;
+}
+
+.settings-button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .settings-button svg {
@@ -796,6 +829,11 @@ textarea {
   text-align: center;
 }
 
+.transcript .empty .button {
+  display: block;
+  margin: 0.75rem auto 0;
+}
+
 .memory {
   font-size: 0.85rem;
   color: var(--muted);
@@ -961,6 +999,17 @@ textarea {
 .dot[data-state="warming"] {
   background: var(--warn);
   animation: pulse 1.2s ease-in-out infinite;
+}
+
+/* As idle until it has loaded for a moment, as `.late` does. */
+.dot[data-state="loading"] {
+  animation: pulse 1.2s ease-in-out 0.3s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dot[data-state="loading"] {
+    animation: none;
+  }
 }
 
 .dot[data-state="listening"] {

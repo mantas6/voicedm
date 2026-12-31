@@ -147,6 +147,7 @@ const els = {
   toolsOn: $("tools-on"),
   toolsModelNote: $("tools-model-note"),
   toolList: $("tool-list"),
+  toolsLoading: $("tools-loading"),
   toolsEmpty: $("tools-empty"),
   addTool: $("add-tool"),
   toolEditor: $("tool-editor"),
@@ -197,12 +198,22 @@ const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
 const HEALTH_POLL_MS = 30000;
 const HEALTH_POLL_DOWN_MS = 10000;
 const HEALTH_POLL_ELSEWHERE_MS = 5000;
+// A session opened from the list is said to be loading only when it takes this long;
+// a quicker one just appears. The same as `.late` in style.css.
+const LOADING_DELAY_MS = 300;
+// How long the start may take before the page says that the server is slow to answer.
+// Longer than the server waits for an Ollama server to list its models.
+const START_SLOW_MS = 15000;
+
 // How often to check while the server is still ending the call that ended here, or
 // naming its session.
 const NAMING_POLL_MS = 2000;
 
 const state = {
   session: null, // current session, with messages
+  // How the start goes while there is no session to show: "loading", "slow" (still
+  // loading, for long) or "failed". index.html has the page as "loading" shows it.
+  start: "loading",
   sessions: [],
   // The models of each Ollama server: [{ server, models, error }], in the configured
   // order; a server that cannot be asked has no models and an `error`. Each model is
@@ -223,6 +234,7 @@ const state = {
   voices: null,
   voicesServer: null,
   voicesRequest: 0, // the number of the latest /api/voices request
+  voicesLoading: false, // that request is on its way
   voicesError: null, // why the voices could not be listed, shown under the voice
   // The Chatterbox servers whose voices could not be listed the last time they were
   // asked, marked as not reachable in the server choice.
@@ -232,7 +244,7 @@ const state = {
   pc: null,
   mic: null,
   muted: false,
-  callState: "idle",
+  callState: "loading",
   listenTimer: null,
   // Speech that gave no words: the user turns of the call so far, the last of them
   // that ended without words, and whether the status says so.
@@ -267,6 +279,7 @@ const state = {
   promptSaving: null, // the prompt changes being sent to the server, as JSON
   prompts: [], // the saved prompts, by name: [{ id, name, text, ... }]
   promptsLoaded: false, // whether `prompts` came from the server
+  promptsFailed: false, // whether the last request for them failed
   // The saved prompt the session's text belongs to: { sessionId, id }, id null for
   // none. It starts as the one the session remembers (its prompt_id) and stays
   // selected while the text is edited, so the edits can be saved over it.
@@ -388,6 +401,7 @@ function inCall() {
 // -- status --
 
 const STATUS_TEXT = {
+  loading: "Loading…",
   idle: "Idle",
   connecting: "Connecting…",
   warming: "Warming up…",
@@ -533,6 +547,15 @@ function messageCount(session) {
 
 function renderSessions() {
   els.sessions.replaceChildren();
+  // There is always a session once the page has started, so an empty list is one that
+  // is not known yet.
+  const known = state.sessions.length > 0;
+  const failed = state.start === "failed";
+  els.sessions.setAttribute("aria-busy", String(!known && !failed));
+  if (!known) {
+    const text = failed ? "Not loaded" : "Loading sessions…";
+    els.sessions.append(el("li", `sessions-note${failed ? "" : " late"}`, text));
+  }
   for (const session of state.sessions) {
     const button = el("button");
     button.type = "button";
@@ -548,13 +571,13 @@ function renderSessions() {
     button.disabled = inCall() && !current;
     button.addEventListener("click", () => {
       closeDrawer();
-      if (!current) selectSession(session.id).catch(showLoadError);
+      if (!current) whileLoading(selectSession(session.id)).catch(showLoadError);
     });
     const item = el("li");
     item.append(button);
     els.sessions.append(item);
   }
-  els.newSession.disabled = inCall();
+  els.newSession.disabled = inCall() || !state.session;
 }
 
 function sessionTitle(id) {
@@ -567,8 +590,27 @@ async function loadSessions() {
   renderSessions();
 }
 
+// Say that something is loading in the status line, if it takes a while: a session
+// opened from the list, whose place the last one keeps until it is there.
+async function whileLoading(work) {
+  const timer = setTimeout(() => {
+    if (!inCall()) setCallState("loading");
+  }, LOADING_DELAY_MS);
+  try {
+    return await work;
+  } finally {
+    clearTimeout(timer);
+    if (state.session && state.callState === "loading") setCallState("idle");
+  }
+}
+
 async function selectSession(id) {
   const session = await api("GET", `/api/sessions/${id}`);
+  // The first session: the page has started, also when it took a second try.
+  if (!state.session) {
+    setNotice("sessions");
+    setCallState("idle");
+  }
   state.session = session;
   state.promptChoice = { sessionId: session.id, id: session.prompt_id };
   history.replaceState(null, "", `#${session.id}`);
@@ -605,12 +647,15 @@ async function newSession() {
   try {
     const body = state.session ? { copy_from: state.session.id } : {};
     // The session shown may have been deleted meanwhile: then the latest one is copied.
-    const session = await api("POST", "/api/sessions", body).catch((err) => {
-      if (err.status === 404) return api("POST", "/api/sessions");
-      throw err;
-    });
-    await loadSessions();
-    await selectSession(session.id);
+    const create = async () => {
+      const session = await api("POST", "/api/sessions", body).catch((err) => {
+        if (err.status === 404) return api("POST", "/api/sessions");
+        throw err;
+      });
+      await loadSessions();
+      await selectSession(session.id);
+    };
+    await whileLoading(create());
     closeDrawer();
   } catch (err) {
     setCallState("error", `New session failed: ${err.message}`);
@@ -997,8 +1042,7 @@ function renderSettings() {
   // marked as gone.
   const listed = voicesOfSession(s);
   fillSelect(els.voice, listed ? state.voices : [s.voice], s.voice, shortVoice);
-  const forThisServer = !manyVoiceServers() || state.voicesServer === sessionVoiceServer(s);
-  els.voiceNote.textContent = forThisServer ? (state.voicesError ?? "") : "";
+  renderVoiceNote(s);
   renderVoiceServer(s);
   els.contextSize.value = String(s.context_size);
   renderContext();
@@ -1032,6 +1076,19 @@ function renderSettings() {
   // The session's Ollama server decides whether a call can start; it changes with
   // the session, the model picked, and once the model lists are known.
   renderAvailability();
+}
+
+// Beside the voice: why the voices could not be listed, or that they are being asked
+// for, which takes a while when it starts the voice server.
+function renderVoiceNote(s) {
+  const forThisServer = !manyVoiceServers() || state.voicesServer === sessionVoiceServer(s);
+  if (state.voicesLoading && !voicesOfSession(s)) {
+    if (!els.voiceNote.querySelector(".late")) {
+      els.voiceNote.replaceChildren(el("span", "muted late", "Loading the voices…"));
+    }
+  } else {
+    els.voiceNote.textContent = forThisServer ? (state.voicesError ?? "") : "";
+  }
 }
 
 // The Chatterbox server the session speaks with, shown only when several are
@@ -1359,10 +1416,12 @@ function renderTitle() {
   els.title.textContent = title ?? "Untitled session";
   els.title.title = title ? `${title} (press to rename)` : "Press to name this session";
   els.title.classList.toggle("untitled", !title);
+  els.title.disabled = false;
   document.title = title ? `${title} · voicedm` : "voicedm";
 }
 
 function renderSession() {
+  els.openSettings.disabled = false;
   renderTitle();
   renderSettings();
   renderTranscript();
@@ -1511,7 +1570,10 @@ function renderSavedPrompts() {
   const changed = chosen !== null && chosen.text !== els.prompt.value;
   els.savedPrompt.replaceChildren();
   if (!chosen) {
-    const label = state.prompts.length ? "Custom text (not saved)" : "No saved prompts yet";
+    let label = state.prompts.length ? "Custom text (not saved)" : "No saved prompts yet";
+    if (!state.promptsLoaded) {
+      label = state.promptsFailed ? "Saved prompts not loaded" : "Loading the saved prompts…";
+    }
     els.savedPrompt.append(el("option", "", label));
     els.savedPrompt.firstChild.value = "";
   }
@@ -1536,10 +1598,12 @@ function renderSavedPrompts() {
 }
 
 async function loadPrompts() {
+  state.promptsFailed = false;
   try {
     state.prompts = await api("GET", "/api/prompts");
     state.promptsLoaded = true;
   } catch (err) {
+    state.promptsFailed = true;
     setSettingsNote(`Cannot load the saved prompts: ${err.message}`, true);
   }
   if (state.session) renderSavedPrompts();
@@ -2229,9 +2293,30 @@ function messageNode(role, text, { interrupted = false, model = null } = {}) {
   return item;
 }
 
+// In place of the transcript while there is no session: that it is loading, or that
+// it could not be loaded (the reason is a notice) with a button to try again.
+function startNode() {
+  if (state.start === "loading") return el("li", "empty late", "Loading the conversation…");
+  const slow = state.start === "slow";
+  const text = slow
+    ? "Still loading: the server is slow to answer."
+    : "The conversation could not be loaded.";
+  const button = el("button", "button", slow ? "Reload the page" : "Try again");
+  button.type = "button";
+  button.addEventListener("click", slow ? () => location.reload() : retryStart);
+  const item = el("li", "empty", text);
+  item.append(button);
+  return item;
+}
+
 function renderTranscript() {
   els.transcript.replaceChildren();
-  const messages = state.session?.messages ?? [];
+  els.transcript.setAttribute("aria-busy", String(!state.session && state.start === "loading"));
+  if (!state.session) {
+    els.transcript.append(startNode());
+    return;
+  }
+  const messages = state.session.messages ?? [];
   if (!messages.length && !state.live) {
     const hint = el("li", "empty", "No messages yet. Press Call and start talking.");
     els.transcript.append(hint);
@@ -3580,10 +3665,14 @@ async function loadAppSettings() {
   try {
     const settings = await api("GET", "/api/app-settings");
     els.nameSessions.checked = settings.name_sessions;
+    els.nameSessions.disabled = false;
     state.nameSessions = settings.name_sessions;
     state.toolsOn = settings.tools;
-  } catch {
-    // Kept as shown.
+  } catch (err) {
+    // Kept as shown; never loaded, they cannot be changed.
+    if (state.nameSessions === null) {
+      setSettingsNote(`Cannot load the settings for every session: ${err.message}`, true);
+    }
   }
   renderTools();
 }
@@ -3604,8 +3693,11 @@ async function setNameSessions(on) {
 async function loadPhotoSettings() {
   try {
     state.photo = await api("GET", "/api/photo-settings");
-  } catch {
+  } catch (err) {
     // Kept as they were; a photo sent without them gets the server's reason.
+    if (!state.photo) {
+      els.photoModelHint.textContent = `Cannot load the photo settings: ${err.message}`;
+    }
   }
   if (state.session) renderPhotoSettings();
   renderMessageControls();
@@ -4664,6 +4756,7 @@ function renderTools() {
     const row = els.toolList.querySelector(`[data-tool-id="${where[0]}"]`);
     row?.querySelector(`[class="${where[1]}"]`)?.focus();
   }
+  els.toolsLoading.hidden = state.tools !== null || state.toolsError !== null;
   els.toolsEmpty.hidden = state.tools === null || tools.length > 0;
   els.addTool.disabled = state.tools === null;
   // The one thing to do while there are none.
@@ -5503,7 +5596,7 @@ function renderAvailability() {
     reason = `The language model server (Ollama)${server} is not reachable, so a call cannot start. Checking again every few seconds.`;
   }
   if (!inCall()) {
-    els.call.disabled = Boolean(reason || mic);
+    els.call.disabled = Boolean(reason || mic || !state.session);
     els.call.title = reason ?? mic ?? "";
   }
   setNotice("ollama", "error", inCall() ? null : reason);
@@ -5561,6 +5654,8 @@ async function loadVoices() {
   const query = server && many ? `?server=${encodeURIComponent(server)}` : "";
   // A slower answer for a server picked before must not replace a newer one.
   const request = ++state.voicesRequest;
+  state.voicesLoading = true;
+  if (state.session) renderVoiceNote(state.session);
   let voices = null;
   let error = null;
   try {
@@ -5574,6 +5669,7 @@ async function loadVoices() {
     if (server && err.status === 502) state.voiceServersDown.add(server);
   }
   if (request !== state.voicesRequest) return;
+  state.voicesLoading = false;
   state.voices = voices;
   state.voicesServer = server;
   state.voicesError = error;
@@ -5898,19 +5994,46 @@ window.visualViewport?.addEventListener("scroll", followKeyboard);
 
 window.addEventListener("hashchange", () => {
   const id = Number(location.hash.slice(1));
-  if (id && id !== state.session?.id && !inCall()) openSession(id).catch(showLoadError);
+  if (id && id !== state.session?.id && !inCall()) {
+    whileLoading(openSession(id)).catch(showLoadError);
+  }
 });
 
+// What the page needs to start: what its session is shown with, then the sessions and
+// one of them. Until then it says that it is loading, first from index.html.
 async function init() {
   renderAvailability();
-  await Promise.all([loadModels(), loadPrompts(), refreshHealth(), loadPhotoSettings()]);
+  const slow = setTimeout(() => {
+    if (state.session) return;
+    state.start = "slow";
+    renderTranscript();
+  }, START_SLOW_MS);
   try {
+    await Promise.all([loadModels(), loadPrompts(), refreshHealth(), loadPhotoSettings()]);
     await openSession(Number(location.hash.slice(1)));
     renderAvailability();
   } catch (err) {
     setCallState("error", "Cannot load sessions");
     setNotice("sessions", "error", `Cannot load sessions: ${err.message}`);
+    if (state.session) return;
+    state.start = "failed";
+    renderSessions();
+    renderTranscript();
+  } finally {
+    clearTimeout(slow);
   }
+}
+
+// "Try again" after a start that failed: all of it once more.
+async function retryStart() {
+  state.start = "loading";
+  setNotice("sessions");
+  setCallState("loading");
+  renderSessions();
+  renderTranscript();
+  await init();
+  // The button pressed is gone; if it failed again, the focus goes to the new one.
+  if (!state.session) els.transcript.querySelector("button")?.focus();
 }
 
 // Safari zooms on a pinch even with zooming limited in the viewport and by

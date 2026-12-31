@@ -1910,6 +1910,22 @@ Plain HTML, CSS and JavaScript served by the app, with no build step. It talks t
 `RTCPeerConnection` and the RTVI data-channel messages directly. If that gets awkward, it
 can switch to Pipecat's JS client SDK vendored as ES modules.
 
+- Start: the page asks for the models, the saved prompts, the server's health and the
+  photo settings at the same time, then for the sessions, then for one of them.
+  Until each is there, the session list says "Loading sessions…", the transcript
+  "Loading the conversation…" and the state "Loading…"; all three are in
+  `index.html`, so they show before the script runs. They appear only after 0.3
+  seconds, so a quick start does not flash them. Call, Settings, New session and the
+  title cannot be pressed until a session is there. After 15 seconds the transcript
+  says that the server is slow to answer, with "Reload the page". If the sessions
+  cannot be loaded, the list says "Not loaded", a notice gives the reason, and the
+  transcript has a "Try again" button that does the whole start again; if the script
+  itself does not arrive, the page says so and offers a reload.
+- Later loading: a session opened from the list (or a new one) that takes longer than
+  0.3 seconds shows "Loading…" as the state, and the last conversation stays until it
+  is there. In Settings, the saved prompts, the voices and the tools say that they are
+  loading, or why they could not be, instead of looking empty, and "Name sessions by
+  themselves" cannot be switched before its setting is known.
 - Session list, new session. The session's title (its name, else its last message,
   silences left out) shows in the top bar, "Untitled session" while it has neither.
   During a call the server sends `{"type": "saved"}` after storing each message, and the
