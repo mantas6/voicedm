@@ -627,40 +627,48 @@
                 <label for="tool-name">Name</label>
                 <input id="tool-name" type="text" maxlength="64" autocomplete="off"
                        autocapitalize="off" spellcheck="false" enterkeyhint="next"
-                       aria-describedby="tool-name-hint">
-                <small id="tool-name-hint">What the model calls it by, such as get_weather:
-                  letters, digits and underscores.</small>
+                       placeholder="Such as get_weather" data-problem="tool-name-problem"
+                       aria-describedby="tool-name-problem tool-name-hint">
+                <p id="tool-name-problem" class="field-problem"></p>
+                <small id="tool-name-hint">What the model calls it by: letters, digits and
+                  underscores.</small>
               </div>
               <div class="tool-field">
                 <label for="tool-description">What it does</label>
                 <textarea id="tool-description" rows="3" maxlength="1000"
+                          placeholder="Such as: The weather now in a city."
                           aria-describedby="tool-description-hint"></textarea>
                 <small id="tool-description-hint">The model reads this to decide when to use
-                  the tool, such as: The weather now in a city.</small>
+                  the tool. Without it, it has only the name to go by.</small>
               </div>
-              <div class="tool-field">
-                <label for="tool-url">Request</label>
-                <div class="tool-request">
-                  <select id="tool-method" aria-label="Method">
+              <div class="tool-request">
+                <div class="tool-field">
+                  <label for="tool-method">Method</label>
+                  <select id="tool-method" aria-describedby="tool-url-hint">
                     <option>GET</option>
                     <option>POST</option>
                     <option>PUT</option>
                     <option>PATCH</option>
                     <option>DELETE</option>
                   </select>
+                </div>
+                <div class="tool-field">
+                  <label for="tool-url">Address (URL)</label>
                   <input id="tool-url" type="url" maxlength="2000" autocomplete="off"
                          autocapitalize="off" spellcheck="false" inputmode="url"
-                         placeholder="https://example.com/weather/{city}"
-                         aria-describedby="tool-url-hint">
+                         enterkeyhint="next" placeholder="https://example.com/weather/{city}"
+                         data-problem="tool-url-problem"
+                         aria-describedby="tool-url-problem tool-url-hint">
                 </div>
-                <small id="tool-url-hint">http or https. A parameter written in it as
-                  {name} is put there; the others go in the query string for GET and
-                  DELETE, and as JSON in the body for the other methods.</small>
+                <p id="tool-url-problem" class="field-problem"></p>
+                <small id="tool-url-hint">GET asks for something; POST and the others send
+                  something. A name in braces, such as {city}, is filled in from the
+                  parameter called that.</small>
               </div>
               <fieldset class="tool-group">
                 <legend>Parameters</legend>
-                <small class="tool-group-hint">What the model fills in when it calls the
-                  tool.</small>
+                <small class="tool-group-hint">What the model fills in each time it calls the
+                  tool, such as the city to ask about. A tool can do without.</small>
                 <ol id="tool-parameters" class="tool-rows"></ol>
                 <button id="add-parameter" type="button" class="button small">Add a
                   parameter</button>
@@ -684,7 +692,8 @@
               <section class="tool-try" aria-labelledby="tool-try-heading">
                 <h4 id="tool-try-heading">Try it</h4>
                 <small class="tool-group-hint">Makes the request now, from the server, as
-                  the model would, and shows what the model would get.</small>
+                  the model would, and shows what the model would get. The tool need not be
+                  saved first.</small>
                 <div id="tool-try-arguments" class="tool-try-arguments"></div>
                 <div class="tool-try-row">
                   <button id="try-tool" type="button" class="button">Try it</button>
@@ -692,10 +701,13 @@
                 <div id="tool-try-result" class="tool-try-result" role="status"
                      aria-live="polite"></div>
               </section>
-              <p id="tool-note" class="prompt-note" role="status"></p>
-              <div class="tool-actions">
+              <div class="tool-remove-row">
+                <button id="remove-tool" type="button" class="button danger">Remove this
+                  tool</button>
+              </div>
+              <div class="tool-bar">
+                <p id="tool-note" class="prompt-note" role="status"></p>
                 <button id="save-tool" type="submit" class="button call">Save</button>
-                <button id="remove-tool" type="button" class="button danger">Remove</button>
               </div>
             </form>
           </div>

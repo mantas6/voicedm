@@ -271,8 +271,8 @@ SECTIONS = {
         "add-header",
         "tool-enabled",
         "try-tool",
-        "save-tool",
         "remove-tool",
+        "save-tool",
     ],
     "memory": ["unload-models", "refresh-memory"],
 }
@@ -1014,16 +1014,34 @@ def test_each_tool_in_the_list_opens_its_screen_and_switches_at_once():
 
 def test_a_tool_s_screen_never_loses_changes_silently():
     script = page_script()
-    leave = function_body(script, "leaveToolEditor")
-    assert "if (toolChanged())" in leave and "await confirmAction(" in leave
-    assert '"Discard changes"' in leave and '"Keep editing"' in leave
+    question = function_body(script, "mayDropToolChanges")
+    assert "if (!toolChanged()) return true;" in question and "confirmAction(" in question
+    assert '"Discard changes"' in question and '"Keep editing"' in question
+    assert "await mayDropToolChanges()" in function_body(script, "leaveToolEditor")
     # Back, and Escape in Settings, both go through it; leaving the page asks too.
     assert 'els.toolBack.addEventListener("click", leaveToolEditor);' in script
     cancel = script.split('els.settings.addEventListener("cancel"', 1)[1].split("\n});", 1)[0]
     assert 'toolEditorShown() && sectionInSight("tools")' in cancel
     assert "leaveToolEditor();" in cancel
     assert "if (toolChanged()) event.preventDefault();" in script
-    # Settings closed or another section shown keeps the screen as it was typed.
+    # Settings closes in one place, which asks first: for Done, a tap beside it, and
+    # Escape from another section, where the changes are out of sight.
+    close = function_body(script, "closeSettings")
+    assert close.index("await mayDropToolChanges()") < close.index("els.settings.close();")
+    assert 'openSettingsAt("tools")' in close
+    assert script.count("els.settings.close()") == 1
+    assert 'els.closeSettings.addEventListener("click", closeSettings);' in script
+    assert "if (pressedOutside && event.target === els.settings) closeSettings();" in script
+    assert (
+        "} else if (toolChanged()) {\n    event.preventDefault();\n    closeSettings();" in cancel
+    )
+    # Closed by the browser all the same, it asks after.
+    assert 'els.settings.addEventListener("close", settingsClosed);' in script
+    assert "if (toolChanged()) await closeSettings();" in function_body(script, "settingsClosed")
+    # What is typed while a save is on its way keeps the screen open.
+    save = function_body(script, "saveTool")
+    assert save.index("edit.saved = JSON.stringify(fields);") < save.index("if (toolChanged()) {")
+    # Another section shown keeps the screen as it was typed.
     assert "toolEdit" not in function_body(script, "openSettings")
     assert "toolEdit" not in function_body(script, "leaveSection")
     # One Back at a time on a phone.
@@ -1033,6 +1051,44 @@ def test_a_tool_s_screen_never_loses_changes_silently():
     # Removing asks first.
     remove = function_body(script, "removeTool")
     assert "await confirmAction(" in remove and 'api("DELETE", `/api/tools/${edit.id}`)' in remove
+
+
+def test_save_stays_in_sight_and_says_whether_there_is_something_to_save():
+    with client() as c:
+        page, style, script = c.get("/").text, c.get("/style.css").text, c.get("/app.js").text
+    # Save alone in the bar, with its note: Remove is not beside it.
+    bar = page.split('<div class="tool-bar">', 1)[1].split("</div>", 1)[0]
+    assert re.findall(r'id="([\w-]+)"', bar) == ["tool-note", "save-tool"]
+    assert 'type="submit" class="button call"' in bar
+    assert "position: sticky;" in style.split("\n.tool-bar {", 1)[1].split("}", 1)[0]
+    assert '"Changes not saved"' in function_body(script, "renderToolNote")
+    assert 'for (const type of ["input", "change", "click"]) {\n  els.toolEditor' in script
+    # Saved, it says whether the model can use the tool now.
+    saved = function_body(script, "savedToolText")
+    assert "if (!tool.enabled)" in saved and "if (state.toolsOn === false)" in saved
+
+
+def test_a_tool_s_problems_show_at_their_fields():
+    elements = page_elements()
+    script = page_script()
+    for field in ("tool-name", "tool-url"):
+        slot = elements[field]["attrs"]["data-problem"]
+        assert slot in elements and slot in elements[field]["attrs"]["aria-describedby"].split()
+    row = function_body(script, "problemSlot")
+    assert "input.dataset.problem = slot.id;" in row and '"aria-describedby", slot.id' in row
+    # The page's rules for names are the server's; the server has the last word.
+    from voicedm import tools
+
+    problems = function_body(script, "toolProblems")
+    assert f"/^{tools.NAME.pattern}$/" in problems
+    assert f"/^{tools.HEADER_NAME.pattern}$/" in problems
+    # Save goes to the first of them instead of asking the server.
+    save = function_body(script, "saveTool")
+    assert save.index("wrong.focus();") < save.index("await api(")
+    # A line that comes in while a press is held would move what is pressed.
+    assert "if (!edit || state.pressing) return;" in function_body(script, "renderToolProblems")
+    # A parameter named in the URL can be added from there.
+    assert "addParameters(missing)" in function_body(script, "renderToolProblems")
 
 
 def test_a_header_s_value_is_typed_hidden_and_never_shown_again():
@@ -1058,7 +1114,7 @@ def test_try_it_sends_the_tool_as_it_stands_with_the_arguments_typed():
     # A late answer for a screen left meanwhile is not shown.
     assert "if (request !== state.toolTryRequest) return;" in tried
     shown = function_body(script, "tryResultNodes")
-    assert 'el("pre", "tool-text", answer.result)' in shown
+    assert 'el("pre", "tool-text", readableResult(answer.result))' in shown
     assert "answer.cut" in shown
     # Arguments typed as the parameter's type.
     arguments = function_body(script, "tryArguments")

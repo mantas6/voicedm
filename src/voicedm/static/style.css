@@ -2265,6 +2265,23 @@ input.switch:disabled {
   border-top: 1px solid var(--border);
 }
 
+/* The tool just saved, for a moment. */
+.tool-row.saved {
+  animation: tool-saved 2s ease-out;
+}
+
+@keyframes tool-saved {
+  from {
+    background: var(--user-bubble);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tool-row.saved {
+    animation: none;
+  }
+}
+
 .tool-open {
   flex: 1;
   display: flex;
@@ -2306,6 +2323,7 @@ input.switch:disabled {
 }
 
 .tool-name,
+.tool-about,
 .tool-summary {
   overflow: hidden;
   white-space: nowrap;
@@ -2314,6 +2332,10 @@ input.switch:disabled {
 
 .tool-name {
   font-weight: 600;
+}
+
+.tool-about {
+  font-size: 0.9rem;
 }
 
 .tool-summary {
@@ -2388,7 +2410,42 @@ input.switch:disabled {
 .tool-request {
   display: grid;
   grid-template-columns: 7.5rem minmax(0, 1fr);
-  gap: 0.5rem;
+  gap: 0.3rem 0.5rem;
+}
+
+.tool-request > small,
+.tool-request > .field-problem {
+  grid-column: 1 / -1;
+}
+
+.tool-request > small {
+  font-size: 0.8rem;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+/* What is wrong with a field, under it, with a button where that puts it right. */
+.field-problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.6rem;
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--danger);
+}
+
+.field-problem:empty {
+  display: none;
+}
+
+.tool-editor [aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.tool-editor .button.small,
+.settings-body .param-required {
+  min-height: 44px;
 }
 
 .tool-group {
@@ -2431,9 +2488,20 @@ input.switch:disabled {
   border-bottom: 1px dashed var(--border);
 }
 
-.param-description,
-.param-line {
+.tool-param > :nth-child(n + 3),
+.tool-header > .field-problem {
   grid-column: 1 / -1;
+}
+
+.param-place {
+  font-size: 0.8rem;
+  line-height: 1.35;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.param-place:empty {
+  display: none;
 }
 
 .param-line {
@@ -2451,7 +2519,7 @@ input.switch:disabled {
 .tool-header {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
-  align-items: center;
+  align-items: end;
   gap: 0.5rem;
 }
 
@@ -2479,18 +2547,54 @@ input.switch:disabled {
 }
 
 .tool-try-row,
-.tool-actions {
+.tool-remove-row {
   display: flex;
   align-items: center;
   gap: 0.5rem;
 }
 
-.tool-actions .danger {
-  margin-left: auto;
+/* Save stays in sight at the bottom of the section however long the screen is, over
+   the section's own padding, with what there is to say about saving above it. */
+.tool-bar {
+  position: sticky;
+  bottom: -1rem;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin: 0 -1rem -1rem;
+  padding: 0.75rem 1rem;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
 }
 
-.tool-actions .button {
-  min-width: 6rem;
+/* A field reached with Tab is not left under it. */
+#panel-tools:has(> .tool-editor:not([hidden])) {
+  scroll-padding-bottom: 7rem;
+}
+
+.tool-bar .unsaved {
+  font-weight: 600;
+  color: var(--warn);
+}
+
+.tool-bar .unsaved::before {
+  content: "";
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-right: 0.4rem;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.tool-bar .call {
+  align-self: flex-start;
+  min-width: 10rem;
+}
+
+.tool-remove-row:has(> [hidden]) {
+  display: none;
 }
 
 .tool-try-result {
@@ -2523,6 +2627,12 @@ input.switch:disabled {
   overflow-wrap: anywhere;
 }
 
+.tool-try-label {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
 .tool-try-cut {
   font-size: 0.8rem;
   color: var(--muted);
@@ -2543,6 +2653,21 @@ input.switch:disabled {
   overflow-wrap: anywhere;
 }
 
+@media (max-width: 720px) {
+  /* Save as wide as the sheet, and the bar down to the edges of the screen. */
+  .tool-bar {
+    bottom: calc(-1rem - env(safe-area-inset-bottom));
+    margin: 0 calc(-1rem - env(safe-area-inset-right))
+      calc(-1rem - env(safe-area-inset-bottom)) calc(-1rem - env(safe-area-inset-left));
+    padding: 0.75rem calc(1rem + env(safe-area-inset-right))
+      calc(0.75rem + env(safe-area-inset-bottom)) calc(1rem + env(safe-area-inset-left));
+  }
+
+  .tool-bar .call {
+    align-self: stretch;
+  }
+}
+
 @media (max-width: 480px) {
   .tool-param {
     grid-template-columns: minmax(0, 1fr) 7.5rem;
@@ -2552,7 +2677,7 @@ input.switch:disabled {
     grid-template-columns: minmax(0, 1fr) auto;
   }
 
-  .tool-header .header-name {
+  .tool-header > :first-child {
     grid-column: 1 / -1;
   }
 
@@ -2560,8 +2685,14 @@ input.switch:disabled {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  /* The URL gets the whole width. */
   .tool-request {
-    grid-template-columns: 6.5rem minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0.5rem;
+  }
+
+  .tool-request select {
+    width: 9rem;
   }
 }
 

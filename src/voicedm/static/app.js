@@ -328,6 +328,7 @@ const state = {
   // typed is lost.
   toolEdit: null,
   toolBusy: false, // a save or removal is on its way
+  toolNote: null, // how the last save or removal went: { text, error }, or null
   toolTryRequest: 0, // the number of the latest "Try it"
   // The tool the reply under way is waiting for, by name, for the status line.
   toolRunning: null,
@@ -4665,6 +4666,8 @@ function renderTools() {
   }
   els.toolsEmpty.hidden = state.tools === null || tools.length > 0;
   els.addTool.disabled = state.tools === null;
+  // The one thing to do while there are none.
+  els.addTool.classList.toggle("call", state.tools !== null && !tools.length);
   renderToolsModelNote();
   renderSectionStates();
   renderSettingsLayout();
@@ -4676,7 +4679,9 @@ function toolRow(tool) {
   const open = el("button", "tool-open");
   open.type = "button";
   const words = el("span", "tool-words");
-  words.append(el("span", "tool-name", tool.name), el("span", "tool-summary", toolSummary(tool)));
+  words.append(el("span", "tool-name", tool.name));
+  if (tool.description) words.append(el("span", "tool-about", tool.description));
+  words.append(el("span", "tool-summary", toolSummary(tool)));
   open.append(words);
   open.addEventListener("click", () => editTool(tool.id));
   const toggle = el("input", "switch");
@@ -4752,25 +4757,62 @@ function editTool(id) {
   els.toolParameters.replaceChildren(...(tool?.parameters ?? []).map(parameterRow));
   els.toolHeaders.replaceChildren(...(tool?.headers ?? []).map(headerRow));
   els.toolEnabled.checked = tool?.enabled ?? true;
-  state.toolEdit = { id, saved: null, tryValues: {} };
+  // `checked`: the fields left at least once, whose problems are shown; `checkAll`:
+  // Save was pressed, so every field's are.
+  state.toolEdit = {
+    id, saved: null, tryValues: {}, tryShown: null, checked: new Set(), checkAll: false,
+  };
+  renderParameterPlaces();
   state.toolEdit.saved = JSON.stringify(toolFields());
-  setToolNote(null);
+  state.toolNote = null;
+  // "Saved" from before would be read as said of this tool.
+  if (!state.settingsNote?.error) setSettingsNote(null);
   els.toolTryResult.replaceChildren();
   els.toolEditorHeading.textContent = tool ? tool.name : "New tool";
   els.removeTool.hidden = !tool;
-  renderTryArguments();
+  refreshToolEditor();
   renderTools();
   $("panel-tools").scrollTop = 0;
-  els.toolEditorHeading.focus();
+  // A new tool starts with its name; on a phone the keyboard would cover the screen
+  // before it is read.
+  (tool || onPhone() ? els.toolEditorHeading : els.toolName).focus();
+}
+
+// What follows from the fields as they stand, after every change to them.
+function refreshToolEditor() {
+  if (!state.toolEdit) return;
+  renderParameterPlaces();
+  renderTryArguments();
+  renderToolProblems();
+  renderToolNote();
+}
+
+// A field of a parameter's or a header's row, under its label.
+function rowField(name, input) {
+  const label = el("label", "row-field");
+  label.append(el("span", null, name), input);
+  return label;
+}
+
+// Where the problem with `input` is shown, in its row.
+let problemSlots = 0;
+function problemSlot(input) {
+  const slot = el("p", "field-problem");
+  slot.id = `row-problem-${++problemSlots}`;
+  input.dataset.problem = slot.id;
+  input.setAttribute("aria-describedby", slot.id);
+  return slot;
 }
 
 function parameterRow(parameter = null) {
   const p = parameter ?? { name: "", type: "text", description: "", required: true };
   const item = el("li", "tool-param");
+  if (!parameter) item.dataset.added = "yes";
   const name = el("input", "param-name");
-  Object.assign(name, { type: "text", value: p.name, maxLength: 64, placeholder: "Name" });
+  Object.assign(name, { type: "text", value: p.name, maxLength: 64, placeholder: "Such as city" });
   name.autocomplete = "off";
   name.spellcheck = false;
+  name.enterKeyHint = "next";
   name.setAttribute("autocapitalize", "off");
   name.setAttribute("aria-label", "Parameter name");
   const type = el("select", "param-type");
@@ -4786,9 +4828,10 @@ function parameterRow(parameter = null) {
     type: "text",
     value: p.description,
     maxLength: 500,
-    placeholder: "What it is, for the model",
+    placeholder: "Such as: The city, in English",
   });
-  description.setAttribute("aria-label", "What it is");
+  description.enterKeyHint = "next";
+  description.setAttribute("aria-label", "What it is, for the model");
   const required = el("label", "check param-required");
   const box = el("input");
   box.type = "checkbox";
@@ -4800,18 +4843,21 @@ function parameterRow(parameter = null) {
   remove.setAttribute("aria-label", `Remove the parameter ${name_()}`);
   name.addEventListener("input", () => {
     remove.setAttribute("aria-label", `Remove the parameter ${name_()}`);
-    renderTryArguments();
   });
-  type.addEventListener("change", renderTryArguments);
-  box.addEventListener("change", renderTryArguments);
   remove.addEventListener("click", () => {
     item.remove();
-    renderTryArguments();
     els.addParameter.focus();
   });
   const row = el("div", "param-line");
   row.append(required, remove);
-  item.append(name, type, description, row);
+  item.append(
+    rowField("Name", name),
+    rowField("Type", type),
+    problemSlot(name),
+    rowField("What it is, for the model", description),
+    el("small", "param-place"),
+    row,
+  );
   return item;
 }
 
@@ -4819,18 +4865,22 @@ function parameterRow(parameter = null) {
 // says one is): left blank, the saved one is kept.
 function headerRow(header = null) {
   const item = el("li", "tool-header");
+  if (header?.set) item.dataset.saved = header.name;
+  if (!header) item.dataset.added = "yes";
   const name = el("input", "header-name");
   Object.assign(name, { type: "text", value: header?.name ?? "", maxLength: 100 });
-  name.placeholder = "Name, such as X-Api-Key";
+  name.placeholder = "Such as X-Api-Key";
   name.autocomplete = "off";
   name.spellcheck = false;
+  name.enterKeyHint = "next";
   name.setAttribute("autocapitalize", "off");
   name.setAttribute("aria-label", "Header name");
   const value = el("input", "header-value");
   value.type = "password";
   value.maxLength = 4000;
   value.autocomplete = "off";
-  value.placeholder = header?.set ? "Saved; blank keeps it" : "Value";
+  value.enterKeyHint = "next";
+  value.placeholder = header?.set ? "Saved; blank keeps it" : "";
   value.setAttribute("aria-label", header?.set ? "Value (saved; blank keeps it)" : "Value");
   const remove = el("button", "button small danger", "Remove");
   remove.type = "button";
@@ -4842,24 +4892,172 @@ function headerRow(header = null) {
     item.remove();
     els.addHeader.focus();
   });
-  item.append(name, value, remove);
+  item.append(
+    rowField("Name", name),
+    rowField("Value", value),
+    remove,
+    problemSlot(name),
+    problemSlot(value),
+  );
   return item;
+}
+
+// A name as the model can use it: "get weather" is get_weather.
+function toolWord(text) {
+  return text.trim().replace(/\s+/g, "_");
+}
+
+// The rows of a list that count: one added here with nothing typed in it does not.
+function filledRows(list) {
+  return [...list.children].filter(
+    (row) =>
+      !row.dataset.added ||
+      [...row.querySelectorAll("input:not([type=checkbox])")].some((input) => input.value.trim()),
+  );
+}
+
+// The parameters the URL has in braces, as {city}.
+function namesInUrl() {
+  return [...els.toolUrl.value.matchAll(/\{([^{}]*)\}/g)].map((match) => match[1]);
+}
+
+// Under each parameter, where its value goes in the request. One in the URL is always
+// required, and its box says so; out of the URL again, it is as it was chosen.
+function renderParameterPlaces() {
+  const inUrl = new Set(namesInUrl());
+  const query = ["GET", "DELETE"].includes(els.toolMethod.value);
+  for (const row of els.toolParameters.children) {
+    const name = toolWord(row.querySelector(".param-name").value);
+    const box = row.querySelector(".param-required input");
+    const here = inUrl.has(name);
+    if (here && !box.disabled) row.dataset.required = box.checked ? "yes" : "";
+    if (here) box.checked = true;
+    else if (box.disabled) box.checked = Boolean(row.dataset.required);
+    box.disabled = here;
+    let place = "";
+    if (here) place = `Goes in the URL, in place of {${name}}, so it is always required.`;
+    else if (name) {
+      place = query ? `Added to the URL, as ?${name}=…` : "Sent in the request's body, as JSON.";
+    }
+    row.querySelector(".param-place").textContent = place;
+  }
+}
+
+// What keeps the tool from being saved, by field, in the order of the screen: the
+// server's rules (tools.check_tool) that a person runs into, in a few words. The
+// server has the last word.
+function toolProblems() {
+  const problems = new Map();
+  const fields = toolFields();
+  const word = /^[A-Za-z0-9_]+$/;
+  const wordProblem = (name) => {
+    if (!name) return "A name is needed.";
+    return word.test(name) ? null : "Only the letters A to Z, digits and underscores (_).";
+  };
+  const add = (input, text, missing = []) => {
+    if (text) problems.set(input, { text, missing });
+  };
+
+  const taken = state.tools?.some((t) => t.id !== state.toolEdit.id && t.name === fields.name);
+  add(els.toolName, wordProblem(fields.name) ?? (taken ? `Another tool is called ${fields.name}.` : null));
+
+  const url = fields.url;
+  const host = url.match(/^https?:\/\/([^/?#]*)/i)?.[1];
+  const names = fields.parameters.map((p) => p.name);
+  const missing = [...new Set(namesInUrl())].filter((name) => !names.includes(name));
+  if (!url) add(els.toolUrl, "An address is needed.");
+  else if (host === undefined) add(els.toolUrl, "It must start with http:// or https://.");
+  else if (/\s/.test(url)) add(els.toolUrl, "It may not have spaces in it.");
+  else if (!host) add(els.toolUrl, "It needs a host, as in https://example.com/.");
+  else if (/[{}]/.test(host)) add(els.toolUrl, "A parameter can come only after the host.");
+  else if (host.includes("@")) add(els.toolUrl, "Put a user name or password in a header, not here.");
+  else if (/[{}]/.test(url.replace(/\{[^{}]*\}/g, "")) || !missing.every((name) => word.test(name))) {
+    add(els.toolUrl, "Braces go around a parameter's name, as {city}.");
+  } else if (missing.length) {
+    const list = missing.map((name) => `{${name}}`).join(", ");
+    add(
+      els.toolUrl,
+      missing.length > 1 ? `${list} are not parameters yet.` : `${list} is not a parameter yet.`,
+      missing,
+    );
+  }
+
+  filledRows(els.toolParameters).forEach((row, i) => {
+    const name = names[i];
+    const twice = names.indexOf(name) < i ? `Another parameter is called ${name}.` : null;
+    add(row.querySelector(".param-name"), wordProblem(name) ?? twice);
+  });
+
+  const rows = filledRows(els.toolHeaders);
+  const headers = fields.headers.map((h) => h.name.toLowerCase());
+  const stored = state.tools?.find((t) => t.id === state.toolEdit.id)?.headers ?? [];
+  const saved = stored.map((h) => h.name.toLowerCase());
+  rows.forEach((row, i) => {
+    const { name, value } = fields.headers[i];
+    let text = null;
+    if (!name) text = "A name is needed.";
+    else if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) text = "Only letters, digits and dashes.";
+    else if (headers.indexOf(headers[i]) < i) text = `${name} is there twice.`;
+    add(row.querySelector(".header-name"), text);
+    if (name && !value.trim() && !saved.includes(headers[i])) {
+      add(
+        row.querySelector(".header-value"),
+        row.dataset.saved ? "Its name changed: type its value again." : "A value is needed.",
+      );
+    }
+  });
+  return problems;
+}
+
+// Each problem under its field, once the field was left or Save pressed; from then on
+// it follows what is typed. Not while a press is held (see `pressing`): a line coming
+// in would move what is being pressed.
+function renderToolProblems() {
+  const edit = state.toolEdit;
+  if (!edit || state.pressing) return;
+  const problems = toolProblems();
+  for (const input of els.toolEditor.querySelectorAll("[data-problem]")) {
+    const shown = edit.checkAll || edit.checked.has(input) ? problems.get(input) : null;
+    const slot = $(input.dataset.problem);
+    if (shown) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+    if (slot.textContent && slot.dataset.text === shown?.text) continue;
+    slot.dataset.text = shown?.text ?? "";
+    slot.replaceChildren(...(shown ? [el("span", null, shown.text)] : []));
+    if (!shown?.missing.length) continue;
+    const { missing } = shown;
+    const button = el(
+      "button",
+      "button small",
+      missing.length > 1 ? "Add them" : `Add the parameter ${missing[0]}`,
+    );
+    button.type = "button";
+    button.addEventListener("click", () => addParameters(missing));
+    slot.append(button);
+  }
+}
+
+// Parameters the URL names, added with their names; what each one is comes next.
+function addParameters(names) {
+  const rows = names.map((name) => parameterRow({ name, type: "text", description: "", required: true }));
+  els.toolParameters.append(...rows);
+  rows[0].querySelector(".param-description").focus();
 }
 
 // The tool as it stands in its screen, as the API takes it.
 function toolFields() {
   return {
-    name: els.toolName.value.trim(),
+    name: toolWord(els.toolName.value),
     description: els.toolDescription.value.trim(),
     method: els.toolMethod.value,
     url: els.toolUrl.value.trim(),
-    parameters: [...els.toolParameters.children].map((row) => ({
-      name: row.querySelector(".param-name").value.trim(),
+    parameters: filledRows(els.toolParameters).map((row) => ({
+      name: toolWord(row.querySelector(".param-name").value),
       type: row.querySelector(".param-type").value,
       description: row.querySelector(".param-description").value.trim(),
       required: row.querySelector(".param-required input").checked,
     })),
-    headers: [...els.toolHeaders.children].map((row) => ({
+    headers: filledRows(els.toolHeaders).map((row) => ({
       name: row.querySelector(".header-name").value.trim(),
       value: row.querySelector(".header-value").value,
     })),
@@ -4871,40 +5069,95 @@ function toolChanged() {
   return state.toolEdit !== null && JSON.stringify(toolFields()) !== state.toolEdit.saved;
 }
 
+// Above Save: what keeps the tool from being saved once Save was pressed, else how the
+// last save went if there is something to say, else whether there is anything to save.
+function renderToolNote() {
+  const wrong = state.toolEdit?.checkAll ? toolProblems().size : 0;
+  const note = wrong
+    ? { text: `Not saved: ${wrong > 1 ? `${wrong} fields need` : "one field needs"} a change.`, error: true }
+    : state.toolNote;
+  const unsaved = !note && toolChanged();
+  els.toolNote.textContent = note?.text ?? (unsaved ? "Changes not saved" : "");
+  els.toolNote.classList.toggle("error", note?.error ?? false);
+  els.toolNote.classList.toggle("unsaved", unsaved);
+}
+
 function setToolNote(text, error = false) {
-  els.toolNote.textContent = text ?? "";
-  els.toolNote.classList.toggle("error", error);
+  state.toolNote = text ? { text, error } : null;
+  renderToolNote();
+}
+
+// Whether the tool's screen may go: asked when it has changes not saved.
+async function mayDropToolChanges() {
+  if (!toolChanged()) return true;
+  const name = els.toolName.value.trim();
+  return confirmAction({
+    title: "Leave without saving?",
+    text: `The changes to ${name ? `“${name}”` : "the new tool"} are not saved.`,
+    ok: "Discard changes",
+    cancel: "Keep editing",
+  });
 }
 
 // Back to the list. Changes not saved are dropped only when the owner says so.
 async function leaveToolEditor() {
   const edit = state.toolEdit;
   if (!edit) return;
-  if (toolChanged()) {
-    const name = els.toolName.value.trim();
-    const drop = await confirmAction({
-      title: "Leave without saving?",
-      text: `The changes to ${name ? `“${name}”` : "the new tool"} are not saved.`,
-      ok: "Discard changes",
-      cancel: "Keep editing",
-    });
-    if (!drop || state.toolEdit !== edit) return;
-  }
-  closeToolEditor(edit.id);
+  if ((await mayDropToolChanges()) && state.toolEdit === edit) closeToolEditor(edit.id);
 }
 
-function closeToolEditor(id) {
+// Settings closed by the owner (Done, a tap beside it, Escape). The other sections
+// store what was typed as it closes; a tool is stored only by Save, so its changes are
+// asked about first, also from another section. "Keep editing" shows them.
+async function closeSettings() {
+  if (toolChanged()) {
+    const edit = state.toolEdit;
+    const drop = await mayDropToolChanges();
+    if (!drop) {
+      if (state.toolEdit === edit) openSettingsAt("tools");
+      return;
+    }
+    if (state.toolEdit === edit) closeToolEditor(edit.id);
+  }
+  els.settings.close();
+}
+
+// Settings closed by the browser without a say for the page (see its "cancel"): the
+// question comes after it, and "Keep editing" opens Settings again on the tool.
+async function settingsClosed() {
+  if (toolChanged()) await closeSettings();
+}
+
+// The list again, the focus on the tool's row (shown for a moment when it was `saved`).
+function closeToolEditor(id, saved = false) {
   state.toolEdit = null;
   state.toolTryRequest += 1; // an answer still to come is no longer shown
   renderTools();
-  const row = els.toolList.querySelector(`[data-tool-id="${id}"] .tool-open`);
-  (row ?? els.addTool).focus();
+  const row = els.toolList.querySelector(`[data-tool-id="${id}"]`);
+  row?.classList.toggle("saved", saved);
+  (row?.querySelector(".tool-open") ?? els.addTool).focus();
+}
+
+// What saving came to: whether the model can use the tool now, and if not, why.
+function savedToolText(tool) {
+  if (!tool.enabled) return `Saved: ${tool.name}. It is off, so the model does not get it.`;
+  if (state.toolsOn === false) {
+    return `Saved: ${tool.name}. “Use tools” is off, so the model does not get it yet.`;
+  }
+  return `Saved: ${tool.name}. The model can use it from the next reply.`;
 }
 
 async function saveTool(event) {
   event.preventDefault();
   const edit = state.toolEdit;
   if (!edit || state.toolBusy) return;
+  const [wrong] = toolProblems().keys();
+  if (wrong) {
+    edit.checkAll = true;
+    refreshToolEditor();
+    wrong.focus();
+    return;
+  }
   const fields = toolFields();
   state.toolBusy = true;
   els.saveTool.disabled = true;
@@ -4914,10 +5167,23 @@ async function saveTool(event) {
       ? await api("POST", "/api/tools", fields)
       : await api("PATCH", `/api/tools/${edit.id}`, fields);
     replaceTool(saved);
-    if (state.toolEdit === edit) closeToolEditor(saved.id);
-    setSettingsNote(`Saved: ${saved.name}. The next reply reads the conversation again.`);
+    if (state.toolEdit === edit) {
+      // What was typed while it was being saved is not saved: the screen stays.
+      edit.id = saved.id;
+      edit.saved = JSON.stringify(fields);
+      if (toolChanged()) {
+        els.toolEditorHeading.textContent = saved.name;
+        els.removeTool.hidden = false;
+        setToolNote(null);
+      } else {
+        closeToolEditor(saved.id, true);
+      }
+    }
+    setSettingsNote(savedToolText(saved));
   } catch (err) {
-    setToolNote(`Not saved: ${err.message}`, true);
+    // On its own screen, or, when that was left meanwhile, at the top of Settings.
+    const note = state.toolEdit === edit ? setToolNote : setSettingsNote;
+    note(`Not saved: ${err.message}`, true);
   } finally {
     state.toolBusy = false;
     els.saveTool.disabled = false;
@@ -4946,8 +5212,10 @@ async function removeTool() {
     }
   }
   state.toolBusy = false;
+  const at = (state.tools ?? []).findIndex((t) => t.id === edit.id);
   state.tools = (state.tools ?? []).filter((t) => t.id !== edit.id);
-  closeToolEditor(null);
+  // On the tool that took its place, or the last one.
+  closeToolEditor((state.tools[at] ?? state.tools.at(-1))?.id);
   setSettingsNote(`Removed: ${name}.`);
 }
 
@@ -4958,6 +5226,10 @@ function renderTryArguments() {
   if (!edit) return;
   const values = edit.tryValues;
   const parameters = toolFields().parameters.filter((p) => p.name);
+  // Only when they are others: a field being typed in keeps the focus.
+  const shown = JSON.stringify(parameters.map((p) => [p.name, p.type, p.required]));
+  if (shown === edit.tryShown) return;
+  edit.tryShown = shown;
   els.toolTryArguments.replaceChildren(
     ...parameters.map((p) => {
       const label = el("label", "tool-try-field");
@@ -4974,6 +5246,7 @@ function renderTryArguments() {
         input = el("input");
         input.type = "text";
         input.autocomplete = "off";
+        input.enterKeyHint = "go";
         if (p.type === "number") input.inputMode = "decimal";
       }
       input.value = values[p.name] ?? "";
@@ -5003,6 +5276,18 @@ async function tryTool() {
   const edit = state.toolEdit;
   if (!edit) return;
   const request = ++state.toolTryRequest;
+  // The name is not needed to try it; the rest of the request is.
+  const wrong = [...toolProblems().keys()].filter((input) => input !== els.toolName);
+  if (wrong.length) {
+    for (const input of wrong) edit.checked.add(input);
+    refreshToolEditor();
+    els.tryTool.disabled = false;
+    els.toolTryResult.replaceChildren(
+      el("p", "tool-try-state error", "Not tried: the request needs a change first."),
+    );
+    wrong[0].focus();
+    return;
+  }
   els.tryTool.disabled = true;
   els.toolTryResult.replaceChildren(el("p", "tool-try-state", "Asking…"));
   let shown;
@@ -5019,6 +5304,8 @@ async function tryTool() {
   if (request !== state.toolTryRequest) return;
   els.tryTool.disabled = false;
   els.toolTryResult.replaceChildren(...shown);
+  // Not left under Save.
+  els.toolTryResult.scrollIntoView({ block: "nearest" });
 }
 
 function tryResultNodes(answer) {
@@ -5026,11 +5313,24 @@ function tryResultNodes(answer) {
   line.textContent = toolOutcomeText(answer);
   const nodes = [line];
   if (answer.url) nodes.push(el("p", "tool-try-url", `${answer.method} ${answer.url}`));
-  nodes.push(el("pre", "tool-text", answer.result));
+  nodes.push(el("p", "tool-try-label", "What the model gets"));
+  nodes.push(el("pre", "tool-text", readableResult(answer.result)));
   if (answer.cut) {
     nodes.push(el("small", "tool-try-cut", "Cut short, as the model gets it: a long answer is cut to its first 4000 characters."));
   }
   return nodes;
+}
+
+// JSON comes to the model on one line; here it is indented, to be read. Anything else
+// (JSON cut short, or with a number the page cannot hold exactly) is shown as it is.
+function readableResult(text) {
+  if (!/^[[{]/.test(text)) return text;
+  try {
+    const value = JSON.parse(text);
+    return JSON.stringify(value) === text ? JSON.stringify(value, null, 2) : text;
+  } catch {
+    return text;
+  }
 }
 
 // "Answered · HTTP 200 · 0.21 s"
@@ -5394,13 +5694,14 @@ els.prompt.addEventListener("keydown", (event) => {
 });
 
 els.openSettings.addEventListener("click", openSettings);
-els.closeSettings.addEventListener("click", () => els.settings.close());
+els.closeSettings.addEventListener("click", closeSettings);
 els.settings.addEventListener("close", savePrompt);
 els.settings.addEventListener("close", soundTagText.save);
 els.settings.addEventListener("close", silenceText.save);
 els.settings.addEventListener("close", savePhotoTexts);
 els.settings.addEventListener("close", compactionText.save);
 els.settings.addEventListener("close", watchMemory);
+els.settings.addEventListener("close", settingsClosed);
 phoneLayout.addEventListener("change", changeSettingsLayout);
 els.settingsTabs.addEventListener("click", (event) => {
   const row = event.target.closest(".settings-tab");
@@ -5419,9 +5720,10 @@ els.settingsTabs.addEventListener("keydown", (event) => {
   pickSection(sectionRows[to % count].dataset.section);
 });
 // Escape in the name field closes the field, not the panel; in a section on a phone it
-// goes back to the list; otherwise it closes the panel. A browser stops letting a page
-// keep its dialog open after a few of these in a row with no press or key in between
-// (the event is then not cancelable), and Settings closes.
+// goes back to the list; otherwise it closes the panel, asking first when a tool has
+// changes not saved. A browser stops letting a page keep its dialog open after a few of
+// these in a row with no press or key in between (the event is then not cancelable), and
+// Settings closes; `settingsClosed` asks then.
 els.settings.addEventListener("cancel", (event) => {
   if (!event.cancelable) return;
   if (state.naming !== null && sectionInSight("prompt")) {
@@ -5433,6 +5735,9 @@ els.settings.addEventListener("cancel", (event) => {
   } else if (onPhone() && !state.settingsList) {
     event.preventDefault();
     backToSections();
+  } else if (toolChanged()) {
+    event.preventDefault();
+    closeSettings();
   }
 });
 // A tap on the backdrop lands on the dialog itself (its content fills it); a press
@@ -5450,11 +5755,12 @@ for (const type of ["pointerup", "pointercancel"]) {
       state.pressing = false;
       renderSettingsNote();
       renderMemory();
+      renderToolProblems();
     });
   });
 }
 els.settings.addEventListener("click", (event) => {
-  if (pressedOutside && event.target === els.settings) els.settings.close();
+  if (pressedOutside && event.target === els.settings) closeSettings();
   pressedOutside = false;
 });
 
@@ -5467,7 +5773,6 @@ els.tryTool.addEventListener("click", tryTool);
 els.addParameter.addEventListener("click", () => {
   const row = parameterRow();
   els.toolParameters.append(row);
-  renderTryArguments();
   row.querySelector(".param-name").focus();
 });
 els.addHeader.addEventListener("click", () => {
@@ -5475,10 +5780,32 @@ els.addHeader.addEventListener("click", () => {
   els.toolHeaders.append(row);
   row.querySelector(".header-name").focus();
 });
-// Enter in a one-line field of a tool's screen does not save it: Save does.
+// A field left is checked, a name first made one the model can use.
+els.toolEditor.addEventListener("change", (event) => {
+  const field = event.target;
+  if (field.matches("#tool-name, .param-name")) field.value = toolWord(field.value);
+  state.toolEdit?.checked.add(field);
+});
+// After every change (rows are added and removed by a press).
+for (const type of ["input", "change", "click"]) {
+  els.toolEditor.addEventListener(type, refreshToolEditor);
+}
+// Enter in a one-line field of a tool's screen goes to the next field, and in one of
+// Try it tries it: it does not save. Ctrl+Enter (or Cmd) does, from any field.
 els.toolEditor.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && event.target.matches("input:not([type=checkbox])")) {
+  const field = event.target;
+  if (event.key !== "Enter" || event.isComposing || !field.matches("input, select, textarea")) return;
+  if (event.ctrlKey || event.metaKey) {
     event.preventDefault();
+    els.toolEditor.requestSubmit();
+  } else if (field.matches("input")) {
+    event.preventDefault();
+    if (els.toolTryArguments.contains(field)) {
+      if (!els.tryTool.disabled) tryTool();
+      return;
+    }
+    const fields = [...els.toolEditor.querySelectorAll("input, select, textarea")];
+    fields.slice(fields.indexOf(field) + 1).find((next) => !next.disabled)?.focus();
   }
 });
 // Leaving the page with a tool's changes not saved asks first.

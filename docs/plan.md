@@ -1944,31 +1944,52 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   answer like anything else it is told, so only tools whose answers can be trusted
   belong there. A server with `VOICEDM_TOOLS=off` shows only that tools are off there.
 
+  Each row has the tool's name, its description on one line and "GET · host". While
+  there is no tool, "Add a tool" is the primary button.
+
   A row (or "Add a tool") opens the tool's screen in place of the list, inside the
   section, with its own Back ("‹ Tools") and the tool's name as its heading (the focus
   moves to it); on a phone the top Back of the sheet is hidden meanwhile, so there is
-  one Back at a time. The screen has the name, "What it does" (the description), the
-  request (a method select and the URL, with a hint on how parameters are put in),
-  Parameters (a row each: name, type Text / Number / Yes or no, "What it is, for the
-  model", Required, Remove; "Add a parameter"), Headers (a row each: name, a value
-  typed hidden, Remove; a header with a saved value shows "Saved; blank keeps it" and
-  an empty field, as the API never gives a value back), the tool's own switch, Try
-  it, and Save and Remove at the end. Save stores the tool (the server's reason,
-  such as a name taken or a parameter in the URL that is not required, shows above
-  the buttons) and goes back to the list with the focus on the tool's row; Enter in a
-  one-line field does not save. Remove asks first ("Remove “get_weather”?", Keep it /
-  Remove). Back, and Escape, with changes not saved ask "Leave without saving?"
-  (Keep editing / Discard changes); closing Settings or showing another section keeps
-  the screen as it was typed for the next time, and leaving the page with changes
-  not saved asks the browser's own question. The questions are a small dialog of
-  their own over Settings (a sheet on a phone), its Cancel button focused.
+  one Back at a time. (A new tool on a wider screen starts in its name field.) The
+  screen has the name (spaces become underscores), "What it does" (the description),
+  the method and the address, Parameters (a row each: name, type Text / Number / Yes
+  or no, "What it is, for the model", where its value goes in the request, Required,
+  Remove; "Add a parameter"), Headers (a row each: name, a value typed hidden, Remove;
+  a header with a saved value shows "Saved; blank keeps it" and an empty field, as the
+  API never gives a value back), the tool's own switch, Try it and "Remove this tool".
+  A parameter in the URL is always required, so its box is ticked and cannot be
+  changed. A row added and left empty does not count.
+
+  What is wrong with a field shows under it once the field is left, and follows what
+  is typed; a name in braces in the URL that is not a parameter yet comes with a
+  button that adds it. The page checks what a person runs into; the server has the
+  last word, and its reason shows above Save. Enter goes to the next field (in Try it,
+  it tries), Ctrl+Enter or Cmd+Enter saves.
+
+  Save is in a bar that stays at the bottom of the section however long the screen
+  is, with "Changes not saved" above it while there are any. Pressed with something
+  wrong it shows every problem and goes to the first; otherwise it stores the tool
+  and goes back to the list, the focus on the tool's row (tinted for a moment), and
+  the line at the top says whether the model can use the tool now ("Use tools" or the
+  tool itself may be off). What was typed while it was being saved keeps the screen
+  open. Remove asks first ("Remove “get_weather”?", Keep it / Remove).
+
+  A tool is stored only by Save, so no way out drops changes without asking "Leave
+  without saving?" (Keep editing / Discard changes): Back, Escape, and closing
+  Settings with Done or a tap beside it, also from another section, where "Keep
+  editing" shows the tool again. A browser lets a page hold a dialog open only so
+  many times; when it closes Settings all the same, the question comes after, and
+  "Keep editing" opens Settings on the tool. Showing another section keeps the screen
+  as it was typed, and leaving the page asks the browser's own question. The
+  questions are a small dialog of their own over Settings (a sheet on a phone), its
+  Cancel button focused.
 
   Try it has a field for each parameter of the tool as it stands on the screen (a
   select for yes or no), saved or not, and makes the request from the server as the
   model would (`POST /api/tools/try`, with the tool's id so that its saved headers
   are used): it shows how it went ("Answered · HTTP 200 · 0.21 s", in green, or the
-  outcome in red), the method and URL asked, and what the model would get, as text
-  kept whole in a box that scrolls when long, with a line when it was cut short.
+  outcome in red), the method and URL asked, and what the model would get (JSON
+  indented, to be read), kept whole in a box that scrolls when long, with a line when it was cut short.
 - A tool call in the transcript: a small item on the bot's side between the bot's
   words before the call and after it (the bubble is split there), with a wrench, the
   tool's name and how it went ("Asking…", pulsing, while it runs; "Answered", "No
