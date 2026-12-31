@@ -102,6 +102,25 @@ def reply_room(window: int) -> int:
     return window // 4
 
 
+@dataclass(frozen=True)
+class Counted:
+    """How much of the context a finished request of a reply took, as Ollama counted.
+
+    ``prompt`` is all the tokens the model read (the cached ones too), ``reply`` what
+    it wrote, with its reasoning if it ``reasoned``: the next request carries both but
+    the reasoning. ``asked`` is the context size the request sent, ``window`` what the
+    model is known to have been loaded with (less, if it was made for less).
+    """
+
+    prompt: int
+    reply: int
+    reasoned: bool
+    model: str
+    server: str | None
+    asked: int
+    window: int
+
+
 @dataclass
 class OllamaChatSettings(LLMSettings):
     """Settings of ``OllamaChatLLMService``.
@@ -416,7 +435,8 @@ class OllamaChatLLMService(LLMService):
     ``note_loaded_context`` records it, and ``window`` is what the current model and
     size really get. ``on_context_changed`` is called when a settings change gives
     the next request another context size, system instruction or model (whose
-    context can be smaller).
+    context can be smaller). ``on_counted`` gets the token counts of each request of
+    a reply that ended, when Ollama gave them; it must not block.
     """
 
     Settings = OllamaChatSettings
@@ -434,6 +454,7 @@ class OllamaChatLLMService(LLMService):
         think: ThinkOption | None = None,
         tools: ToolSource | None = None,
         on_tools_left_out: Callable[[str], None] | None = None,
+        on_counted: Callable[[Counted], None] | None = None,
         **kwargs,
     ) -> None:
         store = OllamaChatSettings(
@@ -472,6 +493,9 @@ class OllamaChatLLMService(LLMService):
         # The tools each reply may use, asked for at its start (None: no tools).
         self.tool_source = tools
         self.on_tools_left_out = on_tools_left_out or (lambda message: None)
+        self.on_counted = on_counted or (lambda counted: None)
+        # Whether the model reasoned in the current (or last) request of a reply.
+        self._reasoned = False
         # The tools the last request sent (None: none), as sent: a request asked at
         # the end of the chat sends the same, so its prompt starts as the chat's.
         self.tools_sent: list[dict] | None = None
@@ -542,6 +566,7 @@ class OllamaChatLLMService(LLMService):
                         done.get("prompt_eval_count") or 0,
                         done.get("eval_count") or 0,
                     )
+                    self._tell_counted(done, model, server, size, window)
                     await self._report_usage(done, model, window)
                 if not calls or tools is None:
                     return
@@ -691,12 +716,14 @@ class OllamaChatLLMService(LLMService):
         done: dict | None = None
         calls: list[dict] = []
         count = ReasoningCount()
+        self._reasoned = False
 
         def reasoning(text: str) -> None:
             had_words = count.words
             count.add(text)
             # The page is told as soon as the model shows that it reasons.
             if not had_words and count.words:
+                self._reasoned = True
                 self.think.saw_reasoning(model, server)
 
         inline = InlineThinking(reasoning)
@@ -753,6 +780,18 @@ class OllamaChatLLMService(LLMService):
         if words is not None:
             data = {"type": "reasoning", "words": words}
             await self.push_frame(RTVIServerMessageFrame(data=data))
+
+    def _tell_counted(
+        self, done: dict, model: str, server: str | None, size: int, window: int
+    ) -> None:
+        """Hand on the counts of a request that ended, unless Ollama left out the
+        prompt's: the reply's alone would look like an almost empty context."""
+        prompt = done.get("prompt_eval_count")
+        if not prompt:
+            return
+        reply = done.get("eval_count") or 0
+        counted = Counted(prompt, reply, self._reasoned, model, server, size, window)
+        self.on_counted(counted)
 
     async def _report_usage(self, done: dict, model: str, window: int) -> None:
         prompt, reply = done.get("prompt_eval_count") or 0, done.get("eval_count") or 0

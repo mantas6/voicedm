@@ -292,6 +292,13 @@ MIGRATIONS: list[str] = [
     ALTER TABLE app_settings ADD COLUMN random_placement TEXT NOT NULL DEFAULT 'before';
     ALTER TABLE messages ADD COLUMN random_group TEXT;
     """,
+    # How much of its context the session's last finished reply took, as Ollama counted
+    # it (JSON: the fields of ``ollama_llm.Counted``, ``summary_upto``, the last
+    # message in the summary that request sent, and ``at``, when it was). Null before
+    # the first reply, and for older sessions until their next one.
+    """
+    ALTER TABLE sessions ADD COLUMN context_usage TEXT;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -482,6 +489,8 @@ def as_json(value: Any) -> str | None:
 def session_from(row: sqlite3.Row) -> dict:
     """A session as read: its ``title`` is its name, or else its last message."""
     session = dict(row)
+    if session["context_usage"] is not None:
+        session["context_usage"] = json.loads(session["context_usage"])
     last = auto_title(session.pop("last_message") or "") or None
     title = session["name"] or last
     flags = {name: bool(row[name]) for name in ("expressions", "sound_tags", "noise_filter")}
@@ -846,6 +855,18 @@ class Storage:
             self._conn.execute(
                 "UPDATE sessions SET summary = ?, summary_upto = ? WHERE id = ?",
                 (summary, upto, session_id),
+            )
+
+        await self._run(update)
+
+    async def set_context_usage(self, session_id: int, usage: dict[str, Any]) -> None:
+        """Store how much of its context the session's last reply took (see the
+        column's migration). It does not count as using the session."""
+
+        def update() -> None:
+            self._conn.execute(
+                "UPDATE sessions SET context_usage = ? WHERE id = ?",
+                (as_json(usage), session_id),
             )
 
         await self._run(update)

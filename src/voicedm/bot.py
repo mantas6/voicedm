@@ -6,7 +6,7 @@ import asyncio
 import random
 import time
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -75,12 +75,13 @@ from voicedm.memory import (
 )
 from voicedm.naming import chat_end
 from voicedm.noise import NoiseFilter
-from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOption
+from voicedm.ollama_llm import Counted, Dropped, OllamaChatLLMService, Reasoned, ThinkOption
 from voicedm.random_messages import BEFORE, Drawn, draw
 from voicedm.replies import KeptPart, context_aggregators, continued, resume_point
 from voicedm.silence import SilenceTimer, effective_silence_message
 from voicedm.sound_tags import spoken_system_prompt
 from voicedm.storage import PHOTO, RANDOM, SILENCE, Storage
+from voicedm.storage import now as utc_now
 from voicedm.stt import (
     PARAKEET_SIZES,
     SAMPLE_RATE,
@@ -884,6 +885,25 @@ class Bot:
         def tools_left_out(message: str) -> None:
             send({"type": "notice", "key": "tools", "message": message})
 
+        # The counts are stored in the order they came, those of a reply's rounds too.
+        counting = asyncio.Lock()
+
+        def keep_usage(counted: Counted) -> Coroutine:
+            """Store how much of the context the reply took, and tell the page. What is
+            true of the request now is read at once, the rest runs in the background,
+            so the reply does not wait for it."""
+            usage = {**asdict(counted), "summary_upto": llm.summary_upto, "at": utc_now()}
+
+            async def keep() -> None:
+                async with counting:
+                    try:
+                        await store.set_context_usage(call.session_id, usage)
+                    except Exception:
+                        logger.exception(f"Call {pc_id}: cannot store the context usage")
+                    send({"type": "context-usage", "usage": usage})
+
+            return keep()
+
         # What did not work of the reasoning setting for a model, shared by the
         # replies and the summaries and with later calls, so none sends it again.
         think = ThinkOption(
@@ -906,6 +926,7 @@ class Bot:
         # sound tags when they are asked for) plus its summary.
         llm = MemoryLLMService(
             summary=session["summary"],
+            summary_upto=session["summary_upto"],
             upstreams=upstreams,
             server=server,
             settings=MemoryLLMService.Settings(
@@ -920,6 +941,7 @@ class Bot:
             # the page applies from the next one; none where the server has them off.
             tools=(lambda: tool_set(store)) if config.tools else None,
             on_tools_left_out=tools_left_out,
+            on_counted=lambda counted: background(keep_usage(counted)),
         )
         tts = ChatterboxTTSService(
             base_url=upstreams.chatterbox_url(voice_server),

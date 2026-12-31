@@ -427,13 +427,25 @@ pkgs.testers.runNixOSTest {
         maxed = send("PATCH", f"/api/sessions/{created['id']}", {"context_size": -1})
         assert maxed["context_size"] == -1, maxed
         context = get(f"/api/sessions/{created['id']}/context")
+        usage = context.pop("usage")
         assert context == {
-            "context_size": -1, "tokens": 8192, "limit": 8192, "problem": None
+            "context_size": -1, "tokens": 8192, "limit": 8192, "problem": None, "window": 8192
         }, context
         server.succeed("journalctl -u fake-ollama-2 | grep -q 'ollama /api/show model=second-model'")
         # Asking loads nothing.
         loaded = json.loads(server.succeed("curl -sf http://127.0.0.1:11435/api/ps"))
         assert loaded == {"models": []}, loaded
+
+    with subtest("how full the context is, as the call's last reply left it"):
+        # The page was told during the call; the counts are the fake Ollama's, and
+        # the context is what its model was loaded with, not what was asked for.
+        assert "'type': 'context-usage'" in heard, heard
+        assert (usage["prompt"], usage["reply"]) == (30, 8), usage
+        assert (usage["asked"], usage["window"]) == (16384, 8192), usage
+        assert (usage["model"], usage["server"]) == (
+            "second-model:latest", "127.0.0.1:11435"
+        ), usage
+        assert usage["reasoned"] is True and usage["compacted"] is False, usage
 
     with subtest("a voice server that is down is named"):
         server.succeed("systemctl stop fake-chatterbox-2")

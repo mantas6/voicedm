@@ -97,6 +97,10 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   models (memory held, how much of it on the graphics card, context size, time until
   unloaded) with a total, and the RAM of the machine voicedm runs on and of voicedm
   itself. Ollama does not report its own machine's RAM, so none is shown for it.
+  Above them it shows how full the session's context is: a meter with the tokens used
+  of the context its requests really get, as Ollama counted them for the last finished
+  reply. It follows each reply during a call, and stays as the last known value after
+  the call and a reload.
 - Each session picks the pause that ends what you said (0.2 to 1 second; 0.2 by
   default): how long you must be quiet before your speech is transcribed. When
   background voices or a distant microphone cause misheard words, 0.6 to 0.8 seconds

@@ -16,6 +16,7 @@ be more than the server's memory holds.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from loguru import logger
 
@@ -71,3 +72,15 @@ async def resolve(upstreams: Upstreams, choice: int, model: str, server: str | N
     if choice != CONTEXT_MAX:
         return Resolved(choice)
     return await model_limit(upstreams, model, server)
+
+
+def window_in_effect(
+    tokens: int, limit: int | None, usage: dict[str, Any] | None, model: str, server: str
+) -> int:
+    """The context a session's requests really get: the ``tokens`` they send, or less
+    where Ollama loads the model with less, which is the model's own ``limit``, or what
+    a call saw it loaded with (``usage``, a session's ``context_usage``) when that
+    was with the same model, server and size."""
+    window = min(tokens, limit) if limit else tokens
+    same = usage and (usage["model"], usage["server"], usage["asked"]) == (model, server, tokens)
+    return min(window, usage["window"]) if usage and same else window

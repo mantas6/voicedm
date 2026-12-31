@@ -28,7 +28,7 @@ def test_fresh_database_gets_the_schema(tmp_path):
         "prompt_id", "keep_alive", "vad_stop_ms", "vad_level", "stt_engine", "noise_filter",
         "silence_timeout",
         "reasoning", "sound_tags", "sound_tag_prompt", "silence_message",
-        "compaction", "compaction_keep", "compaction_prompt", "name",
+        "compaction", "compaction_keep", "compaction_prompt", "name", "context_usage",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     assert columns == {

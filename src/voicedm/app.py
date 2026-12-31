@@ -64,7 +64,7 @@ from voicedm.config import (
     VAD_STOP_PAUSES,
     Config,
 )
-from voicedm.context import model_limit
+from voicedm.context import model_limit, window_in_effect
 from voicedm.context import resolve as resolve_context
 from voicedm.host_memory import host_memory
 from voicedm.memory import (
@@ -985,7 +985,12 @@ def create_app(
         a call on the session, the call's own number; else what the choice comes to
         now), ``limit`` (the largest context the session's model was made for, as its
         server reports it, or null) and ``problem`` (why it could not be found, in
-        plain words, or null). With Max and no limit, ``tokens`` is the fallback."""
+        plain words, or null). With Max and no limit, ``tokens`` is the fallback.
+
+        And how full it is: ``window`` (what the requests really get, less than
+        ``tokens`` for a model made for less) and ``usage`` (the session's
+        ``context_usage``: what its last finished reply took; null before one), with
+        ``compacted``, whether messages were folded into the summary since."""
         session = await existing_session(request, session_id)
         upstreams = upstreams_of(request)
         model = session["model"]
@@ -996,11 +1001,19 @@ def create_app(
         call = active_call(session_id)
         if call is not None and call.context_tokens is not None:
             tokens = call.context_tokens
+        # Read again: a reply may have ended while the model's server was asked.
+        session = await existing_session(request, session_id)
+        usage = session["context_usage"]
+        window = window_in_effect(tokens, found.limit, usage, model, server)
+        if usage is not None:
+            usage = {**usage, "compacted": usage["summary_upto"] != session["summary_upto"]}
         return {
             "context_size": choice,
             "tokens": tokens,
             "limit": found.limit,
             "problem": found.problem,
+            "window": window,
+            "usage": usage,
         }
 
     @app.patch("/api/sessions/{session_id}")

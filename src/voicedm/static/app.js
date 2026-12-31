@@ -55,6 +55,7 @@ const els = {
   compactionPromptState: $("compaction-prompt-state"),
   memory: $("memory"),
   refreshMemory: $("refresh-memory"),
+  contextUsage: $("context-usage"),
   voice: $("voice"),
   voiceNote: $("voice-note"),
   voiceServerField: $("voice-server-field"),
@@ -320,6 +321,9 @@ const state = {
   // in `key` (see contextKey); and the number of the latest request.
   context: null,
   contextRequest: 0,
+  // The last such answer, { sessionId, info }: how full the context is stays shown
+  // while it is asked again for another key.
+  contextLast: null,
   // The Settings section shown (or, on a phone, last opened), and whether a phone
   // shows the list of sections instead of it.
   settingsSection: "prompt",
@@ -2059,6 +2063,7 @@ function watchMemory() {
   // What Max comes to is asked again each time Model comes into sight: the model's
   // server may answer now.
   if (sectionInSight("model")) refreshContext(true);
+  renderContextUsage();
   renderMemory();
   renderContextMemory();
   refreshMemory();
@@ -2163,6 +2168,7 @@ function renderMemory() {
 
 async function refreshMemory() {
   if (document.hidden) return;
+  if (sectionInSight("memory")) refreshContext(true);
   const request = ++state.memoryRequest;
   let memory;
   try {
@@ -2226,7 +2232,9 @@ async function refreshContext(again = false) {
   }
   if (request !== state.contextRequest) return;
   state.context = answer;
+  if (answer.info) state.contextLast = { sessionId: s.id, info: answer.info };
   renderContext();
+  renderContextUsage();
   renderSectionStates();
 }
 
@@ -2298,6 +2306,98 @@ function renderContextMemory() {
     }
   }
   els.contextMemory.textContent = text;
+}
+
+// -- how full the conversation's context is, in Server memory --
+
+// The share of the context from which the meter has the warning colour.
+const NEARLY_FULL = 0.9;
+
+// "38%", "under 1%", or "over 100%" once a smaller context size was chosen.
+function contextShare(share) {
+  if (share > 1) return "over 100%";
+  if (share < 0.01) return "under 1%";
+  return `${Math.floor(share * 100)}%`;
+}
+
+// What the numbers are and as of when, and what has changed since that makes the next
+// reply differ.
+function contextUsageNotes(s, usage, window) {
+  const when = `${inCall() ? "As of" : "Last known, from"} the last finished reply`;
+  const next = usage.reasoned
+    ? "with its reasoning, which the next reply leaves out"
+    : "which the next reply starts from";
+  const notes = [
+    `${when} (${relativeTime(usage.at)}): ${tokenCount(usage.prompt)} tokens read and ` +
+      `${tokenCount(usage.reply)} written, ${next}.`,
+  ];
+  if (usage.compacted) {
+    notes.push("The conversation was compacted since, so it will be less.");
+  }
+  if (usage.model !== s.model) {
+    notes.push(`Counted by ${shortModel(usage.model)}; another model counts a little differently.`);
+  }
+  if (usage.window !== window) {
+    notes.push(`The context was ${tokenCount(usage.window)} tokens then.`);
+  }
+  return notes;
+}
+
+function renderContextUsage() {
+  // As renderMemory: nothing moves under a held press.
+  if (state.pressing) return;
+  const s = state.session;
+  const group = memoryGroup("Context of this conversation");
+  const last = s && state.contextLast?.sessionId === s.id ? state.contextLast.info : null;
+  const info = s ? (contextInfo(s) ?? last) : null;
+  const error = s && state.context?.key === contextKey(s) ? state.context.error : null;
+  if (error) {
+    group.append(el("p", "memory-empty error", `Cannot check: ${error}`));
+  } else if (!info) {
+    group.append(el("p", "memory-empty late", "Checking…"));
+  } else if (!info.usage) {
+    const text =
+      `No finished reply counted yet. The context holds ${tokenCount(info.window)} tokens; how ` +
+      "many are used shows after the next reply.";
+    group.append(el("p", "memory-empty", text));
+  } else {
+    const { usage, window } = info;
+    const used = usage.prompt + usage.reply;
+    const share = contextShare(used / window);
+    const count = `${tokenCount(used)} of ${tokenCount(window)} tokens used`;
+    group.querySelector(".memory-group-head").append(el("span", "memory-total", share));
+    const meter = el("div", "context-meter");
+    meter.classList.toggle("nearly-full", used / window >= NEARLY_FULL);
+    meter.setAttribute("role", "meter");
+    meter.setAttribute("aria-label", "Context used");
+    meter.setAttribute("aria-valuemin", "0");
+    meter.setAttribute("aria-valuemax", String(window));
+    meter.setAttribute("aria-valuenow", String(Math.min(used, window)));
+    meter.setAttribute("aria-valuetext", `${count}, ${share}`);
+    const fill = el("div", "context-meter-fill");
+    fill.style.width = `${Math.min(100, (used / window) * 100)}%`;
+    meter.append(fill);
+    group.append(meter, el("p", "context-count", count));
+    group.append(el("p", "context-note", contextUsageNotes(s, usage, window).join(" ")));
+  }
+  const compaction =
+    "Before it is full, older messages are compacted into a summary, usually before three " +
+    "quarters are used.";
+  if (info && !error) group.append(el("p", "context-note", compaction));
+  els.contextUsage.replaceChildren(group);
+}
+
+// A reply of the call finished: its count is shown at once. While it is in sight the
+// server is asked too, for the rest, and so that an answer under way from before the
+// reply does not take its place.
+function onContextUsage(call, usage) {
+  const s = state.session;
+  if (s?.id !== call.sessionId) return;
+  const last = state.contextLast?.sessionId === s.id ? state.contextLast.info : null;
+  for (const info of [contextInfo(s), last]) if (info) info.usage = usage;
+  if (!sectionInSight("memory")) return;
+  renderContextUsage();
+  refreshContext(true);
 }
 
 // -- transcript --
@@ -2872,6 +2972,7 @@ function onCompaction(call, data) {
       // Ollama was seen to answer it from what it had already read.
       if (data.state === "done") {
         showSummary(call, data.summary, data.summary_upto);
+        if (sectionInSight("memory")) refreshContext(true);
         state.compactNote = { text: compactedText(data), error: false };
       } else {
         state.compactNote = {
@@ -2929,6 +3030,9 @@ function onAppMessage(call, data) {
       if (data.service === "llm" && state.callState === "thinking") setCallState("listening");
       // Another photo would only ask the failing model again.
       if (data.service === "llm") stopContinuous("the bot could not answer.");
+      break;
+    case "context-usage":
+      onContextUsage(call, data.usage);
       break;
     case "saved":
       showSaved(call);
@@ -6248,6 +6352,7 @@ for (const type of ["pointerup", "pointercancel"]) {
     setTimeout(() => {
       state.pressing = false;
       renderSettingsNote();
+      renderContextUsage();
       renderMemory();
       for (const editor of editors) editor.showProblems();
     });

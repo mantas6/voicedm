@@ -555,6 +555,7 @@ class SummaryFoldFrame(ControlFrame):
     context: LLMContext
     folded: list  # the leading live context messages, by identity
     summary: str
+    upto: int  # the id of the last stored message the summary covers
     done: asyncio.Event = field(default_factory=asyncio.Event)
     applied: bool = field(default=False, init=False)  # set before ``done``
     interruptible: bool = field(default=False, init=False)
@@ -596,8 +597,11 @@ class MemoryLLMService(OllamaChatLLMService):
     in order with the turns, so the next request goes there.
     """
 
-    def __init__(self, *, summary: str = "", **kwargs) -> None:
+    def __init__(self, *, summary: str = "", summary_upto: int | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
+        # The last message folded into the summary the requests send. A newer summary
+        # is stored a little before the requests switch to it.
+        self.summary_upto = summary_upto
         self._summary_part = ""
         self.set_summary(summary)
 
@@ -620,6 +624,7 @@ class MemoryLLMService(OllamaChatLLMService):
             frame.applied = apply_fold(frame)
             if frame.applied:
                 self.set_summary(frame.summary)
+                self.summary_upto = frame.upto
                 self.chat_cached = None  # the next request starts anew
                 logger.info(
                     f"{self}: switched to the new summary; {len(frame.folded)} context "
@@ -863,7 +868,9 @@ class CallMemory:
             folded=count,
             kept=len(stored) - count,
         )
-        frame = SummaryFoldFrame(context=self.context, folded=live[:prefix], summary=summary)
+        frame = SummaryFoldFrame(
+            context=self.context, folded=live[:prefix], summary=summary, upto=self.upto
+        )
         await self.llm.queue_frame(frame)
         await frame.done.wait()
         # A refused switch leaves the call's context as it was: nothing to tell.

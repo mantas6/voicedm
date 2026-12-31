@@ -235,7 +235,7 @@ def test_live_prefix_matches_raw_whitespace_and_skips_unstored_messages():
 def test_apply_fold_keeps_messages_added_since():
     a, b, c, d = ({"role": "user", "content": x} for x in "abcd")
     context = LLMContext(messages=[a, b, c])
-    frame = SummaryFoldFrame(context=context, folded=context.messages[:2], summary="S")
+    frame = SummaryFoldFrame(context=context, folded=context.messages[:2], summary="S", upto=2)
     context.add_message(d)  # a turn finished while the summary was written
     assert apply_fold(frame)
     assert context.messages == [c, d]

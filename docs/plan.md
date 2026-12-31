@@ -1096,6 +1096,37 @@ is not `pid`), which the VM test checks against the machine's own figures. Ollam
 API says nothing about the RAM of its own machine, so none is shown for a remote
 server.
 
+### How full the context is
+
+Ollama ends each reply with its token counts: `prompt_eval_count`, all the tokens the
+model read (the cached ones too), and `eval_count`, those it wrote. Their sum is what
+the page shows as used: what the reply left in the context, and what the next request
+starts from. Two things make that sum not quite the next request's: the next user
+message comes on top, and reasoning is counted as written but never sent again, so the
+page says when the model reasoned. Nothing is estimated, and nothing of a request
+changes for it.
+
+- **What counts.** Every request of a reply that ends (`OllamaChatLLMService.on_counted`);
+  in a reply that calls tools each round's, so the last one stays. Not a reply cut off
+  before the model finished it, which gets no counts from Ollama, nor an answer without
+  `prompt_eval_count`: the count before stays. Summaries, titles and photos are not the
+  conversation and are not counted.
+- **Stored** on the session as `context_usage`: `{"prompt", "reply", "reasoned", "model",
+  "server", "asked": the `num_ctx` sent, "window": what the model was loaded with,
+  "summary_upto": the last message in the summary that request sent, "at"}`. It does not
+  count as using the session, a copy of the session starts without it, and it is written
+  in the background, so no reply waits for it. The page is then told with
+  `{"type": "context-usage", "usage": {...}}`.
+- **The context it is measured against** (`window` of `/api/sessions/{id}/context`,
+  `context.window_in_effect`) is the number the requests send (during a call the call's
+  own, with Max resolved), or less where the model gets less: its own limit, or what a
+  call saw it loaded with for the same model, server and size.
+- **Compaction.** The budget that starts one is in characters of text, at a careful three
+  to a token (see Memory), so it has no fixed place on a scale of real tokens: the page
+  says "usually before three quarters are used" instead of marking one. If messages were
+  folded since the count (`summary_upto` is another one now: `compacted`), it says that
+  the next reply has less.
+
 ### Several Ollama servers
 
 `VOICEDM_OLLAMA_URL` takes one URL or several, separated by commas (repeats and
@@ -1480,7 +1511,9 @@ sessions (
   compaction    TEXT NOT NULL DEFAULT 'separate', -- how the summary is written: separate, chat
   compaction_keep INTEGER NOT NULL DEFAULT -1, -- messages a compaction keeps; -1: about half
   compaction_prompt TEXT,        -- what is asked at the end of the chat; NULL: built-in
-  name          TEXT             -- given by its model after a call, or typed; NULL: none
+  name          TEXT,            -- given by its model after a call, or typed; NULL: none
+  context_usage TEXT             -- what its last finished reply took of the context, JSON
+                                 -- (see How full the context is); NULL: no reply counted yet
 )
 
 messages (
@@ -1924,7 +1957,7 @@ are settings of each session; the budget follows each session's context size.
 | `GET` | `/api/sessions` | List sessions, each with `message_count`, `in_call` and `kept` (long enough never to be deleted for not being used; false while no session is deleted for that) |
 | `POST` | `/api/sessions` | New session (copies the current settings; body `{"copy_from": id}` optional) |
 | `GET` | `/api/sessions/{id}` | Session with settings and messages |
-| `GET` | `/api/sessions/{id}/context` | What the session's context size comes to: `{"context_size": choice (-1 for Max), "tokens": what its requests send (during a call on it, the call's own number), "limit": the model's largest context or null, "problem": why it could not be found or null}` (asks the model's server `/api/show`, loads nothing; see Max context size) |
+| `GET` | `/api/sessions/{id}/context` | What the session's context size comes to: `{"context_size": choice (-1 for Max), "tokens": what its requests send (during a call on it, the call's own number), "limit": the model's largest context or null, "problem": why it could not be found or null, "window": what they really get, "usage": the session's `context_usage` with `compacted`, or null before a reply was counted}` (asks the model's server `/api/show`, loads nothing; see Max context size and How full the context is) |
 | `GET` | `/api/memory` | Memory in use: `{"servers": [{"server": name, "models": [{"name", "size", "vram", "context", "expires_in"}], "error": null or reason}], "host": {"total", "available", "process"}}` (bytes; see "Memory in use") |
 | `POST` | `/api/models/unload` | Unload every model each Ollama server has loaded (its `/api/ps`), also those other programs loaded: `[{"server": name, "unloaded": [...], "error": null or reason}]` |
 | `PATCH` | `/api/sessions/{id}` | Change model (with its `ollama_server`), `chatterbox_server` (see Several Chatterbox servers), `context_size`, `keep_alive`, `vad_stop_ms`, `vad_level` (`normal`, `lower` or `lowest`), `stt_engine` (from the next call), `noise_filter` (a boolean; at once), `silence_timeout`, `reasoning`, voice, system prompt, `expressions`, `sound_tags`, `sound_tag_prompt` (at most 2000 characters; null, empty or the built-in text is stored as null, the built-in one), `silence_message` (the same rules), `prompt_id` (the saved prompt the text belongs to; null for none, and a deleted one is stored as null) or `name` (at most 100 characters, whitespace tidied; null or empty clears it). Sessions come with `name` and `title` (the name, else the last message), `sound_tag_prompt_effective` (the instruction in use) and `sound_tag_prompt_default`, and `silence_message_effective` and `silence_message_default`; `compaction` (`separate` or `chat`), `compaction_keep` (-1, 0, 2, 4, 6, 8, 10, 16 or 20) and `compaction_prompt` (the rules of `sound_tag_prompt`), with `compaction_prompt_effective` and `compaction_prompt_default`, and `compacting` (a compaction asked for without a call runs on it) |
@@ -2141,7 +2174,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   | Compaction | the earlier conversation's compaction (see below) |
   | Sessions | for every session: "Name sessions by themselves" |
   | Tools | for every session: "Use tools", the list of tools with a switch each, and a tool's screen (see below) |
-  | Server memory | the unload button and the memory in use |
+  | Server memory | the unload button, how full the session's context is and the memory in use |
 
   A section that mixes settings of different reach says so (Photos: "For every
   session, not only this one"; naming sessions: "For every session"; the headset
@@ -2277,6 +2310,17 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   tag instruction and the silence message do (stored on leaving it, the section or
   Settings; dimmed while the summary is written in a request of its own; Reset to
   default).
+- How full the session's context is, the first box under "Memory in use" in Server
+  memory: the share used ("23%"), a meter, "1,888 of 8,192 tokens used", and what that
+  is and as of when: "As of the last finished reply (just now): 1,830 tokens read and 58
+  written…", or "Last known, from the last finished reply" without a call. It adds when
+  the conversation was compacted since, when another model counted it, and when the
+  context had another size then. The meter (`role="meter"`, with its value in words) does
+  not move by itself, and takes the warning colour from 90%. Before a reply was counted
+  it says so, with the size of the context; "Checking…" until the first answer, and in
+  red why it could not be checked. It is read with the memory in use (below) and shown
+  anew after each reply of the call. Only the session shown has one: the counts of others
+  say nothing of the memory in use.
 - Memory in use, in Server memory under the heading "Models in memory" and the unload
   button, with a Refresh button: a box per Ollama
   server (labelled "Ollama", or "Ollama on" and the server label when there are

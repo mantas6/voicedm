@@ -241,14 +241,35 @@ async def test_the_page_is_told_what_the_context_size_comes_to():
         sid = (await client.post("/api/sessions")).json()["id"]
         # A fixed size: the number itself, with the model's limit beside it.
         context = (await client.get(f"/api/sessions/{sid}/context")).json()
-        assert context == {"context_size": 4096, "tokens": 4096, "limit": 32768, "problem": None}
+        assert context == {
+            "context_size": 4096,
+            "tokens": 4096,
+            "limit": 32768,
+            "problem": None,
+            "window": 4096,
+            "usage": None,
+        }
         await client.patch(f"/api/sessions/{sid}", json={"context_size": -1})
         context = (await client.get(f"/api/sessions/{sid}/context")).json()
-        assert context == {"context_size": -1, "tokens": 32768, "limit": 32768, "problem": None}
+        assert context == {
+            "context_size": -1,
+            "tokens": 32768,
+            "limit": 32768,
+            "problem": None,
+            "window": 32768,
+            "usage": None,
+        }
         # Another model: its own number, by itself.
         await client.patch(f"/api/sessions/{sid}", json={"model": "second-model:7b"})
         context = (await client.get(f"/api/sessions/{sid}/context")).json()
-        assert context == {"context_size": -1, "tokens": 8192, "limit": 8192, "problem": None}
+        assert context == {
+            "context_size": -1,
+            "tokens": 8192,
+            "limit": 8192,
+            "problem": None,
+            "window": 8192,
+            "usage": None,
+        }
         # The server down: the fallback, and why.
         ollama.down = True
         context = (await client.get(f"/api/sessions/{sid}/context")).json()
@@ -274,7 +295,14 @@ async def test_during_a_call_the_page_is_told_the_call_s_own_number():
             while bot.active is None:  # noqa: ASYNC110 - no event to wait on
                 await asyncio.sleep(0.01)
         context = (await client.get(f"/api/sessions/{sid}/context")).json()
-        assert context == {"context_size": -1, "tokens": 4096, "limit": 32768, "problem": None}
+        assert context == {
+            "context_size": -1,
+            "tokens": 4096,
+            "limit": 32768,
+            "problem": None,
+            "window": 4096,
+            "usage": None,
+        }
 
 
 async def test_compacting_without_a_call_sends_and_budgets_what_the_next_call_will():
