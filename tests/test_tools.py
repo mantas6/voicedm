@@ -519,7 +519,7 @@ async def test_tools_are_stored_listed_by_name_changed_and_deleted(tmp_path):
         (_, stored) = await reopened.list_tools()  # c, weather
         assert stored.headers == (("X-Api-Key", "secret-1"),)
         assert stored.parameters == tool().parameters
-        assert await reopened.app_settings() == {"name_sessions": True, "tools": True}
+        assert (await reopened.app_settings())["tools"] is True
     finally:
         reopened.close()
 

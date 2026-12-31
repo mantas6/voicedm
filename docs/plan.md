@@ -875,6 +875,65 @@ the same text. A change during a call is sent the next time the timer fires.
   with `{"type": "silence"}`; a session's title and message count leave them out.
   Only the kind marks a silence, never its text.
 
+### Random messages
+
+To make the replies less predictable, a line the owner wrote can go to the model with
+what the user says, such as `[Something unexpected happens.]` in a role-play
+(`random_messages.py`). The lines are in groups (`random_groups`), for every session
+like the tools: a name (at most 100 characters, unique whatever its case), a chance in
+whole percent from 0 to 100, one to 100 messages (at most 2000 characters each, kept
+on one line as the silence message is) and a switch of its own. At most 50 groups. A
+switch of the app as a whole (`app_settings.random_messages`, "Send random messages",
+off by default) stops them all, and `app_settings.random_placement` says where a
+message goes: `before` the user's (the default) or `after` it. They are settings of
+the page only, as the tools' own switch is; there is nothing of them in the
+environment or the NixOS module.
+
+**The draw** (`draw`, `pick`), once for a message of the user:
+
+1. Every group that is on and has a message is rolled by itself: it comes up when
+   `random() × 100 < chance`, so 0 never does and 100 always does. If none comes up,
+   nothing is sent.
+2. Of several that came up one is picked, each as likely as the others.
+3. One of its messages is picked, each as likely as the others.
+
+So with two groups at 20% a message goes with 36% of what the user says, and never
+more than one. The settings are read for each draw, so a change applies from the next
+thing the user says, also during a call. Settings that cannot be read cost only the
+random message (logged). The randomness is a `random.Random` given to `Bot`, which
+tests replace.
+
+**What draws:** a message with words of the user in it, spoken or typed, also with a
+photo's description in the same message. Not a message of the silence timer (nothing
+was said, and it is a nudge itself), a photo sent without words (the shutter or
+continuous), speech without words, a reply that goes on after such a cut, the rounds
+of a reply that uses tools, or words left over as the call ends, which get no reply.
+
+**Where it goes:** `UnheardUserAggregator` (`unheard.py`), at the one point where the
+user's message is put in the context: a `user` message of its own right before or
+right after it, both in the same request, which gets one reply. The draw is done
+first, and then both are added with nothing in between, so no request can go out with
+one of them. A message after the user's is in the context before the context frame
+goes to the LLM.
+
+**What is kept:** `TurnRecorder` stores the two in one transaction, in the order of
+the context. The random one is a `user` message with `kind` `'random'`, the text the
+model got as `content`, and the name its group had then (`random_group`). It is part
+of the conversation from then on: later turns, later calls (`build_context`) and the
+fold send it as stored, in its place, so the start of the prompt stays as Ollama has
+it cached. Neither the settings nor the groups are looked at for that, so a group
+changed, renamed or removed later changes nothing of what was sent.
+
+- A session's title, its message count, and what counts as an exchange when it is
+  named leave it out, as they do a silence.
+- The random message and the user's are never parted by a fold, which keeps or folds
+  both (`cuttable`), and the kept messages do not start between them. With "keep 0"
+  the two wait for their reply together. In a separate summary request it is a
+  `User:` line, as a silence is: the model answered it as one.
+- The page is told of it with `{"type": "random-message", "text", "group",
+  "placement"}` once it is in the context, so it shows at once; the log has only its
+  length.
+
 ### Keeping models loaded
 
 Ollama unloads a model five minutes after its last request by default, and the cache
@@ -1368,6 +1427,8 @@ reply's.
   (above), and the model answers it with the call and its "interrupted" result in
   view.
 - Continuous photos wait for the end of a reply, so none is taken while a tool runs.
+- A random message goes with what the user said, once; the rounds of the reply draw no
+  other.
 - Speech without words (a cough) cuts the reply off as speech does; a reply that was
   cut while its tool ran then goes on from the result, which says it was interrupted.
 - Taking a call over, or hanging up, ends the reply as an interruption: the call is
@@ -1431,11 +1492,14 @@ messages (
   interrupted INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL,
   kind        TEXT,              -- 'silence': stood for the user saying nothing;
+                                 -- 'random': went with the user's message (see Random
+                                 -- messages);
                                  -- 'photo': holds a photo's description; else NULL
   context_text TEXT,             -- what the call's context held, if not content; else NULL
   tool_calls  TEXT,              -- a reply's tool calls, JSON as Ollama sent them; else NULL
-  tool        TEXT               -- a 'tool' message's details, JSON: name, id, arguments,
+  tool        TEXT,              -- a 'tool' message's details, JSON: name, id, arguments,
                                  -- outcome, status, ms (see Tools); else NULL
+  random_group TEXT              -- a random message's group, as it was called; else NULL
 )
 
 photo_settings (                 -- the photo model, for every session; one row
@@ -1455,7 +1519,19 @@ photo_settings (                 -- the photo model, for every session; one row
 app_settings (                   -- settings of the app as a whole, set in the page; one row
   id     INTEGER PRIMARY KEY CHECK (id = 1),
   name_sessions INTEGER NOT NULL DEFAULT 1, -- whether the model names sessions after a call
-  tools  INTEGER NOT NULL DEFAULT 1 -- whether the tools that are on are used at all
+  tools  INTEGER NOT NULL DEFAULT 1, -- whether the tools that are on are used at all
+  random_messages INTEGER NOT NULL DEFAULT 0, -- whether random messages are sent at all
+  random_placement TEXT NOT NULL DEFAULT 'before' -- 'before' or 'after' the user's message
+)
+
+random_groups (                  -- groups of random messages; for every session
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  chance     INTEGER NOT NULL,   -- percent, 0 to 100
+  messages   TEXT NOT NULL,      -- JSON: ["...", ...]
+  enabled    INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 )
 
 tools (                          -- tools the chat model can call (see Tools); for every session
@@ -1533,8 +1609,8 @@ prompts (                        -- saved system prompts, never pruned
   on is never deleted. Neither is a long session: one with at least
   `VOICEDM_SESSION_KEEP_MESSAGES` messages (default 100; 0 turns this off, so that
   every unused session goes), however old it is. Its messages are counted as the
-  session list counts them: the stored user and assistant messages, silences left
-  out. The query that picks the sessions to delete counts them; nothing is loaded.
+  session list counts them: the stored user and assistant messages, silences and
+  random messages left out. The query that picks the sessions to delete counts them; nothing is loaded.
   The count is logged when any went.
 - Saved prompts are a library of named system prompts that outlives the sessions. A
   session keeps its own copy of the prompt text: picking a saved prompt copies its
@@ -1677,7 +1753,8 @@ prompt, so the prompt layout is designed to keep that start stable:
 - **How many stay** (the session's `compaction_keep`, "Messages that stay word for
   word" in Settings): `-1` (automatic, the default) folds about the older half: the
   cut closest to half of the recent text that makes the recent window start with a
-  user message; only if there is none may it start with a reply. The newest message
+  user message; only if there is none may it start with a reply. A random message and
+  the message it went with stay together, on either side of the cut. The newest message
   always stays. A number N (0, 2, 4, 6, 8, 10, 16 or 20) folds all but the newest N
   messages, keeping one or more extra so that the kept ones start with a user message
   where they can. N = 0 folds everything up to the last reply; a user message after
@@ -1779,7 +1856,8 @@ asked for so that it costs the chat nothing of its prompt cache:
   message), so the title request sends the replies' value even though a title needs
   no reasoning. Reasoning the model writes is dropped from the answer.
 - **Skipped** (logged, tried again after a later call) when the session has a name,
-  when it has fewer than two user messages and two replies (silences left out; a first
+  when it has fewer than two user messages and two replies (silences and random
+  messages left out; a first
   exchange is often only a greeting), when the model is no longer loaded or is loaded
   with another context size than the call had (`/api/ps`; asking would load it just
   for a title), and when the chat, the instruction and 48 tokens for the title do not
@@ -1857,13 +1935,17 @@ are settings of each session; the budget follows each session's context size.
 | `POST` | `/api/sessions/{id}/compact` | Compact now (see Memory): during a call 202 `{"state": "started"}`, and the call tells how it goes; without one 200 `{"state": "done", "summary", "summary_upto", "folded", "kept"}` once stored; 409 with a plain-words `detail` for too little to compact, one running already, the call still starting, or a call that started meanwhile; 502 when the model failed |
 | `POST` | `/api/sessions/{id}/messages` | A message typed during a call: `{"text": ...}` goes to the call running on the session as the user's turn (see Typed messages); 204, 409 if no call runs on it, 422 for text that is empty after trimming or over 2000 characters |
 | `POST` | `/api/sessions/{id}/photos` | A photo sent during a call (the body: a JPEG or PNG, at most 10 MB): the photo model describes it and the call takes the description as the user's turn (see Photos); `{"description": ...}`, 409 if no call runs on it or no photo model is chosen, 413, 415, 502 when it could not be described. `?continuous=true`: taken by itself in continuous mode, and wrapped as the camera's view now (see Continuous photos) |
-| `GET` | `/api/app-settings` | Settings of the app as a whole: `{"name_sessions": true or false, "tools": true or false}` |
-| `PATCH` | `/api/app-settings` | Change them: `name_sessions` and `tools` (booleans, else 422); turning `name_sessions` off stops a title being written |
+| `GET` | `/api/app-settings` | Settings of the app as a whole: `{"name_sessions": true or false, "tools": true or false, "random_messages": true or false, "random_placement": "before" or "after"}` |
+| `PATCH` | `/api/app-settings` | Change them: `name_sessions`, `tools` and `random_messages` (booleans, else 422) and `random_placement` (`before` or `after`, else 422); turning `name_sessions` off stops a title being written |
 | `GET` | `/api/tools` | The tools, by name: `[{"id", "name", "description", "method", "url", "parameters": [{"name", "type", "description", "required"}], "headers": [{"name", "set"}], "enabled"}]`; a header's value is never given (see Tools) |
 | `POST` | `/api/tools` | Add a tool: those fields, `headers` as `[{"name", "value"}]`; 201 with the tool, 422 with a plain-words `detail` for one that cannot be saved, 409 for a name in use or 50 tools already |
 | `PATCH` | `/api/tools/{id}` | Change some of its fields; in `headers`, a header without a value (or a blank one) keeps the stored value, and one left out is removed. 422, 409 as above, 404 |
 | `DELETE` | `/api/tools/{id}` | Remove a tool (204) |
 | `POST` | `/api/tools/try` | Try a tool as it stands in the page, saved or not: `{"tool": {...}, "id": optional, "arguments": {...}}`; with `id`, blank header values are the saved ones. The server makes the real request and answers `{"outcome", "status", "ms", "result", "cut", "method", "url"}`: `result` is the text the model would get, `outcome` one of `ok`, `error`, `failed`, `refused`, `not-run` |
+| `GET` | `/api/random-groups` | The groups of random messages, by name: `[{"id", "name", "chance", "messages": ["..."], "enabled"}]` (see Random messages) |
+| `POST` | `/api/random-groups` | Add a group: `name`, `chance` (a whole number from 0 to 100), `messages` (at least one that is not blank; blank ones are dropped) and `enabled` (true if left out); 201 with the group, 422 with a plain-words `detail` for one that cannot be saved, 409 for a name in use or 50 groups already |
+| `PATCH` | `/api/random-groups/{id}` | Change some of its fields; 422, 409 as above, 404 |
+| `DELETE` | `/api/random-groups/{id}` | Remove a group (204); messages already sent stay |
 | `GET` | `/api/photo-settings` | `{"model", "server", "prompt", "prompt_effective", "prompt_default", "keep_alive", "keep_alives", "reasoning", "wording", "wording_effective", "wording_default", "camera_wording", "camera_wording_effective", "camera_wording_default", "max_bytes"}` (model and server null for none, prompt and wordings null for the built-in one; `keep_alives` the times that can be chosen) |
 | `PATCH` | `/api/photo-settings` | Choose the photo model (`model` with its `server`; a model without `vision` is refused with 422, as is an unknown server or model; `model: null` for none), the `prompt` (at most 2000 characters; null, empty or the built-in text is stored as null), `keep_alive` (one of 0, 300, 1800, 7200, 28800 and -1, else 422), `reasoning` (`default`, `on` or `off`, else 422), and `wording` and `camera_wording` (each with `{description}` exactly once, else 422 with the reason; at most 2000 characters; null, empty or the built-in text is stored as null). A refused field leaves all of the change unsaved |
 | `POST` | `/api/offer` | WebRTC offer/answer for a call on a session (`session_id` in the body) |
@@ -1923,11 +2005,13 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   itself does not arrive, the page says so and offers a reload.
 - Later loading: a session opened from the list (or a new one) that takes longer than
   0.3 seconds shows "Loading…" as the state, and the last conversation stays until it
-  is there. In Settings, the saved prompts, the voices and the tools say that they are
+  is there. In Settings, the saved prompts, the voices, the tools and the
+  groups of random messages say that they are
   loading, or why they could not be, instead of looking empty, and "Name sessions by
-  themselves" cannot be switched before its setting is known.
+  themselves" and "Send random messages" cannot be switched before their setting is
+  known.
 - Session list, new session. The session's title (its name, else its last message,
-  silences left out) shows in the top bar, "Untitled session" while it has neither.
+  silences and random messages left out) shows in the top bar, "Untitled session" while it has neither.
   During a call the server sends `{"type": "saved"}` after storing each message, and the
   page reloads the session list and the title from it.
   Each entry in the list says how many messages it has and when it was last used,
@@ -2006,6 +2090,23 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   are used): it shows how it went ("Answered · HTTP 200 · 0.21 s", in green, or the
   outcome in red), the method and URL asked, and what the model would get (JSON
   indented, to be read), kept whole in a box that scrolls when long, with a line when it was cut short.
+- The Random messages section of Settings (see Random messages; for every session, and
+  read again each time Settings opens) is built as the Tools section is, with the same
+  code (`sectionEditor`, `listRow`): "Send random messages", a switch for all of them;
+  "Where it goes" (right before what you say, or right after), also at once; a row per
+  group with its name, its first message, its chance and number of messages ("10% · 3
+  messages") and its own switch; and "Add a group". A row opens the group's screen:
+  the name, the chance, a field per message (Remove on each, "Add a message"), the
+  group's switch and "Remove this group". Everything said of a tool's screen above
+  goes for it: the problem under its field (a name, a chance from 0 to 100, at least
+  one message, nothing left blank), Save in sight with "Changes not saved" above it,
+  Enter and Ctrl+Enter (Enter in a message is a line break, sent as a space), and no
+  way out that drops changes without asking. Saving says whether the group can come up
+  now (the group or the whole feature may be off, or its chance 0).
+- A random message in the transcript: on the user's side, as it went to the model as
+  theirs, but quiet, with a dashed outline and "Random message · Surprises" above it.
+  It shows as soon as the server tells of it, right before or after the bubble with
+  the user's words, and at the same place after a reload.
 - A tool call in the transcript: a small item on the bot's side between the bot's
   words before the call and after it (the bubble is split there), with a wrench, the
   tool's name and how it went ("Asking…", pulsing, while it runs; "Answered", "No
@@ -2036,6 +2137,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   | Voice | the voice, "voice actions as sounds", "ask the model for sound tags" with its instruction in a text field under it |
   | Listening | speech recognition, noise suppression (shown off and not to be ticked where the server has no RNNoise), the pause that ends what you said, the voices it listens to (the speech detection level, with a hint for the level picked), "Automatic microphone level" (of the browser: see Automatic microphone level), "Headset button mutes the microphone" (a setting of the browser, not the session: see Headset button) |
   | Silence | "When you say nothing", and under it "Said to the model for you", the message a silence sends |
+  | Random messages | for every session: "Send random messages", where one goes, the list of groups with a switch each, and a group's screen (see above) |
   | Compaction | the earlier conversation's compaction (see below) |
   | Sessions | for every session: "Name sessions by themselves" |
   | Tools | for every session: "Use tools", the list of tools with a switch each, and a tool's screen (see below) |
@@ -2058,7 +2160,7 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   so it takes the name's colour in every state and theme, and hidden from screen
   readers (`aria-hidden`, not focusable), so the names are unchanged. Prompt a page
   of text, Model a chip, Photos a picture, Voice a speaker, Listening a microphone,
-  Silence an hourglass, Compaction arrows pressing inwards, Sessions two speech
+  Silence an hourglass, Random messages a die, Compaction arrows pressing inwards, Sessions two speech
   bubbles, Tools a wrench, Server memory a server rack.
 
   On a phone (720 px or narrower) Settings opens on the list of sections, the
@@ -2070,8 +2172,9 @@ can switch to Pipecat's JS client SDK vendored as ES modules.
   only" for a detection level other than normal and "· noise filter" when noise
   suppression is on), "Off" or "After 30 seconds" for
   the silence timer, how the summary is written ("Compacting…" while one runs),
-  whether sessions are named by themselves, and how many tools are on ("2 on",
-  "None on", "None", "Off", or "Off on this server"); nothing for Server memory, whose figures are read only while it is shown. A row
+  whether sessions are named by themselves, and how many tools and groups of random
+  messages are on ("2 on", "None on", "None", "Off", or, for the tools, "Off on this
+  server"); nothing for Server memory, whose figures are read only while it is shown. A row
   opens its section in the whole sheet, with Back at the top left and the section's
   name as the heading, the focus on that heading; Back, and Escape, go back to the
   list with the focus on the section's row, and from the list Escape closes Settings.
@@ -2553,7 +2656,7 @@ Environment variables, set by the NixOS module:
 | `VOICEDM_SUMMARY_TIMEOUT` | `300` | Seconds for one summarisation request |
 | `VOICEDM_TITLE_PROMPT` | built in | What the model is asked, at the end of the chat, for a session's name |
 | `VOICEDM_SESSION_MAX_AGE_DAYS` | `14` | Sessions not used for this many days are deleted; `0` keeps them all |
-| `VOICEDM_SESSION_KEEP_MESSAGES` | `100` | Sessions with at least this many messages (silences not counted) are never deleted for their age; `0` lets them go too |
+| `VOICEDM_SESSION_KEEP_MESSAGES` | `100` | Sessions with at least this many messages (silences and random messages not counted) are never deleted for their age; `0` lets them go too |
 | `VOICEDM_TOOLS` | `on` | `off` turns tools off for the whole server: no Tools section, no `/api/tools`, no tool sent to a model (see Tools for what `on` lets the page do) |
 | `VOICEDM_LOG_LEVEL` | `INFO` | Log level; `DEBUG` adds Pipecat's per-frame detail, including conversation text |
 
@@ -2581,6 +2684,7 @@ src/voicedm/
   expressions.py           actions such as *laughs* to Chatterbox sound tags
   sound_tags.py            the instruction asking for sound tags, and their cleaning
   silence.py               the silence timer and the message it sends
+  random_messages.py       random messages: the groups, their checking and the draw
   photos.py                photos sent in a call: described by a model that can see
   tools.py                 tools the model can call: checking, the request, the answer
   storage.py               SQLite access and migrations
@@ -2712,6 +2816,8 @@ service to a faster host; only the URLs change.
 - **Pipeline:** a Pipecat pipeline test with fake STT/LLM/TTS services to check turn
   persistence and interruption handling, by speech, by typed messages and by photos'
   descriptions, and speech without words (asks nothing, lets a cut-off reply go on, waits for late words).
+  Random messages with the randomness given: what draws one, where it goes, what is
+  stored, and that later requests start with the earlier ones byte for byte.
 - **End to end (manual, recorded in the PR):** a call from a desktop browser and from a
   phone; time from end of speech to first audio, from the metrics log; barge-in;
   changing voice and model mid-call; a cold start of both upstreams.

@@ -251,6 +251,18 @@ SECTIONS = {
         "headset-mute",
     ],
     "silence": ["silence-timeout", "silence-message", "reset-silence-message"],
+    "random": [
+        "random-on",
+        "random-placement",
+        "add-group",
+        "group-back",
+        "group-name",
+        "group-chance",
+        "add-message",
+        "group-enabled",
+        "remove-group",
+        "save-group",
+    ],
     "compaction": [
         "compact-now",
         "compaction",
@@ -964,6 +976,12 @@ def tools_panel() -> str:
     return page.split('<div id="panel-tools"', 1)[1].split('<div id="panel-memory"', 1)[0]
 
 
+def editor_method(script: str, name: str) -> str:
+    """One of the methods that the screens to edit a tool and a group share."""
+    editor = function_body(script, "sectionEditor")
+    return re.split(rf"\n    (?:async )?{name}\(", editor)[1].split("\n    },\n", 1)[0]
+
+
 def page_script() -> str:
     with client() as c:
         return c.get("/app.js").text
@@ -994,11 +1012,13 @@ def test_the_tools_section_has_one_switch_for_all_a_list_and_a_screen_to_edit_on
 
 def test_each_tool_in_the_list_opens_its_screen_and_switches_at_once():
     script = page_script()
-    row = function_body(script, "toolRow")
-    assert 'el("button", "tool-open")' in row and "editTool(tool.id)" in row
+    assert "return listRow(toolEditor, tool, {" in function_body(script, "toolRow")
+    assert "onSwitch: switchTool," in function_body(script, "toolRow")
+    row = function_body(script, "listRow")
+    assert 'el("button", "tool-open")' in row and "editor.open(item.id)" in row
     assert 'toggle.setAttribute("role", "switch")' in row
-    assert 'toggle.setAttribute("aria-label", `Use ${tool.name}`)' in row
-    assert "switchTool(tool, toggle.checked)" in row
+    assert 'toggle.setAttribute("aria-label", `Use ${item.name}`)' in row
+    assert "onSwitch(item, toggle.checked)" in row
     switch = function_body(script, "switchTool")
     assert 'api("PATCH", `/api/tools/${tool.id}`, { enabled: on })' in switch
     assert 'api("PATCH", "/api/app-settings", { tools: on })' in function_body(script, "setToolsOn")
@@ -1012,57 +1032,64 @@ def test_each_tool_in_the_list_opens_its_screen_and_switches_at_once():
     assert 'model.capabilities.includes("tools")' in note and "cannot use tools" in note
 
 
-def test_a_tool_s_screen_never_loses_changes_silently():
+def test_a_screen_to_edit_a_tool_or_a_group_never_loses_changes_silently():
     script = page_script()
-    question = function_body(script, "mayDropToolChanges")
-    assert "if (!toolChanged()) return true;" in question and "confirmAction(" in question
+    # One implementation for both.
+    for name in ("toolEditor", "groupEditor"):
+        assert f"const {name} = sectionEditor({{" in script
+    editor = function_body(script, "sectionEditor")
+    question = editor_method(script, "mayDrop")
+    assert "if (!editor.changed()) return true;" in question and "confirmAction(" in question
     assert '"Discard changes"' in question and '"Keep editing"' in question
-    assert "await mayDropToolChanges()" in function_body(script, "leaveToolEditor")
+    assert "await editor.mayDrop()" in editor_method(script, "leave")
     # Back, and Escape in Settings, both go through it; leaving the page asks too.
-    assert 'els.toolBack.addEventListener("click", leaveToolEditor);' in script
+    assert 'back.addEventListener("click", editor.leave);' in editor
     cancel = script.split('els.settings.addEventListener("cancel"', 1)[1].split("\n});", 1)[0]
-    assert 'toolEditorShown() && sectionInSight("tools")' in cancel
-    assert "leaveToolEditor();" in cancel
-    assert "if (toolChanged()) event.preventDefault();" in script
+    assert "editorShown() && sectionInSight(state.settingsSection)" in cancel
+    assert "editorShown().leave();" in cancel
+    assert "if (editorChanged()) event.preventDefault();" in script
     # Settings closes in one place, which asks first: for Done, a tap beside it, and
     # Escape from another section, where the changes are out of sight.
     close = function_body(script, "closeSettings")
-    assert close.index("await mayDropToolChanges()") < close.index("els.settings.close();")
-    assert 'openSettingsAt("tools")' in close
+    assert close.index("await editor.mayDrop()") < close.index("els.settings.close();")
+    assert "openSettingsAt(editor.section)" in close
     assert script.count("els.settings.close()") == 1
     assert 'els.closeSettings.addEventListener("click", closeSettings);' in script
     assert "if (pressedOutside && event.target === els.settings) closeSettings();" in script
     assert (
-        "} else if (toolChanged()) {\n    event.preventDefault();\n    closeSettings();" in cancel
+        "} else if (editorChanged()) {\n    event.preventDefault();\n    closeSettings();" in cancel
     )
     # Closed by the browser all the same, it asks after.
     assert 'els.settings.addEventListener("close", settingsClosed);' in script
-    assert "if (toolChanged()) await closeSettings();" in function_body(script, "settingsClosed")
+    assert "if (editorChanged()) await closeSettings();" in function_body(script, "settingsClosed")
     # What is typed while a save is on its way keeps the screen open.
-    save = function_body(script, "saveTool")
-    assert save.index("edit.saved = JSON.stringify(fields);") < save.index("if (toolChanged()) {")
+    save = editor_method(script, "store")
+    assert save.index("edit.saved = JSON.stringify(sent);") < save.index("if (editor.changed()) {")
     # Another section shown keeps the screen as it was typed.
-    assert "toolEdit" not in function_body(script, "openSettings")
-    assert "toolEdit" not in function_body(script, "leaveSection")
+    for name in ("openSettings", "leaveSection"):
+        assert not re.search(r"[eE]ditor\.(close|edit)\b", function_body(script, name))
     # One Back at a time on a phone.
-    assert "els.settingsBack.hidden = !inSection || toolEditorShown();" in function_body(
+    assert "els.settingsBack.hidden = !inSection || editorShown() !== undefined;" in function_body(
         script, "renderSettingsLayout"
     )
     # Removing asks first.
-    remove = function_body(script, "removeTool")
-    assert "await confirmAction(" in remove and 'api("DELETE", `/api/tools/${edit.id}`)' in remove
+    remove = editor_method(script, "drop")
+    assert "await confirmAction(" in remove and 'api("DELETE", `${path}/${edit.id}`)' in remove
 
 
 def test_save_stays_in_sight_and_says_whether_there_is_something_to_save():
     with client() as c:
         page, style, script = c.get("/").text, c.get("/style.css").text, c.get("/app.js").text
     # Save alone in the bar, with its note: Remove is not beside it.
-    bar = page.split('<div class="tool-bar">', 1)[1].split("</div>", 1)[0]
-    assert re.findall(r'id="([\w-]+)"', bar) == ["tool-note", "save-tool"]
-    assert 'type="submit" class="button call"' in bar
+    bars = [bar.split("</div>", 1)[0] for bar in page.split('<div class="tool-bar">')[1:]]
+    assert [re.findall(r'id="([\w-]+)"', bar) for bar in bars] == [
+        ["group-note", "save-group"],
+        ["tool-note", "save-tool"],
+    ]
+    assert all('type="submit" class="button call"' in bar for bar in bars)
     assert "position: sticky;" in style.split("\n.tool-bar {", 1)[1].split("}", 1)[0]
-    assert '"Changes not saved"' in function_body(script, "renderToolNote")
-    assert 'for (const type of ["input", "change", "click"]) {\n  els.toolEditor' in script
+    assert '"Changes not saved"' in editor_method(script, "showNote")
+    assert 'for (const type of ["input", "change", "click"]) form.addEventListener(' in script
     # Saved, it says whether the model can use the tool now.
     saved = function_body(script, "savedToolText")
     assert "if (!tool.enabled)" in saved and "if (state.toolsOn === false)" in saved
@@ -1083,12 +1110,86 @@ def test_a_tool_s_problems_show_at_their_fields():
     assert f"/^{tools.NAME.pattern}$/" in problems
     assert f"/^{tools.HEADER_NAME.pattern}$/" in problems
     # Save goes to the first of them instead of asking the server.
-    save = function_body(script, "saveTool")
+    save = editor_method(script, "store")
     assert save.index("wrong.focus();") < save.index("await api(")
     # A line that comes in while a press is held would move what is pressed.
-    assert "if (!edit || state.pressing) return;" in function_body(script, "renderToolProblems")
+    assert "if (!edit || state.pressing) return;" in editor_method(script, "showProblems")
     # A parameter named in the URL can be added from there.
-    assert "addParameters(missing)" in function_body(script, "renderToolProblems")
+    assert "addParameters(missing)" in problems
+
+
+# -- Random messages: a switch for all, where one goes, a list of groups with a switch
+# each, a screen to edit one, and a random message in the transcript (the drawing and
+# the requests themselves: test_random_messages.py)
+
+
+def test_the_random_messages_section_has_one_switch_the_placement_and_the_groups():
+    with client() as c:
+        page = c.get("/").text
+    panel = page.split('<div id="panel-random"', 1)[1].split('<div id="panel-compaction"', 1)[0]
+    elements = page_elements()
+    switch = elements["random-on"]["attrs"]
+    # Off, and not to be pressed, until the server has said.
+    assert switch["type"] == "checkbox" and switch["role"] == "switch" and "disabled" in switch
+    options = panel.split('id="random-placement"', 1)[1].split("</select>", 1)[0]
+    assert re.findall(r'<option value="(\w+)"', options) == ["before", "after"]
+    assert "hidden" in elements["group-editor"]["attrs"]
+    assert "hidden" not in elements["random-list-view"]["attrs"]
+    assert panel.index('id="group-list"') < panel.index('id="add-group"')
+    assert elements["group-back"]["attrs"]["aria-label"] == "Back to the groups"
+    assert re.search(r'<p id="groups-loading" class="[^"]*">Loading the groups…</p>', page)
+    script = page_script()
+    assert "loadGroups();" in function_body(script, "openSettings")
+    shown = function_body(script, "renderGroups")
+    assert "els.groupsLoading.hidden" in shown and "state.groupsError" in shown
+    # Both settings apply at once, as does each group's switch.
+    settings = '"PATCH", "/api/app-settings", '
+    assert f"api({settings}{{ random_messages: on }})" in function_body(script, "setRandomOn")
+    placed = function_body(script, "setRandomPlacement")
+    assert f"api({settings}{{ random_placement: placement }})" in placed
+    switched = function_body(script, "switchGroup")
+    assert 'api("PATCH", `/api/random-groups/${group.id}`, { enabled: on })' in switched
+    line = function_body(script, "randomStateLine")
+    for words in ('"Off"', '"None"', "`${on} on`"):
+        assert words in line
+    assert "lines.random = randomStateLine();" in function_body(script, "renderSectionStates")
+
+
+def test_a_group_s_problems_show_at_their_fields():
+    elements = page_elements()
+    for field in ("group-name", "group-chance"):
+        slot = elements[field]["attrs"]["data-problem"]
+        assert slot in elements and slot in elements[field]["attrs"]["aria-describedby"].split()
+    script = page_script()
+    assert "problemSlot(input)" in function_body(script, "groupMessageRow")
+    problems = function_body(script, "groupProblems")
+    for words in (
+        "A name is needed.",
+        "A whole number from 0 to 100.",
+        "A group needs at least one message.",
+        "Write the message, or remove it.",
+    ):
+        assert words in problems
+    # Saved, it says whether the group can come up now.
+    saved = function_body(script, "savedGroupText")
+    for reason in (
+        "if (!group.enabled)",
+        "if (group.chance === 0)",
+        "if (state.randomOn === false)",
+    ):
+        assert reason in saved
+
+
+def test_a_random_message_in_the_transcript_is_told_from_what_was_said():
+    script = page_script()
+    shown = function_body(script, "renderTranscript")
+    assert 'm.kind === "random"' in shown and "randomNode(m.content, m.random_group)" in shown
+    assert 'el("li", "random")' in function_body(script, "randomNode")
+    assert '"Random message"' in function_body(script, "randomNode")
+    # In a call it comes with its own message from the server.
+    assert 'case "random-message":\n      addRandomMessage(data);' in script
+    with client() as c:
+        assert "\n.random {" in c.get("/style.css").text
 
 
 def test_a_header_s_value_is_typed_hidden_and_never_shown_again():

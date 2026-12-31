@@ -33,7 +33,7 @@ def test_fresh_database_gets_the_schema(tmp_path):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     assert columns == {
         "id", "session_id", "role", "content", "model", "interrupted", "kind", "created_at",
-        "context_text", "tool_calls", "tool",
+        "context_text", "tool_calls", "tool", "random_group",
     }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
     assert columns == {"id", "name", "text", "created_at", "updated_at"}
@@ -45,7 +45,11 @@ def test_fresh_database_gets_the_schema(tmp_path):
     assert conn.execute("SELECT * FROM photo_settings").fetchall() == [
         (1, None, None, None, 300, "off", None, None)
     ]
-    assert conn.execute("SELECT * FROM app_settings").fetchall() == [(1, 1, 1)]
+    assert conn.execute("SELECT * FROM app_settings").fetchall() == [(1, 1, 1, 0, "before")]
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(random_groups)")}
+    assert columns == {
+        "id", "name", "chance", "messages", "enabled", "created_at", "updated_at",
+    }  # fmt: skip
     columns = {row[1] for row in conn.execute("PRAGMA table_info(tools)")}
     assert columns == {
         "id", "name", "description", "method", "url", "parameters", "headers", "enabled",

@@ -56,7 +56,7 @@ from voicedm.memory import (
     message_size,
 )
 from voicedm.ollama_llm import REASONING_TAGS
-from voicedm.storage import SILENCE, auto_title
+from voicedm.storage import UNSAID_KINDS, auto_title
 from voicedm.tools import definitions_text
 
 if TYPE_CHECKING:
@@ -172,7 +172,7 @@ async def chat_end(session_id: int, llm: MemoryLLMService, context: LLMContext) 
 
 def enough_to_name(messages: list[dict]) -> bool:
     """Whether a session with these stored messages has enough in it to name."""
-    spoken = [m for m in messages if m["kind"] != SILENCE and m["content"].strip()]
+    spoken = [m for m in messages if m["kind"] not in UNSAID_KINDS and m["content"].strip()]
     users = sum(m["role"] == "user" for m in spoken)
     replies = sum(m["role"] == "assistant" for m in spoken)
     return min(users, replies) >= MIN_USER_MESSAGES

@@ -1,4 +1,5 @@
-"""SQLite storage for sessions, their messages, saved system prompts and tools.
+"""SQLite storage for sessions, their messages, saved system prompts, tools and random
+messages.
 
 One connection, used from worker threads via ``asyncio.to_thread`` so queries never
 block the event loop; a lock serialises access to it. Schema changes are numbered
@@ -29,6 +30,7 @@ from voicedm.config import (
     DEFAULT_VAD_STOP_MS,
 )
 from voicedm.photos import shown
+from voicedm.random_messages import Group
 from voicedm.tools import Parameter, Tool
 
 T = TypeVar("T")
@@ -272,6 +274,24 @@ MIGRATIONS: list[str] = [
     ALTER TABLE messages ADD COLUMN tool_calls TEXT;
     ALTER TABLE messages ADD COLUMN tool TEXT;
     """,
+    # Random messages (see ``random_messages``), the same for every session: groups of
+    # lines (``messages``, a JSON list), each with a chance in percent; whether the
+    # feature is on (off, as before) and where the message goes; and on a message that
+    # was one, the name its group had then.
+    """
+    CREATE TABLE random_groups (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        chance     INTEGER NOT NULL,
+        messages   TEXT NOT NULL DEFAULT '[]',
+        enabled    INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    ALTER TABLE app_settings ADD COLUMN random_messages INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE app_settings ADD COLUMN random_placement TEXT NOT NULL DEFAULT 'before';
+    ALTER TABLE messages ADD COLUMN random_group TEXT;
+    """,
 ]
 
 SESSION_FIELDS = (
@@ -300,11 +320,15 @@ SESSION_FIELDS = (
 )
 
 # The kinds a message can have besides plain speech or reply (``kind`` null): a user
-# message that told the model the user said nothing (see ``silence``), and one that
-# holds the description of a photo the user sent (see ``photos``).
+# message that told the model the user said nothing (see ``silence``), one that holds
+# the description of a photo the user sent (see ``photos``), and a line the owner wrote
+# in advance that went with a message of the user (see ``random_messages``).
 SILENCE = "silence"
 PHOTO = "photo"
-MESSAGE_KINDS = (SILENCE, PHOTO)
+RANDOM = "random"
+MESSAGE_KINDS = (SILENCE, PHOTO, RANDOM)
+# Those that are not something said: the server put them in by itself.
+UNSAID_KINDS = (SILENCE, RANDOM)
 
 # The columns of ``photo_settings``.
 PHOTO_SETTINGS = (
@@ -317,17 +341,19 @@ PHOTO_SETTINGS = (
     "camera_wording",
 )
 
-# The columns of ``app_settings``, all of them on/off: whether the model names
-# sessions, and whether tools are used at all.
-APP_SETTINGS = ("name_sessions", "tools")
+# The columns of ``app_settings``. On/off: whether the model names sessions, and
+# whether tools and random messages are used at all; and where a random message goes
+# (one of ``random_messages.PLACEMENTS``).
+APP_SWITCHES = ("name_sessions", "tools", "random_messages")
+APP_SETTINGS = (*APP_SWITCHES, "random_placement")
 
 # A session's columns (``s``) with its last message, from which its title is made.
-# Worked out on each read rather than stored, so it never goes stale. A silence is
-# not something said, so it is neither a title nor counted as a message; nor is a
-# tool's result, or a reply that only called tools.
+# Worked out on each read rather than stored, so it never goes stale. A silence or a
+# random message is not something said, so it is neither a title nor counted as a
+# message; nor is a tool's result, or a reply that only called tools.
 SPOKEN = (
-    f"m.session_id = s.id AND m.kind IS NOT '{SILENCE}' AND m.role IN ('user', 'assistant')"
-    " AND m.content <> ''"
+    f"m.session_id = s.id AND ifnull(m.kind, '') NOT IN {UNSAID_KINDS}"
+    " AND m.role IN ('user', 'assistant') AND m.content <> ''"
 )
 SESSION_COLUMNS = (
     f"s.*, (SELECT m.content FROM messages m WHERE {SPOKEN}"
@@ -354,6 +380,33 @@ class ToolNameTaken(Exception):
     def __init__(self, name: str) -> None:
         super().__init__(f"a tool is already called {name!r}")
         self.name = name
+
+
+class GroupNameTaken(Exception):
+    """Another group of random messages already has this name (in any letter case)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"a group is already called {name!r}")
+        self.name = name
+
+
+def group_from(row: sqlite3.Row) -> Group:
+    return Group(
+        id=row["id"],
+        name=row["name"],
+        chance=row["chance"],
+        messages=tuple(json.loads(row["messages"])),
+        enabled=bool(row["enabled"]),
+    )
+
+
+def group_columns(group: Group) -> dict[str, Any]:
+    return {
+        "name": group.name,
+        "chance": group.chance,
+        "messages": json.dumps(list(group.messages), ensure_ascii=False),
+        "enabled": int(group.enabled),
+    }
 
 
 def tool_from(row: sqlite3.Row) -> Tool:
@@ -675,7 +728,7 @@ class Storage:
     async def unused_sessions(self, since: datetime, keep_messages: int = 0) -> list[int]:
         """The ids of the sessions last used before ``since``, leaving out those with at
         least ``keep_messages`` messages (counted as the session list counts them,
-        silences left out); 0 leaves none out."""
+        silences and random messages left out); 0 leaves none out."""
 
         def unused() -> list[int]:
             rows = self._conn.execute(
@@ -711,7 +764,8 @@ class Storage:
         cursor = self._conn.execute(
             "INSERT INTO messages"
             " (session_id, role, content, model, interrupted, kind, created_at,"
-            " context_text, tool_calls, tool) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " context_text, tool_calls, tool, random_group)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 session_id,
                 role,
@@ -723,6 +777,7 @@ class Storage:
                 other_text(message.get("context_text"), content),
                 as_json(message.get("tool_calls")),
                 as_json(message.get("tool")),
+                message.get("random_group"),
             ),
         )
         return cursor.lastrowid
@@ -807,7 +862,8 @@ class Storage:
         context_text: str | None = None,
     ) -> dict:
         """Append a message and mark the session as used; it is now the session's
-        title, unless it is a silence (``kind``, one of ``MESSAGE_KINDS``).
+        title, unless it is a silence or a random message (``kind``, one of
+        ``MESSAGE_KINDS``).
         ``context_text`` is the text the call's context holds for it, if not
         ``content``."""
         return await self._run(
@@ -819,11 +875,13 @@ class Storage:
     ) -> list[dict]:
         """Append several messages in one transaction, as ``add_message`` takes them
         (``role``, ``content``, and ``model``, ``interrupted``, ``kind``,
-        ``context_text``, ``tool_calls`` and ``tool`` where they apply), after
+        ``context_text``, ``tool_calls``, ``tool`` and ``random_group`` where they
+        apply), after
         changing the stored message ``update`` names by its ``id`` (its ``content``,
         ``interrupted``, ``context_text`` and ``tool_calls``), if given: a reply that
         called tools is stored whole or not at all, so no call is ever stored
-        without its result."""
+        without its result, and a random message is stored with the message of the
+        user it went with."""
         return await self._run(self._add_messages, session_id, messages, update)
 
     async def update_message(
@@ -886,16 +944,15 @@ class Storage:
 
     # -- the app as a whole --
 
-    async def app_settings(self) -> dict[str, bool]:
+    def _app_settings(self) -> dict[str, Any]:
+        row = self._conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
+        return {key: bool(row[key]) if key in APP_SWITCHES else row[key] for key in APP_SETTINGS}
+
+    async def app_settings(self) -> dict[str, Any]:
         """The settings of the app as a whole (``APP_SETTINGS``)."""
+        return await self._run(self._app_settings)
 
-        def read() -> dict[str, bool]:
-            row = self._conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
-            return {key: bool(row[key]) for key in APP_SETTINGS}
-
-        return await self._run(read)
-
-    async def set_app_settings(self, **values: bool) -> None:
+    async def set_app_settings(self, **values: bool | str) -> None:
         """Change some of the settings of the app as a whole (``APP_SETTINGS``)."""
         unknown = set(values) - set(APP_SETTINGS)
         if unknown:
@@ -906,7 +963,7 @@ class Storage:
                 assignments = ", ".join(f"{name} = ?" for name in values)
                 self._conn.execute(
                     f"UPDATE app_settings SET {assignments} WHERE id = 1",
-                    tuple(int(value) for value in values.values()),
+                    tuple(values.values()),
                 )
 
         await self._run(write)
@@ -977,6 +1034,88 @@ class Storage:
 
         def delete() -> bool:
             return self._conn.execute("DELETE FROM tools WHERE id = ?", (tool_id,)).rowcount > 0
+
+        return await self._run(delete)
+
+    # -- random messages, for every session --
+
+    def _get_random_group(self, group_id: int) -> Group | None:
+        row = self._conn.execute("SELECT * FROM random_groups WHERE id = ?", (group_id,)).fetchone()
+        return group_from(row) if row else None
+
+    def _list_random_groups(self) -> list[Group]:
+        rows = self._conn.execute("SELECT * FROM random_groups ORDER BY name COLLATE NOCASE, id")
+        return [group_from(row) for row in rows]
+
+    async def random_messages(self) -> tuple[str, list[Group]] | None:
+        """What a message of the user draws from: where a random message goes and the
+        groups, read together; None while the feature is off."""
+
+        def read() -> tuple[str, list[Group]] | None:
+            settings = self._app_settings()
+            if not settings["random_messages"]:
+                return None
+            return settings["random_placement"], self._list_random_groups()
+
+        return await self._run(read)
+
+    async def list_random_groups(self) -> list[Group]:
+        """All groups of random messages, by name regardless of letter case."""
+        return await self._run(self._list_random_groups)
+
+    async def get_random_group(self, group_id: int) -> Group | None:
+        return await self._run(self._get_random_group, group_id)
+
+    async def create_random_group(self, group: Group, limit: int | None = None) -> Group | None:
+        """Save a new group; GroupNameTaken if another has its name, None if there are
+        ``limit`` groups already."""
+
+        def create() -> Group | None:
+            with self._conn:
+                self._conn.execute("BEGIN")
+                if limit is not None:
+                    (count,) = self._conn.execute("SELECT count(*) FROM random_groups").fetchone()
+                    if count >= limit:
+                        return None
+                columns = group_columns(group)
+                stamp = now()
+                try:
+                    cursor = self._conn.execute(
+                        f"INSERT INTO random_groups ({', '.join(columns)}, created_at, updated_at)"
+                        f" VALUES ({', '.join('?' * (len(columns) + 2))})",
+                        (*columns.values(), stamp, stamp),
+                    )
+                except sqlite3.IntegrityError as e:
+                    raise (GroupNameTaken(group.name) if "UNIQUE" in str(e) else e) from e
+            return self._get_random_group(cursor.lastrowid)
+
+        return await self._run(create)
+
+    async def update_random_group(self, group: Group) -> Group | None:
+        """Store ``group`` (by its id) as it is now; None if there is no such group,
+        GroupNameTaken if another has its name. Messages already sent stay as they
+        were sent."""
+
+        def update() -> Group | None:
+            columns = group_columns(group)
+            assignments = ", ".join(f"{name} = ?" for name in columns)
+            try:
+                cursor = self._conn.execute(
+                    f"UPDATE random_groups SET {assignments}, updated_at = ? WHERE id = ?",
+                    (*columns.values(), now(), group.id),
+                )
+            except sqlite3.IntegrityError as e:
+                raise (GroupNameTaken(group.name) if "UNIQUE" in str(e) else e) from e
+            return self._get_random_group(group.id) if cursor.rowcount else None
+
+        return await self._run(update)
+
+    async def delete_random_group(self, group_id: int) -> bool:
+        """Delete a group for good; False if there is no such group."""
+
+        def delete() -> bool:
+            cursor = self._conn.execute("DELETE FROM random_groups WHERE id = ?", (group_id,))
+            return cursor.rowcount > 0
 
         return await self._run(delete)
 

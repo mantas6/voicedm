@@ -142,6 +142,25 @@ const els = {
   takeOverDialog: $("take-over-dialog"),
   takeOverText: $("take-over-text"),
   cancelTakeOver: $("cancel-take-over"),
+  randomOn: $("random-on"),
+  randomPlacement: $("random-placement"),
+  randomNote: $("random-note"),
+  randomListView: $("random-list-view"),
+  groupList: $("group-list"),
+  groupsLoading: $("groups-loading"),
+  groupsEmpty: $("groups-empty"),
+  addGroup: $("add-group"),
+  groupEditor: $("group-editor"),
+  groupBack: $("group-back"),
+  groupEditorHeading: $("group-editor-heading"),
+  groupName: $("group-name"),
+  groupChance: $("group-chance"),
+  groupMessages: $("group-messages"),
+  addMessage: $("add-message"),
+  groupEnabled: $("group-enabled"),
+  groupNote: $("group-note"),
+  saveGroup: $("save-group"),
+  removeGroup: $("remove-group"),
   toolsUnavailable: $("tools-unavailable"),
   toolsListView: $("tools-list-view"),
   toolsOn: $("tools-on"),
@@ -335,13 +354,13 @@ const state = {
   tools: null,
   toolsError: null,
   toolsOn: null,
-  // The tool being edited, while its screen is shown: { id (null for a new one),
-  // saved (its fields as last saved, to tell a change), tryValues (the arguments
-  // typed to try it, by parameter name) }. Kept when Settings closes, so nothing
-  // typed is lost.
-  toolEdit: null,
-  toolBusy: false, // a save or removal is on its way
-  toolNote: null, // how the last save or removal went: { text, error }, or null
+  // The random messages (of the app): their groups as /api/random-groups lists them,
+  // null until loaded; why they could not be had; and whether they are on, and where
+  // one goes ("before" or "after" what the user says), null until known.
+  groups: null,
+  groupsError: null,
+  randomOn: null,
+  randomPlacement: null,
   toolTryRequest: 0, // the number of the latest "Try it"
   // The tool the reply under way is waiting for, by name, for the status line.
   toolRunning: null,
@@ -1735,6 +1754,7 @@ function openSettings() {
   loadPrompts(); // they may have been changed on another device
   loadPhotoSettings(); // of the app: they may have been changed on another device
   loadAppSettings(); // the same
+  loadGroups(); // the same
   loadTools(); // the same
   // The only time the page asks Chatterbox anything by itself (see state.voices).
   state.voiceServerNote = null;
@@ -1867,8 +1887,8 @@ function renderSettingsLayout() {
       panel.setAttribute("aria-labelledby", row.id);
     }
   }
-  // A tool's screen has its own Back, to the tools: one Back at a time.
-  els.settingsBack.hidden = !inSection || toolEditorShown();
+  // The screen of a tool or a group has its own Back, to its list: one Back at a time.
+  els.settingsBack.hidden = !inSection || editorShown() !== undefined;
   // On a phone a section's heading has its icon from the list, as decoration.
   if (inSection) {
     const icon = sectionRow(state.settingsSection)
@@ -1959,6 +1979,7 @@ function renderSectionStates() {
   if (state.nameSessions !== null) {
     lines.sessions = state.nameSessions ? "Named by themselves" : "Not named by themselves";
   }
+  lines.random = randomStateLine();
   lines.tools = toolsStateLine();
   for (const row of sectionRows) {
     row.querySelector(".settings-tab-state").textContent = lines[row.dataset.section] ?? "";
@@ -2338,7 +2359,9 @@ function renderTranscript() {
     els.transcript.append(
       m.kind === "silence"
         ? silenceNode()
-        : messageNode(m.role, m.content, { interrupted: m.interrupted, model: m.model }),
+        : m.kind === "random"
+          ? randomNode(m.content, m.random_group)
+          : messageNode(m.role, m.content, { interrupted: m.interrupted, model: m.model }),
     );
   }
   scrollTranscript();
@@ -2376,6 +2399,17 @@ function silenceNode() {
   return el("li", "silence", "You said nothing for a while");
 }
 
+// A random message the model got with what the user said, set apart from their words:
+// that it was one, its group, and what it said.
+function randomNode(text, group) {
+  const item = el("li", "random");
+  item.append(
+    el("span", "random-label", group ? `Random message · ${group}` : "Random message"),
+    el("p", null, text),
+  );
+  return item;
+}
+
 function scrollTranscript() {
   els.transcript.scrollTop = els.transcript.scrollHeight;
 }
@@ -2388,7 +2422,9 @@ function newLive() {
   // `cut`: the last reply, if it was interrupted, which can still go on. `shownAs`:
   // text on its way as the user's turn, to show as something else where it comes
   // (a photo in the owner's wording, shown as in the built-in one): [{ text, shown }].
-  return { user: null, bot: null, cut: null, shownAs: [] };
+  // `turn`: the first item of what the user is saying, for a random message that goes
+  // before it; `random`: one that goes after it and came before the words did.
+  return { user: null, bot: null, cut: null, shownAs: [], turn: null, random: null };
 }
 
 function removeEmptyHint() {
@@ -2425,10 +2461,29 @@ function addUserText(text) {
   if (!live.user) {
     removeEmptyHint();
     live.user = messageNode("user", "");
-    els.transcript.append(live.user);
+    if (live.random) live.random.before(live.user);
+    else els.transcript.append(live.user);
+    live.turn ??= live.user;
   }
   const body = live.user.querySelector(".body");
   body.textContent = `${body.textContent} ${text.trim()}`.trim();
+  scrollTranscript();
+}
+
+// The server says a random message goes to the model with what the user just said: right
+// before their words or right after them, as it is stored.
+function addRandomMessage({ text, group, placement }) {
+  const live = state.live;
+  if (live.bot) finishBotReply(false);
+  live.cut = null;
+  removeEmptyHint();
+  const node = randomNode(text, group);
+  if (placement === "before" && live.turn) live.turn.before(node);
+  else els.transcript.append(node);
+  if (placement === "after") {
+    if (live.turn) live.user = live.turn = null; // what comes next is not of this message
+    else live.random = node;
+  }
   scrollTranscript();
 }
 
@@ -2458,6 +2513,8 @@ function botReply() {
       settled: false,
     };
     live.user = null;
+    live.turn = null;
+    live.random = null;
     live.cut = null;
     els.transcript.append(node);
   }
@@ -2901,10 +2958,14 @@ function onAppMessage(call, data) {
       // The bot is told the user said nothing, and answers that.
       if (state.live.bot) finishBotReply(false);
       state.live.user = null;
+      state.live.turn = null;
       removeEmptyHint();
       els.transcript.append(silenceNode());
       scrollTranscript();
       setCallState("thinking");
+      break;
+    case "random-message":
+      addRandomMessage(data);
       break;
     case "reasoning": {
       // How many words the reply being written has reasoned so far. One for a reply
@@ -3668,12 +3729,15 @@ async function loadAppSettings() {
     els.nameSessions.disabled = false;
     state.nameSessions = settings.name_sessions;
     state.toolsOn = settings.tools;
+    state.randomOn = settings.random_messages;
+    state.randomPlacement = settings.random_placement;
   } catch (err) {
     // Kept as shown; never loaded, they cannot be changed.
     if (state.nameSessions === null) {
       setSettingsNote(`Cannot load the settings for every session: ${err.message}`, true);
     }
   }
+  renderGroups();
   renderTools();
 }
 
@@ -3839,6 +3903,7 @@ function addPhotoText(description) {
     removeEmptyHint();
     els.transcript.append(photoNode(description));
   }
+  live.turn ??= node ?? els.transcript.lastElementChild;
   scrollTranscript();
 }
 
@@ -4665,9 +4730,559 @@ function savePhotoTexts() {
   for (const text of PHOTO_TEXTS) text.save();
 }
 
+// -- the things of the app kept in a list in Settings (the tools, the groups of random
+// messages): a row each with a switch, and a screen to edit one in place of the list,
+// with its own Back. What such a screen holds is stored only by Save. --
+
+// The screens there are, for what concerns Settings as a whole: Back, Escape, closing
+// it, leaving the page.
+const editors = [];
+
+function editorShown() {
+  return editors.find((editor) => editor.shown());
+}
+
+// The one with changes not saved, in sight or not.
+function editorChanged() {
+  return editors.find((editor) => editor.changed());
+}
+
+// The screen that edits one thing of a list:
+// `section`, the section of Settings it is in, and `path`, where the API has the list;
+// `form`, `heading`, `name` (its first field), `note`, `save`, `remove`, `back`, and
+// the `list` and its `add` button, its elements;
+// `items()`, the things listed (null until loaded), and `setItems(items)`;
+// `available()`, whether the server has them at all;
+// `title` and `unnamed`, what a new one is called as the heading and in a sentence;
+// `fill(item)`, its fields filled in (null for a new one), and `fields()`, the thing as
+// it stands in them, as the API takes it;
+// `problems()`, what keeps it from being saved, by field and in the order of the screen:
+// { text, fix } (`fix`, a button that puts it right: { label, run });
+// `render()`, the section drawn again, and `refresh()`, what else follows from the
+// fields after every change to them;
+// `saved(item)`, what saving came to; `removal`, what removing one means;
+// `enter(field)`, whether Enter in a one-line field does something of its own there.
+function sectionEditor({
+  section, path, form, heading, name, note, save, remove, back, list, add,
+  items, setItems, available = () => true, title, unnamed,
+  fill, fields, problems, render, refresh = () => {}, saved, removal, enter = () => false,
+}) {
+  const editor = {
+    section,
+    // What is being edited, while its screen is shown: { id (null for a new one),
+    // saved (its fields as they were stored, as JSON), checked (the fields left at
+    // least once, whose problems are shown), checkAll (Save was pressed, so every
+    // field's are) } and what `fill` adds. Kept while another section is shown.
+    edit: null,
+    busy: false, // a save or removal is on its way
+    said: null, // how the last save or removal went: { text, error }, or null
+
+    shown() {
+      return state.settingsSection === section && editor.edit !== null && available();
+    },
+
+    open(id) {
+      const item = id === null ? null : items()?.find((i) => i.id === id);
+      if (id !== null && !item) return;
+      editor.edit = { id, saved: null, checked: new Set(), checkAll: false };
+      fill(item);
+      refresh();
+      editor.edit.saved = JSON.stringify(fields());
+      editor.said = null;
+      // "Saved" from before would be read as said of this one.
+      if (!state.settingsNote?.error) setSettingsNote(null);
+      heading.textContent = item ? item.name : title;
+      remove.hidden = !item;
+      editor.refresh();
+      render();
+      $(`panel-${section}`).scrollTop = 0;
+      // A new one starts with its name; on a phone the keyboard would cover the screen
+      // before it is read.
+      (item || onPhone() ? heading : name).focus();
+    },
+
+    // What follows from the fields as they stand, after every change to them.
+    refresh() {
+      if (!editor.edit) return;
+      refresh();
+      editor.showProblems();
+      editor.showNote();
+    },
+
+    // Each problem under its field, once the field was left or Save pressed; from then
+    // on it follows what is typed. Not while a press is held (see `pressing`): a line
+    // coming in would move what is being pressed.
+    showProblems() {
+      const { edit } = editor;
+      if (!edit || state.pressing) return;
+      const found = problems();
+      for (const input of form.querySelectorAll("[data-problem]")) {
+        const shown = edit.checkAll || edit.checked.has(input) ? found.get(input) : null;
+        const slot = $(input.dataset.problem);
+        if (shown) input.setAttribute("aria-invalid", "true");
+        else input.removeAttribute("aria-invalid");
+        if (slot.textContent && slot.dataset.text === shown?.text) continue;
+        slot.dataset.text = shown?.text ?? "";
+        slot.replaceChildren(...(shown ? [el("span", null, shown.text)] : []));
+        if (!shown?.fix) continue;
+        const button = el("button", "button small", shown.fix.label);
+        button.type = "button";
+        button.addEventListener("click", shown.fix.run);
+        slot.append(button);
+      }
+    },
+
+    // Above Save: what keeps it from being saved once Save was pressed, else how the
+    // last save went if there is something to say, else whether there is anything to
+    // save.
+    showNote() {
+      const wrong = editor.edit?.checkAll ? problems().size : 0;
+      const shown = wrong
+        ? { text: `Not saved: ${wrong > 1 ? `${wrong} fields need` : "one field needs"} a change.`, error: true }
+        : editor.said;
+      const unsaved = !shown && editor.changed();
+      note.textContent = shown?.text ?? (unsaved ? "Changes not saved" : "");
+      note.classList.toggle("error", shown?.error ?? false);
+      note.classList.toggle("unsaved", unsaved);
+    },
+
+    say(text, error = false) {
+      editor.said = text ? { text, error } : null;
+      editor.showNote();
+    },
+
+    changed() {
+      return editor.edit !== null && JSON.stringify(fields()) !== editor.edit.saved;
+    },
+
+    // Whether the screen may go: asked when it has changes not saved.
+    async mayDrop() {
+      if (!editor.changed()) return true;
+      const typed = name.value.trim();
+      return confirmAction({
+        title: "Leave without saving?",
+        text: `The changes to ${typed ? `“${typed}”` : unnamed} are not saved.`,
+        ok: "Discard changes",
+        cancel: "Keep editing",
+      });
+    },
+
+    // Back to the list. Changes not saved are dropped only when the owner says so.
+    async leave() {
+      const { edit } = editor;
+      if (!edit) return;
+      if ((await editor.mayDrop()) && editor.edit === edit) editor.close(edit.id);
+    },
+
+    // The list again, the focus on the row of `id` (shown for a moment when it was
+    // `kept`, just saved).
+    close(id, kept = false) {
+      editor.edit = null;
+      render();
+      const row = list.querySelector(`[data-id="${id}"]`);
+      row?.classList.toggle("saved", kept);
+      (row?.querySelector(".tool-open") ?? add).focus();
+    },
+
+    // One of the list as the server has it now, in its place by name.
+    put(item) {
+      const others = (items() ?? []).filter((i) => i.id !== item.id);
+      const key = (i) => i.name.toLowerCase();
+      setItems([...others, item].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0)));
+    },
+
+    async store(event) {
+      event.preventDefault();
+      const { edit } = editor;
+      if (!edit || editor.busy) return;
+      const [wrong] = problems().keys();
+      if (wrong) {
+        edit.checkAll = true;
+        editor.refresh();
+        wrong.focus();
+        return;
+      }
+      const sent = fields();
+      editor.busy = true;
+      save.disabled = true;
+      editor.say("Saving…");
+      try {
+        const item = edit.id === null
+          ? await api("POST", path, sent)
+          : await api("PATCH", `${path}/${edit.id}`, sent);
+        editor.put(item);
+        if (editor.edit === edit) {
+          // What was typed while it was being saved is not saved: the screen stays.
+          edit.id = item.id;
+          edit.saved = JSON.stringify(sent);
+          if (editor.changed()) {
+            heading.textContent = item.name;
+            remove.hidden = false;
+            editor.say(null);
+          } else {
+            editor.close(item.id, true);
+          }
+        }
+        setSettingsNote(saved(item));
+      } catch (err) {
+        // On its own screen, or, when that was left meanwhile, at the top of Settings.
+        const say = editor.edit === edit ? editor.say : setSettingsNote;
+        say(`Not saved: ${err.message}`, true);
+      } finally {
+        editor.busy = false;
+        save.disabled = false;
+      }
+    },
+
+    async drop() {
+      const { edit } = editor;
+      if (!edit || edit.id === null || editor.busy) return;
+      const called = items()?.find((i) => i.id === edit.id)?.name ?? name.value.trim();
+      const yes = await confirmAction({
+        title: `Remove “${called}”?`,
+        text: removal,
+        ok: "Remove",
+        cancel: "Keep it",
+      });
+      if (!yes || editor.edit !== edit) return;
+      editor.busy = true;
+      try {
+        await api("DELETE", `${path}/${edit.id}`);
+      } catch (err) {
+        if (err.status !== 404) {
+          editor.say(`Not removed: ${err.message}`, true);
+          editor.busy = false;
+          return;
+        }
+      }
+      editor.busy = false;
+      const at = (items() ?? []).findIndex((i) => i.id === edit.id);
+      setItems((items() ?? []).filter((i) => i.id !== edit.id));
+      // On the one that took its place, or the last one.
+      editor.close((items()[at] ?? items().at(-1))?.id);
+      setSettingsNote(`Removed: ${called}.`);
+    },
+  };
+
+  add.addEventListener("click", () => editor.open(null));
+  back.addEventListener("click", editor.leave);
+  form.addEventListener("submit", editor.store);
+  remove.addEventListener("click", editor.drop);
+  // A field left is checked.
+  form.addEventListener("change", (event) => editor.edit?.checked.add(event.target));
+  // After every change (rows are added and removed by a press).
+  for (const type of ["input", "change", "click"]) form.addEventListener(type, editor.refresh);
+  // Enter in a one-line field goes to the next field: it does not save. Ctrl+Enter (or
+  // Cmd) does, from any field.
+  form.addEventListener("keydown", (event) => {
+    const field = event.target;
+    if (event.key !== "Enter" || event.isComposing || !field.matches("input, select, textarea")) return;
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
+      form.requestSubmit();
+    } else if (field.matches("input")) {
+      event.preventDefault();
+      if (enter(field)) return;
+      const all = [...form.querySelectorAll("input, select, textarea")];
+      all.slice(all.indexOf(field) + 1).find((next) => !next.disabled)?.focus();
+    }
+  });
+  editors.push(editor);
+  return editor;
+}
+
+// The rows of such a list, drawn again with the focus on the row it was on.
+function renderRows(list, rows) {
+  const focused = document.activeElement?.closest?.(".tool-row");
+  const where = focused && list.contains(focused)
+    ? [focused.dataset.id, document.activeElement.className]
+    : null;
+  list.replaceChildren(...rows);
+  list.hidden = !rows.length;
+  if (!where) return;
+  const row = list.querySelector(`[data-id="${where[0]}"]`);
+  row?.querySelector(`[class="${where[1]}"]`)?.focus();
+}
+
+// A row: the thing's name with a line or two about it, which opens its screen, and its
+// switch, which applies at once.
+function listRow(editor, item, { about, summary, onSwitch }) {
+  const row = el("li", "tool-row");
+  row.dataset.id = String(item.id);
+  const open = el("button", "tool-open");
+  open.type = "button";
+  const words = el("span", "tool-words");
+  words.append(el("span", "tool-name", item.name));
+  if (about) words.append(el("span", "tool-about", about));
+  words.append(el("span", "tool-summary", summary));
+  open.append(words);
+  open.addEventListener("click", () => editor.open(item.id));
+  const toggle = el("input", "switch");
+  toggle.type = "checkbox";
+  toggle.setAttribute("role", "switch");
+  toggle.checked = item.enabled;
+  toggle.setAttribute("aria-label", `Use ${item.name}`);
+  toggle.addEventListener("change", () => onSwitch(item, toggle.checked));
+  row.append(open, toggle);
+  return row;
+}
+
+// Settings closed by the owner (Done, a tap beside it, Escape). The other sections
+// store what was typed as it closes; a tool or a group is stored only by Save, so its
+// changes are asked about first, also from another section. "Keep editing" shows them.
+async function closeSettings() {
+  for (let editor = editorChanged(); editor; editor = editorChanged()) {
+    const { edit } = editor;
+    const drop = await editor.mayDrop();
+    if (!drop) {
+      if (editor.edit === edit) openSettingsAt(editor.section);
+      return;
+    }
+    if (editor.edit === edit) editor.close(edit.id);
+  }
+  els.settings.close();
+}
+
+// Settings closed by the browser without a say for the page (see its "cancel"): the
+// question comes after it, and "Keep editing" opens Settings again on the screen.
+async function settingsClosed() {
+  if (editorChanged()) await closeSettings();
+}
+
+// A field of a row (a parameter's, a header's, a message's), under its label.
+function rowField(name, input) {
+  const label = el("label", "row-field");
+  label.append(el("span", null, name), input);
+  return label;
+}
+
+// Where the problem with `input` is shown, in its row.
+let problemSlots = 0;
+function problemSlot(input) {
+  const slot = el("p", "field-problem");
+  slot.id = `row-problem-${++problemSlots}`;
+  input.dataset.problem = slot.id;
+  input.setAttribute("aria-describedby", slot.id);
+  return slot;
+}
+
+// The rows of a list that count: one added here with nothing typed in it does not.
+function filledRows(list) {
+  return [...list.children].filter(
+    (row) =>
+      !row.dataset.added ||
+      [...row.querySelectorAll("input:not([type=checkbox]), textarea")].some((input) => input.value.trim()),
+  );
+}
+
+// -- random messages: of the app, in their own section. "Send random messages" and
+// where one goes, a list of groups with a switch for each, and a screen to edit one. --
+
+async function loadGroups() {
+  try {
+    state.groups = await api("GET", "/api/random-groups");
+    state.groupsError = null;
+  } catch (err) {
+    state.groupsError = `Cannot list the groups: ${err.message}`;
+  }
+  renderGroups();
+}
+
+// "2 on"; nothing until it is known.
+function randomStateLine() {
+  if (state.randomOn === false) return "Off";
+  if (state.randomOn === null || state.groups === null) return "";
+  if (!state.groups.length) return "None";
+  const on = state.groups.filter((group) => group.enabled).length;
+  return on ? `${on} on` : "None on";
+}
+
+function renderGroups() {
+  const editing = groupEditor.shown();
+  els.randomListView.hidden = editing;
+  els.groupEditor.hidden = !editing;
+  els.randomOn.checked = state.randomOn ?? false;
+  els.randomOn.disabled = state.randomOn === null;
+  els.randomPlacement.value = state.randomPlacement ?? "before";
+  els.randomPlacement.disabled = state.randomPlacement === null;
+  els.randomListView.classList.toggle("all-off", state.randomOn === false);
+  const groups = state.groups ?? [];
+  renderRows(els.groupList, groups.map(groupRow));
+  els.groupsLoading.hidden = state.groups !== null || state.groupsError !== null;
+  els.groupsEmpty.hidden = state.groups === null || groups.length > 0;
+  els.addGroup.disabled = state.groups === null;
+  // The one thing to do while there are none.
+  els.addGroup.classList.toggle("call", state.groups !== null && !groups.length);
+  els.randomNote.textContent = state.groupsError ?? "";
+  renderSectionStates();
+  renderSettingsLayout();
+}
+
+function groupRow(group) {
+  const count = group.messages.length;
+  return listRow(groupEditor, group, {
+    about: group.messages[0],
+    summary: `${group.chance}% · ${count} ${count === 1 ? "message" : "messages"}`,
+    onSwitch: switchGroup,
+  });
+}
+
+async function setRandomOn(on) {
+  try {
+    const settings = await api("PATCH", "/api/app-settings", { random_messages: on });
+    state.randomOn = settings.random_messages;
+    setSettingsNote(
+      on
+        ? "Saved: random messages on from the next thing you say."
+        : "Saved: no random messages from the next thing you say.",
+    );
+  } catch (err) {
+    setSettingsNote(`Not saved: ${err.message}`, true);
+  }
+  renderGroups();
+}
+
+async function setRandomPlacement(placement) {
+  try {
+    const settings = await api("PATCH", "/api/app-settings", { random_placement: placement });
+    state.randomPlacement = settings.random_placement;
+    setSettingsNote(`Saved: random messages go right ${settings.random_placement} what you say.`);
+  } catch (err) {
+    setSettingsNote(`Not saved: ${err.message}`, true);
+  }
+  renderGroups();
+}
+
+async function switchGroup(group, on) {
+  try {
+    const saved = await api("PATCH", `/api/random-groups/${group.id}`, { enabled: on });
+    groupEditor.put(saved);
+    setSettingsNote(`Saved: ${saved.name} ${on ? "on" : "off"} from the next thing you say.`);
+  } catch (err) {
+    setSettingsNote(`Not saved: ${err.message}`, true);
+    if (err.status === 404) await loadGroups();
+  }
+  renderGroups();
+}
+
+const groupEditor = sectionEditor({
+  section: "random",
+  path: "/api/random-groups",
+  form: els.groupEditor,
+  heading: els.groupEditorHeading,
+  name: els.groupName,
+  note: els.groupNote,
+  save: els.saveGroup,
+  remove: els.removeGroup,
+  back: els.groupBack,
+  list: els.groupList,
+  add: els.addGroup,
+  items: () => state.groups,
+  setItems: (groups) => {
+    state.groups = groups;
+  },
+  title: "New group",
+  unnamed: "the new group",
+  fill: fillGroup,
+  fields: groupFields,
+  problems: groupProblems,
+  render: renderGroups,
+  refresh: numberGroupMessages,
+  saved: savedGroupText,
+  removal: "Its messages are no longer sent. Those already sent stay in the conversations.",
+});
+
+function fillGroup(group) {
+  els.groupName.value = group?.name ?? "";
+  els.groupChance.value = String(group?.chance ?? 10);
+  els.groupMessages.replaceChildren(
+    ...(group ? group.messages.map(groupMessageRow) : [groupMessageRow()]),
+  );
+  els.groupEnabled.checked = group?.enabled ?? true;
+}
+
+// A message of the group. There is always a row to write one in: the last one removed
+// leaves an empty one.
+function groupMessageRow(text = null) {
+  const item = el("li", "group-row");
+  if (text === null) item.dataset.added = "yes";
+  const input = el("textarea", "group-message");
+  Object.assign(input, { value: text ?? "", rows: 2, maxLength: 2000 });
+  const slot = problemSlot(input);
+  const remove = el("button", "button small danger", "Remove");
+  remove.type = "button";
+  remove.addEventListener("click", () => {
+    const next = item.nextElementSibling ?? item.previousElementSibling;
+    item.remove();
+    if (!next) els.groupMessages.append(groupMessageRow());
+    (next ? els.addMessage : els.groupMessages.querySelector(".group-message")).focus();
+  });
+  item.append(rowField("", input), slot, remove);
+  return item;
+}
+
+// "Message 2", as the rows stand.
+function numberGroupMessages() {
+  [...els.groupMessages.children].forEach((row, i) => {
+    row.querySelector(".row-field span").textContent = `Message ${i + 1}`;
+    row.querySelector("button").setAttribute("aria-label", `Remove message ${i + 1}`);
+  });
+}
+
+// As the server keeps a message: on one line, as it is sent.
+function oneLine(text) {
+  return text.trim().replace(/\s+/g, " ");
+}
+
+// The group as it stands in its screen, as the API takes it. A chance that is no number
+// stays as it was typed.
+function groupFields() {
+  const chance = els.groupChance.value.trim().replace(/\s*%$/, "");
+  return {
+    name: oneLine(els.groupName.value),
+    chance: /^\d+$/.test(chance) ? Number(chance) : chance,
+    messages: filledRows(els.groupMessages).map((row) =>
+      oneLine(row.querySelector(".group-message").value),
+    ),
+    enabled: els.groupEnabled.checked,
+  };
+}
+
+// The server's rules (random_messages.check_group) that a person runs into; the server
+// has the last word.
+function groupProblems() {
+  const problems = new Map();
+  const add = (input, text) => problems.set(input, { text, fix: null });
+  const { name, chance } = groupFields();
+  const same = (g) => g.id !== groupEditor.edit.id && g.name.toLowerCase() === name.toLowerCase();
+  if (!name) add(els.groupName, "A name is needed.");
+  else if (state.groups?.some(same)) add(els.groupName, `Another group is called ${name}.`);
+  if (typeof chance !== "number" || chance > 100) {
+    add(els.groupChance, "A whole number from 0 to 100.");
+  }
+  const rows = filledRows(els.groupMessages);
+  if (!rows.length) {
+    add(els.groupMessages.querySelector(".group-message"), "A group needs at least one message.");
+  }
+  for (const row of rows) {
+    const input = row.querySelector(".group-message");
+    if (!input.value.trim()) add(input, "Write the message, or remove it.");
+  }
+  return problems;
+}
+
+// What saving came to: whether the group can be picked now, and if not, why.
+function savedGroupText(group) {
+  if (!group.enabled) return `Saved: ${group.name}. It is off, so nothing of it is sent.`;
+  if (group.chance === 0) return `Saved: ${group.name}. Its chance is 0%, so nothing of it is sent.`;
+  if (state.randomOn === false) {
+    return `Saved: ${group.name}. “Send random messages” is off, so nothing is sent yet.`;
+  }
+  return `Saved: ${group.name}. It counts from the next thing you say.`;
+}
+
 // -- tools: of the app, in their own section. A list with a switch for each, and a
-// screen to edit one (with its own Back), Try it on it, and a dialog for a call of
-// one in the transcript. --
+// screen to edit one, Try it on it, and a dialog for a call of one in the transcript. --
 
 // The parameter types, as the server names them and as the page says them.
 const TOOL_TYPES = [
@@ -4720,10 +5335,6 @@ function toolsStateLine() {
   return on ? `${on} on` : "None on";
 }
 
-function toolEditorShown() {
-  return state.settingsSection === "tools" && state.toolEdit !== null && toolsAvailable();
-}
-
 // "GET · example.com"
 function toolSummary(tool) {
   let host = tool.url;
@@ -4737,25 +5348,15 @@ function toolSummary(tool) {
 
 function renderTools() {
   const available = toolsAvailable();
-  const editing = toolEditorShown();
+  const editing = toolEditor.shown();
   els.toolsUnavailable.hidden = available;
   els.toolsListView.hidden = !available || editing;
   els.toolEditor.hidden = !editing;
   els.toolsOn.checked = state.toolsOn ?? false;
   els.toolsOn.disabled = state.toolsOn === null;
   els.toolsListView.classList.toggle("all-off", state.toolsOn === false);
-  // The focus stays on the row it was on.
-  const focused = document.activeElement?.closest?.(".tool-row");
-  const where = focused && els.toolList.contains(focused)
-    ? [focused.dataset.toolId, document.activeElement.className]
-    : null;
   const tools = state.tools ?? [];
-  els.toolList.replaceChildren(...tools.map(toolRow));
-  els.toolList.hidden = !tools.length;
-  if (where) {
-    const row = els.toolList.querySelector(`[data-tool-id="${where[0]}"]`);
-    row?.querySelector(`[class="${where[1]}"]`)?.focus();
-  }
+  renderRows(els.toolList, tools.map(toolRow));
   els.toolsLoading.hidden = state.tools !== null || state.toolsError !== null;
   els.toolsEmpty.hidden = state.tools === null || tools.length > 0;
   els.addTool.disabled = state.tools === null;
@@ -4767,24 +5368,11 @@ function renderTools() {
 }
 
 function toolRow(tool) {
-  const item = el("li", "tool-row");
-  item.dataset.toolId = String(tool.id);
-  const open = el("button", "tool-open");
-  open.type = "button";
-  const words = el("span", "tool-words");
-  words.append(el("span", "tool-name", tool.name));
-  if (tool.description) words.append(el("span", "tool-about", tool.description));
-  words.append(el("span", "tool-summary", toolSummary(tool)));
-  open.append(words);
-  open.addEventListener("click", () => editTool(tool.id));
-  const toggle = el("input", "switch");
-  toggle.type = "checkbox";
-  toggle.setAttribute("role", "switch");
-  toggle.checked = tool.enabled;
-  toggle.setAttribute("aria-label", `Use ${tool.name}`);
-  toggle.addEventListener("change", () => switchTool(tool, toggle.checked));
-  item.append(open, toggle);
-  return item;
+  return listRow(toolEditor, tool, {
+    about: tool.description,
+    summary: toolSummary(tool),
+    onSwitch: switchTool,
+  });
 }
 
 // Under "Use tools": why the session's model gets none, or why the list is missing.
@@ -4822,7 +5410,7 @@ async function setToolsOn(on) {
 async function switchTool(tool, on) {
   try {
     const saved = await api("PATCH", `/api/tools/${tool.id}`, { enabled: on });
-    replaceTool(saved);
+    toolEditor.put(saved);
     setSettingsNote(`Saved: ${saved.name} ${on ? "on" : "off"} from the next reply.`);
   } catch (err) {
     setSettingsNote(`Not saved: ${err.message}`, true);
@@ -4831,18 +5419,46 @@ async function switchTool(tool, on) {
   renderTools();
 }
 
-function replaceTool(tool) {
-  const tools = (state.tools ?? []).filter((t) => t.id !== tool.id);
-  tools.push(tool);
-  tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  state.tools = tools;
-}
-
 // -- a tool's screen --
 
-function editTool(id) {
-  const tool = id === null ? null : state.tools?.find((t) => t.id === id);
-  if (id !== null && !tool) return;
+const toolEditor = sectionEditor({
+  section: "tools",
+  path: "/api/tools",
+  form: els.toolEditor,
+  heading: els.toolEditorHeading,
+  name: els.toolName,
+  note: els.toolNote,
+  save: els.saveTool,
+  remove: els.removeTool,
+  back: els.toolBack,
+  list: els.toolList,
+  add: els.addTool,
+  items: () => state.tools,
+  setItems: (tools) => {
+    state.tools = tools;
+  },
+  available: toolsAvailable,
+  title: "New tool",
+  unnamed: "the new tool",
+  fill: fillTool,
+  fields: toolFields,
+  problems: toolProblems,
+  render: renderTools,
+  refresh() {
+    renderParameterPlaces();
+    renderTryArguments();
+  },
+  saved: savedToolText,
+  removal: "The model can no longer call it. Calls it has made stay in the conversations.",
+  // Enter in a field of Try it tries it.
+  enter(field) {
+    if (!els.toolTryArguments.contains(field)) return false;
+    if (!els.tryTool.disabled) tryTool();
+    return true;
+  },
+});
+
+function fillTool(tool) {
   els.toolName.value = tool?.name ?? "";
   els.toolDescription.value = tool?.description ?? "";
   els.toolMethod.value = tool?.method ?? "GET";
@@ -4850,51 +5466,11 @@ function editTool(id) {
   els.toolParameters.replaceChildren(...(tool?.parameters ?? []).map(parameterRow));
   els.toolHeaders.replaceChildren(...(tool?.headers ?? []).map(headerRow));
   els.toolEnabled.checked = tool?.enabled ?? true;
-  // `checked`: the fields left at least once, whose problems are shown; `checkAll`:
-  // Save was pressed, so every field's are.
-  state.toolEdit = {
-    id, saved: null, tryValues: {}, tryShown: null, checked: new Set(), checkAll: false,
-  };
-  renderParameterPlaces();
-  state.toolEdit.saved = JSON.stringify(toolFields());
-  state.toolNote = null;
-  // "Saved" from before would be read as said of this tool.
-  if (!state.settingsNote?.error) setSettingsNote(null);
   els.toolTryResult.replaceChildren();
-  els.toolEditorHeading.textContent = tool ? tool.name : "New tool";
-  els.removeTool.hidden = !tool;
-  refreshToolEditor();
-  renderTools();
-  $("panel-tools").scrollTop = 0;
-  // A new tool starts with its name; on a phone the keyboard would cover the screen
-  // before it is read.
-  (tool || onPhone() ? els.toolEditorHeading : els.toolName).focus();
-}
-
-// What follows from the fields as they stand, after every change to them.
-function refreshToolEditor() {
-  if (!state.toolEdit) return;
-  renderParameterPlaces();
-  renderTryArguments();
-  renderToolProblems();
-  renderToolNote();
-}
-
-// A field of a parameter's or a header's row, under its label.
-function rowField(name, input) {
-  const label = el("label", "row-field");
-  label.append(el("span", null, name), input);
-  return label;
-}
-
-// Where the problem with `input` is shown, in its row.
-let problemSlots = 0;
-function problemSlot(input) {
-  const slot = el("p", "field-problem");
-  slot.id = `row-problem-${++problemSlots}`;
-  input.dataset.problem = slot.id;
-  input.setAttribute("aria-describedby", slot.id);
-  return slot;
+  els.tryTool.disabled = false;
+  state.toolTryRequest += 1; // an answer still to come for the last one is not shown
+  toolEditor.edit.tryValues = {};
+  toolEditor.edit.tryShown = null;
 }
 
 function parameterRow(parameter = null) {
@@ -5000,15 +5576,6 @@ function toolWord(text) {
   return text.trim().replace(/\s+/g, "_");
 }
 
-// The rows of a list that count: one added here with nothing typed in it does not.
-function filledRows(list) {
-  return [...list.children].filter(
-    (row) =>
-      !row.dataset.added ||
-      [...row.querySelectorAll("input:not([type=checkbox])")].some((input) => input.value.trim()),
-  );
-}
-
 // The parameters the URL has in braces, as {city}.
 function namesInUrl() {
   return [...els.toolUrl.value.matchAll(/\{([^{}]*)\}/g)].map((match) => match[1]);
@@ -5047,11 +5614,12 @@ function toolProblems() {
     if (!name) return "A name is needed.";
     return word.test(name) ? null : "Only the letters A to Z, digits and underscores (_).";
   };
-  const add = (input, text, missing = []) => {
-    if (text) problems.set(input, { text, missing });
+  const add = (input, text, fix = null) => {
+    if (text) problems.set(input, { text, fix });
   };
 
-  const taken = state.tools?.some((t) => t.id !== state.toolEdit.id && t.name === fields.name);
+  const { id } = toolEditor.edit;
+  const taken = state.tools?.some((t) => t.id !== id && t.name === fields.name);
   add(els.toolName, wordProblem(fields.name) ?? (taken ? `Another tool is called ${fields.name}.` : null));
 
   const url = fields.url;
@@ -5071,7 +5639,10 @@ function toolProblems() {
     add(
       els.toolUrl,
       missing.length > 1 ? `${list} are not parameters yet.` : `${list} is not a parameter yet.`,
-      missing,
+      {
+        label: missing.length > 1 ? "Add them" : `Add the parameter ${missing[0]}`,
+        run: () => addParameters(missing),
+      },
     );
   }
 
@@ -5083,7 +5654,7 @@ function toolProblems() {
 
   const rows = filledRows(els.toolHeaders);
   const headers = fields.headers.map((h) => h.name.toLowerCase());
-  const stored = state.tools?.find((t) => t.id === state.toolEdit.id)?.headers ?? [];
+  const stored = state.tools?.find((t) => t.id === id)?.headers ?? [];
   const saved = stored.map((h) => h.name.toLowerCase());
   rows.forEach((row, i) => {
     const { name, value } = fields.headers[i];
@@ -5100,34 +5671,6 @@ function toolProblems() {
     }
   });
   return problems;
-}
-
-// Each problem under its field, once the field was left or Save pressed; from then on
-// it follows what is typed. Not while a press is held (see `pressing`): a line coming
-// in would move what is being pressed.
-function renderToolProblems() {
-  const edit = state.toolEdit;
-  if (!edit || state.pressing) return;
-  const problems = toolProblems();
-  for (const input of els.toolEditor.querySelectorAll("[data-problem]")) {
-    const shown = edit.checkAll || edit.checked.has(input) ? problems.get(input) : null;
-    const slot = $(input.dataset.problem);
-    if (shown) input.setAttribute("aria-invalid", "true");
-    else input.removeAttribute("aria-invalid");
-    if (slot.textContent && slot.dataset.text === shown?.text) continue;
-    slot.dataset.text = shown?.text ?? "";
-    slot.replaceChildren(...(shown ? [el("span", null, shown.text)] : []));
-    if (!shown?.missing.length) continue;
-    const { missing } = shown;
-    const button = el(
-      "button",
-      "button small",
-      missing.length > 1 ? "Add them" : `Add the parameter ${missing[0]}`,
-    );
-    button.type = "button";
-    button.addEventListener("click", () => addParameters(missing));
-    slot.append(button);
-  }
 }
 
 // Parameters the URL names, added with their names; what each one is comes next.
@@ -5158,79 +5701,6 @@ function toolFields() {
   };
 }
 
-function toolChanged() {
-  return state.toolEdit !== null && JSON.stringify(toolFields()) !== state.toolEdit.saved;
-}
-
-// Above Save: what keeps the tool from being saved once Save was pressed, else how the
-// last save went if there is something to say, else whether there is anything to save.
-function renderToolNote() {
-  const wrong = state.toolEdit?.checkAll ? toolProblems().size : 0;
-  const note = wrong
-    ? { text: `Not saved: ${wrong > 1 ? `${wrong} fields need` : "one field needs"} a change.`, error: true }
-    : state.toolNote;
-  const unsaved = !note && toolChanged();
-  els.toolNote.textContent = note?.text ?? (unsaved ? "Changes not saved" : "");
-  els.toolNote.classList.toggle("error", note?.error ?? false);
-  els.toolNote.classList.toggle("unsaved", unsaved);
-}
-
-function setToolNote(text, error = false) {
-  state.toolNote = text ? { text, error } : null;
-  renderToolNote();
-}
-
-// Whether the tool's screen may go: asked when it has changes not saved.
-async function mayDropToolChanges() {
-  if (!toolChanged()) return true;
-  const name = els.toolName.value.trim();
-  return confirmAction({
-    title: "Leave without saving?",
-    text: `The changes to ${name ? `“${name}”` : "the new tool"} are not saved.`,
-    ok: "Discard changes",
-    cancel: "Keep editing",
-  });
-}
-
-// Back to the list. Changes not saved are dropped only when the owner says so.
-async function leaveToolEditor() {
-  const edit = state.toolEdit;
-  if (!edit) return;
-  if ((await mayDropToolChanges()) && state.toolEdit === edit) closeToolEditor(edit.id);
-}
-
-// Settings closed by the owner (Done, a tap beside it, Escape). The other sections
-// store what was typed as it closes; a tool is stored only by Save, so its changes are
-// asked about first, also from another section. "Keep editing" shows them.
-async function closeSettings() {
-  if (toolChanged()) {
-    const edit = state.toolEdit;
-    const drop = await mayDropToolChanges();
-    if (!drop) {
-      if (state.toolEdit === edit) openSettingsAt("tools");
-      return;
-    }
-    if (state.toolEdit === edit) closeToolEditor(edit.id);
-  }
-  els.settings.close();
-}
-
-// Settings closed by the browser without a say for the page (see its "cancel"): the
-// question comes after it, and "Keep editing" opens Settings again on the tool.
-async function settingsClosed() {
-  if (toolChanged()) await closeSettings();
-}
-
-// The list again, the focus on the tool's row (shown for a moment when it was `saved`).
-function closeToolEditor(id, saved = false) {
-  state.toolEdit = null;
-  state.toolTryRequest += 1; // an answer still to come is no longer shown
-  renderTools();
-  const row = els.toolList.querySelector(`[data-tool-id="${id}"]`);
-  row?.classList.toggle("saved", saved);
-  (row?.querySelector(".tool-open") ?? els.addTool).focus();
-}
-
 // What saving came to: whether the model can use the tool now, and if not, why.
 function savedToolText(tool) {
   if (!tool.enabled) return `Saved: ${tool.name}. It is off, so the model does not get it.`;
@@ -5240,82 +5710,10 @@ function savedToolText(tool) {
   return `Saved: ${tool.name}. The model can use it from the next reply.`;
 }
 
-async function saveTool(event) {
-  event.preventDefault();
-  const edit = state.toolEdit;
-  if (!edit || state.toolBusy) return;
-  const [wrong] = toolProblems().keys();
-  if (wrong) {
-    edit.checkAll = true;
-    refreshToolEditor();
-    wrong.focus();
-    return;
-  }
-  const fields = toolFields();
-  state.toolBusy = true;
-  els.saveTool.disabled = true;
-  setToolNote("Saving…");
-  try {
-    const saved = edit.id === null
-      ? await api("POST", "/api/tools", fields)
-      : await api("PATCH", `/api/tools/${edit.id}`, fields);
-    replaceTool(saved);
-    if (state.toolEdit === edit) {
-      // What was typed while it was being saved is not saved: the screen stays.
-      edit.id = saved.id;
-      edit.saved = JSON.stringify(fields);
-      if (toolChanged()) {
-        els.toolEditorHeading.textContent = saved.name;
-        els.removeTool.hidden = false;
-        setToolNote(null);
-      } else {
-        closeToolEditor(saved.id, true);
-      }
-    }
-    setSettingsNote(savedToolText(saved));
-  } catch (err) {
-    // On its own screen, or, when that was left meanwhile, at the top of Settings.
-    const note = state.toolEdit === edit ? setToolNote : setSettingsNote;
-    note(`Not saved: ${err.message}`, true);
-  } finally {
-    state.toolBusy = false;
-    els.saveTool.disabled = false;
-  }
-}
-
-async function removeTool() {
-  const edit = state.toolEdit;
-  if (!edit || edit.id === null || state.toolBusy) return;
-  const name = state.tools?.find((t) => t.id === edit.id)?.name ?? "this tool";
-  const yes = await confirmAction({
-    title: `Remove “${name}”?`,
-    text: "The model can no longer call it. Calls it has made stay in the conversations.",
-    ok: "Remove",
-    cancel: "Keep it",
-  });
-  if (!yes || state.toolEdit !== edit) return;
-  state.toolBusy = true;
-  try {
-    await api("DELETE", `/api/tools/${edit.id}`);
-  } catch (err) {
-    if (err.status !== 404) {
-      setToolNote(`Not removed: ${err.message}`, true);
-      state.toolBusy = false;
-      return;
-    }
-  }
-  state.toolBusy = false;
-  const at = (state.tools ?? []).findIndex((t) => t.id === edit.id);
-  state.tools = (state.tools ?? []).filter((t) => t.id !== edit.id);
-  // On the tool that took its place, or the last one.
-  closeToolEditor((state.tools[at] ?? state.tools.at(-1))?.id);
-  setSettingsNote(`Removed: ${name}.`);
-}
-
 // -- Try it: the request made now, by the server, with arguments typed here --
 
 function renderTryArguments() {
-  const edit = state.toolEdit;
+  const { edit } = toolEditor;
   if (!edit) return;
   const values = edit.tryValues;
   const parameters = toolFields().parameters.filter((p) => p.name);
@@ -5353,7 +5751,7 @@ function renderTryArguments() {
 }
 
 function tryArguments() {
-  const values = state.toolEdit.tryValues;
+  const values = toolEditor.edit.tryValues;
   const found = {};
   for (const p of toolFields().parameters) {
     const value = (values[p.name] ?? "").trim();
@@ -5366,14 +5764,14 @@ function tryArguments() {
 }
 
 async function tryTool() {
-  const edit = state.toolEdit;
+  const { edit } = toolEditor;
   if (!edit) return;
   const request = ++state.toolTryRequest;
   // The name is not needed to try it; the rest of the request is.
   const wrong = [...toolProblems().keys()].filter((input) => input !== els.toolName);
   if (wrong.length) {
     for (const input of wrong) edit.checked.add(input);
-    refreshToolEditor();
+    toolEditor.refresh();
     els.tryTool.disabled = false;
     els.toolTryResult.replaceChildren(
       el("p", "tool-try-state error", "Not tried: the request needs a change first."),
@@ -5816,8 +6214,8 @@ els.settingsTabs.addEventListener("keydown", (event) => {
   pickSection(sectionRows[to % count].dataset.section);
 });
 // Escape in the name field closes the field, not the panel; in a section on a phone it
-// goes back to the list; otherwise it closes the panel, asking first when a tool has
-// changes not saved. A browser stops letting a page keep its dialog open after a few of
+// goes back to the list; otherwise it closes the panel, asking first when a tool or a
+// group has changes not saved. A browser stops letting a page keep its dialog open after a few of
 // these in a row with no press or key in between (the event is then not cancelable), and
 // Settings closes; `settingsClosed` asks then.
 els.settings.addEventListener("cancel", (event) => {
@@ -5825,13 +6223,13 @@ els.settings.addEventListener("cancel", (event) => {
   if (state.naming !== null && sectionInSight("prompt")) {
     event.preventDefault();
     stopNaming();
-  } else if (toolEditorShown() && sectionInSight("tools")) {
+  } else if (editorShown() && sectionInSight(state.settingsSection)) {
     event.preventDefault();
-    leaveToolEditor();
+    editorShown().leave();
   } else if (onPhone() && !state.settingsList) {
     event.preventDefault();
     backToSections();
-  } else if (toolChanged()) {
+  } else if (editorChanged()) {
     event.preventDefault();
     closeSettings();
   }
@@ -5851,7 +6249,7 @@ for (const type of ["pointerup", "pointercancel"]) {
       state.pressing = false;
       renderSettingsNote();
       renderMemory();
-      renderToolProblems();
+      for (const editor of editors) editor.showProblems();
     });
   });
 }
@@ -5861,10 +6259,6 @@ els.settings.addEventListener("click", (event) => {
 });
 
 els.toolsOn.addEventListener("change", () => setToolsOn(els.toolsOn.checked));
-els.addTool.addEventListener("click", () => editTool(null));
-els.toolBack.addEventListener("click", leaveToolEditor);
-els.toolEditor.addEventListener("submit", saveTool);
-els.removeTool.addEventListener("click", removeTool);
 els.tryTool.addEventListener("click", tryTool);
 els.addParameter.addEventListener("click", () => {
   const row = parameterRow();
@@ -5876,37 +6270,25 @@ els.addHeader.addEventListener("click", () => {
   els.toolHeaders.append(row);
   row.querySelector(".header-name").focus();
 });
-// A field left is checked, a name first made one the model can use.
+// A name is made one the model can use as its field is left.
 els.toolEditor.addEventListener("change", (event) => {
   const field = event.target;
-  if (field.matches("#tool-name, .param-name")) field.value = toolWord(field.value);
-  state.toolEdit?.checked.add(field);
+  if (!field.matches("#tool-name, .param-name")) return;
+  field.value = toolWord(field.value);
+  toolEditor.refresh();
 });
-// After every change (rows are added and removed by a press).
-for (const type of ["input", "change", "click"]) {
-  els.toolEditor.addEventListener(type, refreshToolEditor);
-}
-// Enter in a one-line field of a tool's screen goes to the next field, and in one of
-// Try it tries it: it does not save. Ctrl+Enter (or Cmd) does, from any field.
-els.toolEditor.addEventListener("keydown", (event) => {
-  const field = event.target;
-  if (event.key !== "Enter" || event.isComposing || !field.matches("input, select, textarea")) return;
-  if (event.ctrlKey || event.metaKey) {
-    event.preventDefault();
-    els.toolEditor.requestSubmit();
-  } else if (field.matches("input")) {
-    event.preventDefault();
-    if (els.toolTryArguments.contains(field)) {
-      if (!els.tryTool.disabled) tryTool();
-      return;
-    }
-    const fields = [...els.toolEditor.querySelectorAll("input, select, textarea")];
-    fields.slice(fields.indexOf(field) + 1).find((next) => !next.disabled)?.focus();
-  }
-});
-// Leaving the page with a tool's changes not saved asks first.
+// Leaving the page with changes not saved on such a screen asks first.
 window.addEventListener("beforeunload", (event) => {
-  if (toolChanged()) event.preventDefault();
+  if (editorChanged()) event.preventDefault();
+});
+els.randomOn.addEventListener("change", () => setRandomOn(els.randomOn.checked));
+els.randomPlacement.addEventListener("change", () =>
+  setRandomPlacement(els.randomPlacement.value),
+);
+els.addMessage.addEventListener("click", () => {
+  const row = groupMessageRow();
+  els.groupMessages.append(row);
+  row.querySelector(".group-message").focus();
 });
 els.closeTool.addEventListener("click", () => els.toolDialog.close());
 let toolPressedOutside = false;

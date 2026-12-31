@@ -5,7 +5,8 @@
 # and a client machine that checks the API and makes one real
 # WebRTC call (Silero VAD and Whisper run on the server, so the hardened unit is
 # shown to run inference, not just to start), with a typed message after the spoken
-# question; then a tool is set up, tried, and called by the model in a second call.
+# question; then a tool is set up, tried, and called by the model in a second call, in
+# which a random message goes with the question.
 {
   pkgs,
   module,
@@ -488,6 +489,15 @@ pkgs.testers.runNixOSTest {
         server.wait_for_open_port(8005)
         # No silence timer: the call's last messages are the tool's exchange.
         send("PATCH", f"/api/sessions/{created['id']}", {"silence_timeout": 0})
+        # A random message that always comes up goes before the question, once.
+        event = "[Something unexpected happens.]"
+        group = send(
+            "POST", "/api/random-groups",
+            {"name": "Surprises", "chance": 100, "messages": [event]},
+        )
+        assert (group["messages"], group["enabled"]) == ([event], True), group
+        settings = send("PATCH", "/api/app-settings", {"random_messages": True})
+        assert settings["random_placement"] == "before", settings
         heard = client.succeed(
             "${callClientPython} ${../scripts/call_client.py} --url http://server:8780 "
             f"--session {created['id']} --type 'What is the weather in Paris?' "
@@ -495,8 +505,15 @@ pkgs.testers.runNixOSTest {
         )
         print(heard)
         messages = get(f"/api/sessions/{created['id']}")["messages"]
-        print(messages[-4:])
-        asked, called, result, answer = messages[-4:]
+        print(messages[-5:])
+        random, asked, called, result, answer = messages[-5:]
+        assert (random["content"], random["kind"]) == (event, "random"), messages
+        assert random["random_group"] == "Surprises", random
+        assert "'type': 'random-message'" in heard, heard
+        server.succeed(
+            "journalctl -u voicedm | grep -q "
+            f"'a random message of {len(event)} characters goes before'"
+        )
         assert asked["content"] == "What is the weather in Paris?", messages
         assert called["content"] == "Let me look that up.", called
         assert called["tool_calls"][0]["function"]["arguments"] == {"city": "Paris"}, called
@@ -510,6 +527,8 @@ pkgs.testers.runNixOSTest {
         server.succeed("journalctl -u voicedm | grep -q 'Tool weather: GET → HTTP 200'")
         requests = server.succeed("journalctl -u fake-ollama-2 | grep 'ollama /api/chat'")
         assert "tools=1 last=tool:" in requests, requests
+        pair = f'last=user:"What is the weather in Paris?" before=user:"{event}"'
+        assert pair in requests, requests
         # The header's value, the arguments and the answer are never logged.
         server.fail("journalctl -u voicedm | grep -q 'vm-secret'")
         server.fail("journalctl -u voicedm | grep -q 'sunny'")

@@ -219,9 +219,9 @@ in
       default = 100;
       example = 0;
       description = ''
-        A session with at least this many messages (silences not counted) is never
-        deleted for not being used, however old it is. 0 lets every unused session
-        go after `sessionMaxAgeDays`.
+        A session with at least this many messages (silences and random messages
+        not counted) is never deleted for not being used, however old it is. 0 lets
+        every unused session go after `sessionMaxAgeDays`.
       '';
     };
 

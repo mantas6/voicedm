@@ -58,6 +58,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 
+from voicedm.random_messages import Drawn
 from voicedm.tools import (
     INTERRUPTED,
     ToolRound,
@@ -310,6 +311,8 @@ def context_aggregators(
     rounds: Callable[[], list[ToolRound]] = lambda: [],
     user_params: LLMUserAggregatorParams | None = None,
     on_unheard: Callable[[bool], Awaitable[None]] | None = None,
+    draw: Callable[[str], Awaitable[Drawn | None]] | None = None,
+    on_drawn: Callable[[Drawn], None] | None = None,
 ) -> LLMContextAggregatorPair:
     """Pipecat's pair of context aggregators, with ``UnheardUserAggregator`` as the
     user one and ``WrittenReplyAggregator`` as the assistant one."""
@@ -319,6 +322,8 @@ def context_aggregators(
         params=user_params or LLMUserAggregatorParams(),
         resume=assistant.resume,
         on_unheard=on_unheard,
+        draw=draw,
+        on_drawn=on_drawn,
     )
     # Pipecat wires this when it makes the pair.
     assistant._paired_user_aggregator = user

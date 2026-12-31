@@ -18,6 +18,7 @@ happens.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
@@ -34,6 +35,8 @@ from pipecat.processors.frame_processor import FrameDirection
 from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import (
     SpeechTimeoutUserTurnStopStrategy,
 )
+
+from voicedm.random_messages import BEFORE, Drawn
 
 # Times in a row a reply goes on after speech without words, with no words from the
 # user in between; after that the reply stays cut off and the call waits for the user.
@@ -98,6 +101,15 @@ class UnheardUserAggregator(LLMUserAggregator):
     (``reply_ended``, from the assistant aggregator once the reply's end has been
     played). Pipecat's own notion of it is not used: it counts the bot as waiting for
     the user whenever the voice falls quiet, between sentences too.
+
+    A message of the user can go with a random one (see ``random_messages``): ``draw``
+    is asked for it with the message's text, once, when the message is about to go to
+    the model. The two go into the context side by side, before the request that
+    answers both, and ``on_drawn`` is called then. A reply that goes on, a silence and
+    the later requests of a reply that uses tools do not come through here, so they
+    draw none; words left over as the call ends get no reply, and draw none either.
+    ``drawn_with`` then says, for each message as ``on_user_turn_message_added``
+    reports it, what went with it.
     """
 
     def __init__(
@@ -106,11 +118,19 @@ class UnheardUserAggregator(LLMUserAggregator):
         *,
         resume: Callable[[], None],
         on_unheard: Callable[[bool], Awaitable[None]] | None = None,
+        draw: Callable[[str], Awaitable[Drawn | None]] | None = None,
+        on_drawn: Callable[[Drawn], None] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(context, **kwargs)
         self._resume = resume
         self._on_unheard = on_unheard
+        self._draw = draw
+        self._on_drawn = on_drawn
+        self._after: Drawn | None = None  # goes in after the user message under way
+        # What went with each user message whose event has not been handled yet.
+        self._went_with: deque[Drawn | None] = deque()
+        self._ending = False
         self._asked = False  # a reply has been asked for and has not ended
         self._cuts = False  # the user turn under way started while one had not
 
@@ -123,6 +143,41 @@ class UnheardUserAggregator(LLMUserAggregator):
         if direction == FrameDirection.DOWNSTREAM:
             self._asked = True
         return await super().push_context_frame(direction)
+
+    def drawn_with(self) -> Drawn | None:
+        """The random message that went with the next user message to be reported."""
+        return self._went_with.popleft() if self._went_with else None
+
+    def _add_drawn(self, drawn: Drawn) -> None:
+        self._context.add_message({"role": "user", "content": drawn.text})
+        if self._on_drawn:
+            self._on_drawn(drawn)
+
+    async def _maybe_emit_user_turn_stopped(
+        self, strategy=None, on_session_end: bool = False, run_llm: bool = True
+    ) -> None:
+        self._ending = self._ending or on_session_end
+        await super()._maybe_emit_user_turn_stopped(strategy, on_session_end, run_llm)
+
+    async def _push_aggregation(self, *, run_llm: bool = True) -> str:
+        drawn = None
+        if self._draw and self._aggregation and run_llm and not self._ending:
+            drawn = await self._draw(self.aggregation_string())
+        # Nothing is awaited from here until the words are in the context, so a random
+        # message is never there without them (they may have been taken meanwhile).
+        if self._draw and self._aggregation:
+            self._went_with.append(drawn)
+            if drawn and drawn.placement == BEFORE:
+                self._add_drawn(drawn)
+            else:
+                self._after = drawn
+        return await super()._push_aggregation(run_llm=run_llm)
+
+    async def _run_llm(self) -> None:
+        after, self._after = self._after, None
+        if after:
+            self._add_drawn(after)
+        await super()._run_llm()
 
     async def _on_user_turn_started(self, controller, strategy, params) -> None:
         self._cuts = self._asked and params.enable_interruptions

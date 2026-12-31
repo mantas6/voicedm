@@ -19,9 +19,10 @@ Ollama. Like a real Ollama for a model it does not list as able to reason, it
 refuses a request with ``think: true``; like one whose template reasons by default,
 a streamed chat without ``think`` reasons first (``message.thinking``). Each request
 is logged with its context size, ``keep_alive`` and ``think``, and a chat request
-also with its last message and the number of tools it sent. Its model can use tools:
-asked about the weather with tools sent, it says a few words and calls the first
-tool for Paris; given a tool's result, it answers with what the result says.
+also with its last message, the one before it and the number of tools it sent. Its
+model can use tools: asked about the weather with tools sent, it says a few words and
+calls the first tool for Paris; given a tool's result, it answers with what the result
+says.
 
 A fake Chatterbox lists its voices (``VOICE...``, by default ``stub-voice.wav``) and
 speaks with no other, so speech sent to the wrong server fails; it logs each speech
@@ -146,11 +147,11 @@ class Handler(BaseHTTPRequestHandler):
         elif self.service == "ollama":
             last = ""
             if self.path == "/api/chat":
-                messages = request.get("messages") or [{}]
-                last = (
-                    f" tools={len(request.get('tools') or [])}"
-                    f" last={messages[-1].get('role')}:{json.dumps(messages[-1].get('content'))}"
+                messages = [{}, {}, *(request.get("messages") or [])]
+                before, last = (
+                    f"{m.get('role')}:{json.dumps(m.get('content'))}" for m in messages[-2:]
                 )
+                last = f" tools={len(request.get('tools') or [])} last={last} before={before}"
             print(
                 f"ollama {self.path} model={request.get('model')} num_ctx={size} "
                 f"keep_alive={keep_alive} think={request.get('think')}{last}",

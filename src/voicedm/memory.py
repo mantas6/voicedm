@@ -78,6 +78,7 @@ from voicedm.ollama_llm import (
     reply_room,
 )
 from voicedm.sound_tags import spoken_system_prompt
+from voicedm.storage import RANDOM
 from voicedm.tools import call_arguments, call_name, definitions_text
 from voicedm.upstream import OLLAMA, UpstreamError, explain
 
@@ -153,8 +154,18 @@ def message_size(message: dict) -> int:
 
 def cuttable(messages: list[dict], i: int) -> bool:
     """Whether a fold may end before ``messages[i]``: anywhere but before a tool's
-    result, which must stay with the call it answers."""
-    return i >= len(messages) or messages[i]["role"] != "tool"
+    result, which must stay with the call it answers, and between a random message and
+    the user's message it went with (on either side of it)."""
+    if i >= len(messages):
+        return True
+    if messages[i]["role"] == "tool":
+        return False
+    around = messages[max(0, i - 1) : i + 1]
+    return not (
+        len(around) == 2
+        and all(m["role"] == "user" for m in around)
+        and any(m.get("kind") == RANDOM for m in around)
+    )
 
 
 def context_text(message: dict) -> str:
@@ -201,7 +212,8 @@ def fold_count(messages: list[dict], budget: int, overhead: int = 0) -> int:
 
     The cut is the one closest to half the text that leaves the recent window starting
     with a user message; only if there is none may it start with a reply, and never
-    with a tool's result. At least the newest message always stays.
+    with a tool's result, or between a random message and the user's it went with. At
+    least the newest message always stays.
     """
     sizes = [message_size(m) + overhead for m in messages]
     total = sum(sizes)
@@ -270,7 +282,8 @@ def keep_cut(messages: list[dict], keep: int) -> int:
     all the others, but the kept ones start with a user message where they can, by
     keeping a few more. With ``keep`` 0 everything up to the last reply goes (a user
     message after it, whose reply may be under way, stays). The kept ones never start
-    with a tool's result: its call stays with it."""
+    with a tool's result: its call stays with it, as a random message does with the
+    user's message it went with."""
     start = len(messages) - keep
     while 0 < start < len(messages) and not cuttable(messages, start):
         start -= 1
@@ -280,9 +293,11 @@ def keep_cut(messages: list[dict], keep: int) -> int:
     def user_starts(i: int) -> bool:
         if i == len(messages):
             return messages[-1]["role"] == "assistant"
-        return messages[i]["role"] == "user"
+        return messages[i]["role"] == "user" and cuttable(messages, i)
 
     preferred = [i for i in range(1, start + 1) if user_starts(i)]
+    if not preferred and start == len(messages) and messages[-1]["role"] == "user":
+        return 0  # only what may be waiting for its reply: a message and what went with it
     return max(preferred) if preferred else start
 
 

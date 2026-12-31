@@ -437,7 +437,12 @@ async def test_a_name_can_be_typed_and_cleared():
 
 async def test_naming_is_switched_on_and_off_for_the_whole_app():
     async with running(FakeBot()) as (client, app):
-        on = {"name_sessions": True, "tools": True}
+        on = {
+            "name_sessions": True,
+            "tools": True,
+            "random_messages": False,
+            "random_placement": "before",
+        }
         assert (await client.get("/api/app-settings")).json() == on
         off = await client.patch("/api/app-settings", json={"name_sessions": False})
         assert off.json() == {**on, "name_sessions": False}

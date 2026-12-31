@@ -174,6 +174,18 @@
               <span class="settings-tab-name">Silence</span>
               <span id="tab-silence-state" class="settings-tab-state" aria-hidden="true"></span>
             </button>
+            <button id="tab-random" type="button" class="settings-tab" role="tab"
+                    aria-selected="false" aria-controls="panel-random" tabindex="-1"
+                    data-section="random">
+              <svg class="settings-tab-icon" viewBox="0 0 24 24" width="20" height="20"
+                   aria-hidden="true" focusable="false" fill="none" stroke="currentColor"
+                   stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="4" width="16" height="16" rx="3"/>
+                <path d="M8.5 8.5h.01M15.5 8.5h.01M12 12h.01M8.5 15.5h.01M15.5 15.5h.01"/>
+              </svg>
+              <span class="settings-tab-name">Random messages</span>
+              <span id="tab-random-state" class="settings-tab-state" aria-hidden="true"></span>
+            </button>
             <button id="tab-compaction" type="button" class="settings-tab" role="tab"
                     aria-selected="false" aria-controls="panel-compaction" tabindex="-1"
                     data-section="compaction">
@@ -519,6 +531,106 @@
                 <small id="silence-message-state" class="default-text-state"></small>
               </div>
             </div>
+          </div>
+          <div id="panel-random" class="settings-body" role="tabpanel"
+               aria-labelledby="tab-random" hidden>
+            <div id="random-list-view" class="wide tools-view">
+              <p class="reach-note">For every session, not only this one.</p>
+              <label class="check">
+                <input id="random-on" type="checkbox" role="switch" class="switch"
+                       aria-labelledby="random-on-label" aria-describedby="random-on-hint"
+                       disabled>
+                <span><span id="random-on-label">Send random messages</span>
+                  <small id="random-on-hint">Now and then the model also gets a line you wrote
+                    here, together with what you just said, so its replies are less
+                    predictable. Off, it gets none; each group keeps its own switch.</small>
+                </span>
+              </label>
+              <div class="size-field">
+                <label for="random-placement">Where it goes</label>
+                <div class="size-row">
+                  <select id="random-placement" aria-describedby="random-placement-hint" disabled>
+                    <option value="before">Before what you said (default)</option>
+                    <option value="after">After what you said</option>
+                  </select>
+                  <small id="random-placement-hint">Right before your words or right after
+                    them. The model answers both with one reply.</small>
+                </div>
+              </div>
+              <p id="random-note" class="tools-model-note error" role="status"></p>
+              <ul id="group-list" class="tool-list" aria-label="Groups of random messages"></ul>
+              <p id="groups-loading" class="tools-empty late">Loading the groups…</p>
+              <p id="groups-empty" class="tools-empty" hidden>No groups yet. A group is one or
+                more messages with one chance, such as 10% for “[Something unexpected
+                happens.]”.</p>
+              <div class="tools-add-row">
+                <button id="add-group" type="button" class="button">Add a group</button>
+              </div>
+              <p class="tools-hint">Each time you say or type something, every group that is on
+                has its own chance to come up. If several do, one of them is picked; then one
+                of its messages, at random. At most one is sent each time, and the
+                conversation shows it. Staying silent, or a photo without words, does not
+                count.</p>
+            </div>
+            <form id="group-editor" class="wide tool-editor" novalidate hidden
+                  aria-labelledby="group-editor-heading">
+              <div class="tool-editor-head">
+                <button id="group-back" type="button" class="button back-button"
+                        aria-label="Back to the groups">
+                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                    <path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2"
+                          stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  Groups
+                </button>
+                <h3 id="group-editor-heading" tabindex="-1">New group</h3>
+              </div>
+              <div class="tool-field">
+                <label for="group-name">Name</label>
+                <input id="group-name" type="text" maxlength="100" autocomplete="off"
+                       enterkeyhint="next" placeholder="Such as Surprises"
+                       data-problem="group-name-problem"
+                       aria-describedby="group-name-problem group-name-hint">
+                <p id="group-name-problem" class="field-problem"></p>
+                <small id="group-name-hint">Only for you: the model does not see it.</small>
+              </div>
+              <div class="tool-field">
+                <label for="group-chance">Chance, in percent</label>
+                <input id="group-chance" class="group-chance" type="text" inputmode="numeric"
+                       maxlength="5" autocomplete="off" enterkeyhint="next"
+                       data-problem="group-chance-problem"
+                       aria-describedby="group-chance-problem group-chance-hint">
+                <p id="group-chance-problem" class="field-problem"></p>
+                <small id="group-chance-hint">How likely the group comes up each time you say
+                  something: 0 is never, 10 about one time in ten, 100 every time. It is for
+                  the whole group, however many messages it has.</small>
+              </div>
+              <fieldset class="tool-group">
+                <legend>Messages</legend>
+                <small class="tool-group-hint">When the group comes up, one of these goes to the
+                  model, as if you had said it and on one line. Brackets help the model tell it
+                  from your words: [Something unexpected happens.]</small>
+                <ol id="group-messages" class="tool-rows"></ol>
+                <button id="add-message" type="button" class="button small">Add a
+                  message</button>
+              </fieldset>
+              <label class="check">
+                <input id="group-enabled" type="checkbox" role="switch" class="switch"
+                       aria-labelledby="group-enabled-label" aria-describedby="group-enabled-hint">
+                <span><span id="group-enabled-label">Use this group</span>
+                  <small id="group-enabled-hint">It can come up while "Send random messages" is
+                    on.</small>
+                </span>
+              </label>
+              <div class="tool-remove-row">
+                <button id="remove-group" type="button" class="button danger">Remove this
+                  group</button>
+              </div>
+              <div class="tool-bar">
+                <p id="group-note" class="prompt-note" role="status"></p>
+                <button id="save-group" type="submit" class="button call">Save</button>
+              </div>
+            </form>
           </div>
           <div id="panel-compaction" class="settings-body" role="tabpanel"
                aria-labelledby="tab-compaction" hidden>

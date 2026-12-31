@@ -89,7 +89,7 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   for that call; the count is not stored). A reply that goes on after a cough or a
   knock counts on from there, so the count is for the whole reply.
 - Settings is a dialog in sections: Prompt, Model, Photos, Voice, Listening, Silence,
-  Compaction, Sessions, Tools and Server memory. On a wider screen the sections are listed
+  Random messages, Compaction, Sessions, Tools and Server memory. On a wider screen the sections are listed
   down the left and the one picked is shown beside them; Settings opens on the
   section used last. On a phone it opens on the list, each section with its state in
   a line under its name, and a section opens full width with a Back button.
@@ -154,6 +154,19 @@ Then open <http://localhost:8780>, press **Call**, allow the microphone and talk
   applies at once, a new text the next time the time is up; messages already sent
   keep their text. A sound that is not understood as words (a cough, a knock) starts
   the count again from nothing.
+- To make the replies less predictable, lines you wrote can go to the model with what
+  you say (Settings, Random messages; off by default), such as "[Something unexpected
+  happens.]" in a role-play. They are in groups: each has a name, one or more
+  messages, a chance from 0 to 100% and a switch of its own. Each time you say, type
+  or ask something about a photo, every group that is on is rolled with its chance; if
+  one comes up, one of its messages, picked at random, goes to the model right before
+  your words, or right after them if you choose so, and the model answers both at
+  once. If several groups come up, one of them is picked, so at most one message goes
+  with what you say. A silence, a photo sent without words and a cough roll nothing.
+  The transcript shows the message and its group apart from what you said, also after
+  a reload; it never becomes the session's title and is not counted. The groups are
+  the same for every session, a change applies from the next thing you say, and
+  messages already sent stay as they were when a group is changed or removed.
 - A sound the speech recognition finds no words in, such as a cough or a knock, stops
   the bot's voice as speech does, but nothing goes to the model and nothing is stored.
   If it cut off a reply, the reply goes on from the start of the sentence that was cut
@@ -232,9 +245,9 @@ uv run python scripts/call_client.py --url http://localhost:8780 --session 1 \
 
 Sessions and their messages are kept in `voicedm.db` in `VOICEDM_DATA_DIR`. A session
 not used for two weeks is deleted with its messages (`VOICEDM_SESSION_MAX_AGE_DAYS`, `0`
-keeps them all), unless it has at least 100 messages, silences not counted
-(`VOICEDM_SESSION_KEEP_MESSAGES`, `0` lets long sessions go too): the session list
-marks such a session "kept". System prompts worth keeping can be saved by name in
+keeps them all), unless it has at least 100 messages, silences and random messages
+not counted (`VOICEDM_SESSION_KEEP_MESSAGES`, `0` lets long sessions go too): the
+session list marks such a session "kept". System prompts worth keeping can be saved by name in
 Settings; saved prompts are never deleted automatically, and picking one copies its
 text into the session. The session remembers the saved prompt its text came from, so
 edits can be saved back over it later with Update. A reply that is talked over is

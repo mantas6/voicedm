@@ -55,6 +55,7 @@ from voicedm.memory import (
 )
 from voicedm.ollama_llm import ThinkOption
 from voicedm.photos import wrap
+from voicedm.random_messages import Drawn, draw
 from voicedm.replies import context_aggregators
 from voicedm.sound_tags import DEFAULT_SOUND_TAG_PROMPT, spoken_system_prompt
 from voicedm.storage import PHOTO, Storage, auto_title
@@ -250,6 +251,7 @@ class Call:
         tools=None,
         tool_server=None,
         capabilities: list[str] | None = None,
+        rng=None,
     ) -> None:
         self.tts_status = tts_status
         self.store = store
@@ -327,6 +329,11 @@ class Call:
             if resume:
                 await self.recorder.resume()
 
+        self.drawn: list[Drawn] = []  # the random messages the page was told of
+
+        async def draw_for(text: str) -> Drawn | None:  # as the bot does
+            return await draw(store, rng) if self.recorder.own_words(text) else None
+
         aggregators = context_aggregators(
             self.context,
             written=lambda: self.llm.written,
@@ -338,6 +345,9 @@ class Call:
                 ),
             ),
             on_unheard=on_unheard,
+            # Rolled with ``rng``; without one, none is ever drawn.
+            draw=draw_for if rng is not None else None,
+            on_drawn=self.drawn.append,
         )
         self.aggregators = aggregators
         self.recorder = TurnRecorder(

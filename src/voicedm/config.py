@@ -228,7 +228,8 @@ class Config:
     # them all.
     session_max_age_days: int = 14
     # A session with at least this many messages (as the session list counts them:
-    # silences left out) is never deleted for its age; 0 lets every unused session go.
+    # silences and random messages left out) is never deleted for its age; 0 lets every
+    # unused session go.
     session_keep_messages: int = 100
     # Whether the chat model may call the tools set in the page (Settings, Tools):
     # HTTP requests this server makes to the URLs they name (see ``tools``).

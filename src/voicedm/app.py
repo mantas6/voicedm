@@ -99,6 +99,13 @@ from voicedm.photos import (
     wording_problem,
     wrap,
 )
+from voicedm.random_messages import (
+    MAX_GROUPS,
+    PLACEMENTS,
+    Group,
+    GroupInvalid,
+    check_group,
+)
 from voicedm.silence import (
     DEFAULT_SILENCE_MESSAGE,
     SILENCE_MESSAGE_LENGTH,
@@ -111,7 +118,7 @@ from voicedm.sound_tags import (
     effective_sound_tag_prompt,
     stored_sound_tag_prompt,
 )
-from voicedm.storage import PHOTO, NameTaken, Storage, ToolNameTaken
+from voicedm.storage import PHOTO, GroupNameTaken, NameTaken, Storage, ToolNameTaken
 from voicedm.tools import (
     MAX_TOOLS,
     Tool,
@@ -191,8 +198,8 @@ async def prune_sessions(
     ``in_call`` gives the session a call is running on, which is kept however old it
     is: a call can go on for a while before its first message is saved. It is asked
     again for each session, as a call can start meanwhile. A session with at least
-    ``keep_messages`` messages (silences left out) is kept however old it is too; 0
-    keeps none for that.
+    ``keep_messages`` messages (silences and random messages left out) is kept however
+    old it is too; 0 keeps none for that.
     """
     since = (now or datetime.now(UTC)) - timedelta(days=max_age_days)
     deleted = 0
@@ -548,6 +555,12 @@ class TypedMessage(BaseModel):
     text: TypedText
 
 
+def offered_placement(placement: str) -> str:
+    if placement not in PLACEMENTS:
+        raise ValueError(f"a random message goes {' or '.join(PLACEMENTS)} the user's message")
+    return placement
+
+
 class AppSettings(BaseModel):
     """The settings of the app as a whole to change: ``name_sessions``, whether the
     model names a session without a name after a call."""
@@ -557,8 +570,14 @@ class AppSettings(BaseModel):
     name_sessions: StrictBool | None = None
     # Whether the tools that are on are used at all (each keeps its own switch).
     tools: StrictBool | None = None
+    # Whether random messages go with the user's (each group keeps its own switch), and
+    # where: right "before" the user's message or right "after" it.
+    random_messages: StrictBool | None = None
+    random_placement: Annotated[StrictStr, AfterValidator(offered_placement)] | None = None
 
 
+# What a group of random messages is sent as (see ``random_messages.check_group``).
+GROUP_FIELDS = {"name", "chance", "messages", "enabled"}
 # What a tool is sent as (see ``tools.check_tool``).
 TOOL_FIELDS = {"name", "description", "method", "url", "parameters", "headers", "enabled"}
 
@@ -1469,10 +1488,10 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"No tool {tool_id}")
         return tool
 
-    def fields_of(body: Any) -> dict[str, Any]:
+    def fields_of(body: Any, known: set[str] = TOOL_FIELDS, what: str = "tool") -> dict[str, Any]:
         if not isinstance(body, dict):
-            raise HTTPException(status_code=422, detail="Send the tool as a JSON object.")
-        unknown = set(body) - TOOL_FIELDS
+            raise HTTPException(status_code=422, detail=f"Send the {what} as a JSON object.")
+        unknown = set(body) - known
         if unknown:
             raise HTTPException(
                 status_code=422, detail=f"Unknown fields: {', '.join(sorted(unknown))}."
@@ -1552,6 +1571,74 @@ def create_app(
             "method": result.method,
             "url": result.url,
         }
+
+    # -- random messages --
+
+    def group_invalid(e: GroupInvalid) -> HTTPException:
+        return HTTPException(status_code=422, detail=e.message)
+
+    def group_taken(e: GroupNameTaken) -> HTTPException:
+        return HTTPException(status_code=409, detail=f"A group is already called “{e.name}”.")
+
+    def no_group(group_id: int) -> HTTPException:
+        return HTTPException(status_code=404, detail=f"No group {group_id}")
+
+    def group_fields(body: Any) -> dict[str, Any]:
+        return fields_of(body, GROUP_FIELDS, "group")
+
+    async def existing_group(request: Request, group_id: int) -> Group:
+        group = await store_of(request).get_random_group(group_id)
+        if group is None:
+            raise no_group(group_id)
+        return group
+
+    @app.get("/api/random-groups")
+    async def list_random_groups(request: Request) -> list[dict]:
+        """The groups of random messages, by name (see ``random_messages``)."""
+        return [group.as_dict() for group in await store_of(request).list_random_groups()]
+
+    @app.post("/api/random-groups", status_code=201)
+    async def new_random_group(request: Request, body: Annotated[Any, Body()]) -> dict:
+        """Add a group: ``name``, ``chance`` (percent, a whole number), ``messages`` (a
+        list of texts) and ``enabled``. 422 with the reason in plain words if it cannot
+        be saved, 409 if another group has its name."""
+        try:
+            group = check_group(group_fields(body))
+            created = await store_of(request).create_random_group(group, limit=MAX_GROUPS)
+        except GroupInvalid as e:
+            raise group_invalid(e) from None
+        except GroupNameTaken as e:
+            raise group_taken(e) from None
+        if created is None:
+            raise HTTPException(
+                status_code=409, detail=f"There can be at most {MAX_GROUPS} groups."
+            )
+        return created.as_dict()
+
+    @app.patch("/api/random-groups/{group_id}")
+    async def patch_random_group(
+        request: Request, group_id: int, body: Annotated[Any, Body()]
+    ) -> dict:
+        """Change some of a group's fields; ``messages`` replaces them all. A call
+        draws from the group as it is now from the user's next message; what was sent
+        before stays as it was."""
+        stored = await existing_group(request, group_id)
+        try:
+            group = check_group(group_fields(body), stored)
+            updated = await store_of(request).update_random_group(group)
+        except GroupInvalid as e:
+            raise group_invalid(e) from None
+        except GroupNameTaken as e:
+            raise group_taken(e) from None
+        if updated is None:  # deleted meanwhile
+            raise no_group(group_id)
+        return updated.as_dict()
+
+    @app.delete("/api/random-groups/{group_id}", status_code=204)
+    async def delete_random_group(request: Request, group_id: int) -> Response:
+        if not await store_of(request).delete_random_group(group_id):
+            raise no_group(group_id)
+        return Response(status_code=204)
 
     @app.post("/api/offer")
     async def offer(request: Request, body: Offer) -> dict[str, Any]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
@@ -75,10 +76,11 @@ from voicedm.memory import (
 from voicedm.naming import chat_end
 from voicedm.noise import NoiseFilter
 from voicedm.ollama_llm import Dropped, OllamaChatLLMService, Reasoned, ThinkOption
+from voicedm.random_messages import BEFORE, Drawn, draw
 from voicedm.replies import KeptPart, context_aggregators, continued, resume_point
 from voicedm.silence import SilenceTimer, effective_silence_message
 from voicedm.sound_tags import spoken_system_prompt
-from voicedm.storage import PHOTO, SILENCE, Storage
+from voicedm.storage import PHOTO, RANDOM, SILENCE, Storage
 from voicedm.stt import (
     PARAKEET_SIZES,
     SAMPLE_RATE,
@@ -269,7 +271,9 @@ class TurnRecorder:
     description of a photo: ``expect`` names text that is on its way, and the user
     message that holds it is stored as of its kind, with that text shown as given (a
     photo in the built-in wording, whatever wording the model got: see
-    ``photos._WRAPPED``).
+    ``photos._WRAPPED``). A random message that went with a user message (see
+    ``random_messages``) is stored beside it, in the order the context has them, both
+    or neither.
 
     After ``resume`` (a reply cut off by speech without words goes on), the next reply
     is the rest of the last one: it joins that stored message, which counts as
@@ -318,8 +322,13 @@ class TurnRecorder:
 
         @user.event_handler("on_user_turn_message_added")
         async def on_user_turn(aggregator, message: UserTurnMessageAddedMessage) -> None:
+            # What went with the message, taken before anything is awaited.
+            drawn = aggregator.drawn_with()
             content, kind = self._shown_of(message.content)
-            await self._save("user", content, kind=kind, context=message.content)
+            if drawn:
+                await self._save_with(drawn, content, kind, message.content)
+            else:
+                await self._save("user", content, kind=kind, context=message.content)
 
         @assistant.event_handler("on_assistant_turn_started")
         async def on_assistant_started(aggregator) -> None:
@@ -362,6 +371,14 @@ class TurnRecorder:
             text, _, shown = entry
             content = content.replace(text, shown, 1)
         return content, (found[0][1] if found else None)
+
+    def own_words(self, content: str) -> bool:
+        """Whether a user message has words of the user's own, spoken or typed: more
+        than the text expected in it (a photo's description)."""
+        content = " ".join(content.split())
+        for text, _, _ in self._expected:
+            content = content.replace(text, "", 1)
+        return bool(content.strip())
 
     async def resume(self) -> None:
         """The next reply goes on with the last one, if that was a reply: it was cut
@@ -420,6 +437,30 @@ class TurnRecorder:
                     await self._on_save_error()
                 return
             self._last = (saved["id"], role, content)
+            if self._on_saved:
+                self._on_saved()
+
+    async def _save_with(self, drawn: Drawn, content: str, kind: str | None, context: str) -> None:
+        """Store a user message and the random message that went with it, in one go,
+        in the order the model got them."""
+        words = {"role": "user", "content": content, "kind": kind, "context_text": context}
+        extra = {
+            "role": "user",
+            "content": drawn.text,
+            "kind": RANDOM,
+            "random_group": drawn.group,
+        }
+        rows = [extra, words] if drawn.placement == BEFORE else [words, extra]
+        async with self._lock:
+            try:
+                saved = await self.store.add_messages(self.session_id, rows)
+            except Exception:
+                logger.exception(f"Session {self.session_id}: could not save a user message")
+                if self._on_save_error:
+                    await self._on_save_error()
+                return
+            last = saved[-1]
+            self._last = (last["id"], last["role"], last["content"])
             if self._on_saved:
                 self._on_saved()
 
@@ -659,11 +700,13 @@ class Bot:
     """Holds the models shared by all calls and runs one pipeline per call.
 
     Whisper is loaded at start; Parakeet (when the server offers it) on the first
-    call that uses it, and then kept for the next ones.
+    call that uses it, and then kept for the next ones. ``rng`` rolls the random
+    messages (see ``random_messages``).
     """
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, rng: random.Random | None = None) -> None:
         self.config = config
+        self.rng = rng or random.Random()
         self.whisper: WhisperModel | None = None
         self.parakeet = ParakeetLoader(config) if PARAKEET in config.stt_engines else None
         # The ``think`` values left out for a model, learnt in earlier calls (see
@@ -895,6 +938,26 @@ class Bot:
                 await recorder.resume()
             send({"type": "unheard", "resume": resume})
 
+        async def draw_for(text: str) -> Drawn | None:
+            """The random message to go with a message of the user, if any: only with
+            words of their own, not with a photo alone."""
+            return await draw(store, self.rng) if recorder.own_words(text) else None
+
+        def on_drawn(drawn: Drawn) -> None:
+            """The page shows it beside the user's words."""
+            logger.info(
+                f"Call {pc_id}: a random message of {len(drawn.text)} characters goes "
+                f"{drawn.placement} the user's"
+            )
+            send(
+                {
+                    "type": "random-message",
+                    "text": drawn.text,
+                    "group": drawn.group,
+                    "placement": drawn.placement,
+                }
+            )
+
         # The context keeps each reply as the model wrote it, so Ollama's cache holds,
         # and as far as the client heard it.
         aggregators = context_aggregators(
@@ -904,6 +967,8 @@ class Bot:
             connected=connection.is_connected,
             user_params=user_aggregator_params(**vad),
             on_unheard=on_unheard,
+            draw=draw_for,
+            on_drawn=on_drawn,
         )
         # Summarises with the call's current model, server, context size and keep-alive
         # time, as the session has them, so no second model gets loaded and none is

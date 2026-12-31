@@ -860,6 +860,30 @@ textarea {
   color: var(--muted);
 }
 
+/* A random message the model got with the user's words: on their side, as it went with
+   them, but framed and quiet, as it is not something they said. */
+.random {
+  align-self: flex-end;
+  max-width: min(36rem, 85%);
+  padding: 0.45rem 0.75rem;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.random-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.random p {
+  margin: 0.1rem 0 0;
+  font-style: italic;
+}
+
 .message {
   max-width: min(36rem, 85%);
   padding: 0.55rem 0.8rem;
@@ -2409,7 +2433,7 @@ input.switch:disabled {
   display: flex;
 }
 
-/* A tool's screen. */
+/* The screen of a tool, or of a group of random messages. */
 .tool-editor-head {
   display: flex;
   align-items: center;
@@ -2565,6 +2589,27 @@ input.switch:disabled {
   font-size: 0.95rem;
 }
 
+/* A message of a group: its text over the whole width, what is wrong with it, Remove. */
+.group-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding-bottom: 0.6rem;
+  border-bottom: 1px dashed var(--border);
+}
+
+.group-row .group-message {
+  min-height: 4rem;
+}
+
+.group-row > .button {
+  align-self: flex-end;
+}
+
+.tool-field .group-chance {
+  width: 6rem;
+}
+
 .tool-header {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
@@ -2618,7 +2663,7 @@ input.switch:disabled {
 }
 
 /* A field reached with Tab is not left under it. */
-#panel-tools:has(> .tool-editor:not([hidden])) {
+.settings-body:has(> .tool-editor:not([hidden])) {
   scroll-padding-bottom: 7rem;
 }
 
